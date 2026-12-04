@@ -1,0 +1,188 @@
+# WAGENN — Durable Engineering Build Memory
+
+Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological record; never overwrite prior entries. No raw secrets, private keys, or API keys are stored here.
+
+---
+
+## [2026-12-04] Phase 0 — Mainnet-First Infra, RPCs & SDK Grounding (`PASS`)
+
+### 1. Objective & Scope
+- **Sources of Truth:** `docs/wagenn_blueprint.md` (upgraded v2.1 → **v2.2 — Mainnet-First, Locked**), `docs/TASK.md`.
+- **Objective:** Pivot blueprint to a 4-day Mainnet-First schedule (Fri Dec 4 – Tue Dec 8, 2026, 4:00 PM ET), embed all 14 Section 7 engineering + Mainnet-First safety guardrails in `docs/TASK.md`, ground `@pm-amm/sdk` / Jupiter / Pyth / Helius / OrbitFlare contracts, scaffold the Bun + TypeScript + Zod + 6-table Drizzle Postgres + `Dockerfile` repository, push the schema to Railway Postgres, and pass read-only (`$0` mainnet spend) Gate 0 verification.
+- **Out of Scope:** Live Solana transaction signing/broadcasting (`$0` spend enforced), Phase 1+ application logic (`src/wallet/*`, `src/core/*`, `src/bots/*`, `src/workers/*`, `src/web/*`, `scripts/e2e-mainnet-canary.ts`).
+
+### 2. Initial Baseline
+- `/home/xion/wagenn` was not a Git repository; contained only `docs/wagenn_blueprint.md` (v2.1), empty `docs/TASK.md`, empty `docs/wagenn_build_memory.md`, and user-supplied `.env` (never read/printed).
+- Host had `node v26.13.1`, `npm 11.20.0`, `git 2.53.0`; **Bun was absent** until user authorized installing **Bun `1.4.5`** (`~/.bun/bin/bun`).
+
+### 3. Architectural & Implementation Decisions (Locked)
+1. **Mainnet-First Pivot (v2.2, user-authorized):** Dropped all devnet throwaway code (mock-USDC bridge in `src/core/jupiter.ts`, `scripts/e2e-devnet.ts`). Added 7 Mainnet-First safety guardrails: startup genesis hash assertion (`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`), mandatory `simulateTransaction()` dry-run gate, timestamp sanity guard (`expiryTs` seconds and `≤ now + 30d`), `DEV_SAFETY_CAPS=true` default (`$2.00 USDC` / `0.03 SOL` wager, `$10.00 USDC` max vault/seed), zero blind retry loops, single reusable `$5` private test market, and Phase 1 Helius `getPriorityFeeEstimate` + dynamic `getMinimumBalanceForRentExemption(165)`.
+2. **Pinned Dependency Matrix (`arch-worker` grounded, `PROVEN`):**
+   - `@pm-amm/sdk@0.2.0` requires `@solana/web3.js@1.98.4` (v1, NOT v2/v3), `@anchor-lang/core@1.2.2` (NOT `@coral-xyz/anchor`), `@solana/spl-token@0.4.15`. Bun `1.4.5` ESM imports `@pm-amm/sdk` cleanly (`PmAmmClient: function`) with single peer copies in `node_modules`.
+   - Jupiter 0-bps Swap API is **V2 `/build`** (`https://api.jup.ag/swap/v2/build`, optional `x-api-key` header; Metis v1 deprecated).
+   - `grammy@1.48.0` (`@grammyjs/types@5.2.0`) natively types Telegram Bot API 10.3 ephemerals (`ephemeral_message_parameters`, `deleteEphemeralMessage`, `BotCommand.is_ephemeral`). `discord.js@14.28.1` supports `MessageFlags.Ephemeral`.
+   - `typescript@5.9.3` + `@types/bun@1.4.5`, `drizzle-orm@0.45.4`, `drizzle-kit@0.31.11`, `postgres@4.2.0`, `zod@4.6.7`, `hono@4.13.23`, `@pythnetwork/hermes-client@3.1.0`, `bs58@6.0.0`.
+3. **Phase 1 Design Decisions Locked by User:**
+   - **Two-ATA Dynamic Rent Scaling (`A8`):** Because `ix.swap` requires BOTH YES & NO ATAs to exist on-chain (`AccountNotInitialized 3012` otherwise), Phase 1 atomic USDC rent reimbursement dynamically scales by `missingAtaCount` (`1` or `2` × `max($0.15, live_rent_usd * 1.25)`), reclaiming both via atomic `CloseAccount` on full exit/claim.
+   - **Separate Authority/Fee-Router Signer (`A16`):** Keep `RELAYER_PRIVATE_KEY` and `FEE_ROUTER_PRIVATE_KEY` / `FEE_ROUTER_PUBKEY` (market `authority` for `resolveMarket` & 1% creator fee) as separate signable keys.
+4. **Drizzle BigInt Default Workaround (`F3`):** `drizzle-kit@0.31.11` fails JSON serialization on JS BigInt literals in `.default(25_000_000n)`. Used SQL expression defaults (`.default(sql\`25000000\`)`, `.default(sql\`0\`)`), verified live in Postgres as `DEFAULT 25000000` / `DEFAULT 0`.
+5. **Constraint Naming (`DEFERRED` → `CLOSED`):** Accepted Drizzle's inline `*_unique` Postgres constraint names as semantically equivalent to `*_uq` (Blueprint §6.2 specifies column uniqueness, not literal constraint identifiers).
+
+### 4. Actual Files Created / Changed
+- **Docs (Orchestrator):** `docs/wagenn_blueprint.md` (v2.2), `docs/TASK.md`, `docs/wagenn_build_memory.md`.
+- **Infra & Foundation (`build-worker`):** `.gitignore` (created before `git init`; ignores `.env`), `package.json`, `bun.lock`, `tsconfig.json`, `drizzle.config.ts`, `Dockerfile` (`oven/bun:1-alpine`), `.env.example` (27 keys), `src/config.ts`, `src/db/schema.ts` (6 tables, 9 enums, 9 explicit-`onDelete` FKs, zero float columns), `src/db/index.ts`, `src/index.ts` (Hono `/health` + startup `assertMainnetGenesis`), `.gitkeep` placeholders in `src/{wallet,core,bots,workers,web}/` and `scripts/`.
+- **Verification (`test-worker`):** `scripts/verify-phase0.ts` (`--static`, `--sdk`, `--db`, `--rpc`, `--all`), `tests/phase0.test.ts`.
+- **Git state:** `git init` executed; `.env` and `node_modules/` verified ignored; nothing committed yet.
+
+### 5. Exact Validation Commands & Outcomes (Final Tree, Bun `1.4.5`)
+| Command | Tier | Exit | Actual Outcome |
+|---|---|---|---|
+| `bun run typecheck` | Static (TS) | `0` | Zero compiler errors (verified by `test-worker` & Neon) |
+| `bun test` | Unit (`tests/phase0.test.ts`) | `0` | **34 pass, 0 fail**, 155 assertions |
+| `bun run db:push --force` | Live Railway Postgres | `0` | `[✓] Changes applied`; 6 tables, 9 enums, 9 FKs, 18 indexes (+6 PKs) |
+| `bun run scripts/verify-phase0.ts --all` | Static + SDK + Live DB + Read-Only Mainnet RPC/WS (`$0` spend) | `0` | **147 PASS, 0 FAIL, 5 INFO → RESULT: PASS** |
+| Secret-leak regex scan over full verifier output | Security Hygiene | Clean | Zero matches; `.env` ignored & untracked |
+
+**Observed Live Read-Only Telemetry (2026-12-04, `$0` Mainnet Spend):**
+- **Helius Mainnet RPC:** `getGenesisHash() === 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d` (match), `getSlot() = 477390597`, `solana-core 4.4.2`, dynamic `getMinimumBalanceForRentExemption(165) = 1,488,440` lamports (`0.00148844 SOL`, SIMD-0437 Step 2), `getAccountInfo(GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y)` exists & `executable === true`.
+- **Helius Mainnet WS:** `slotSubscribe` ack + `slotUnsubscribe` + clean close (`PASS`).
+- **OrbitFlare Mainnet Failover RPC:** `getGenesisHash()` exact Mainnet-Beta match, `getSlot() = 477390599` (`PASS`).
+- **Railway Postgres:** `SELECT 1`, all 6 tables (`users`, `markets`, `group_syndications`, `lp_positions`, `trades`, `fee_ledger`), zero float columns, 19 `bigint` monetary columns, 3 `integer` bps columns, `trades.source_platform NOT NULL`, all required unique constraints & indexes (`PASS`).
+- **`@pm-amm/sdk@0.2.0` Grounding (`arch-worker`):** Installed `node_modules/@pm-amm/sdk/dist/index.d.ts` `sha256` (`f4c2dd1a...e4d5`) byte-identical to published `0.2.0`; all required `send.*` / `ix.*` / PDA methods confirmed at runtime.
+
+### 6. Findings, Limitations & Residual Risks
+- **`B1` (Bun absent):** `CLOSED` — Bun `1.4.5` installed.
+- **`F1` / `F2` (`.env` Railway template & OrbitFlare `http://`):** `CLOSED` — User updated `.env`; live DB push and RPC checks passed.
+- **`F3` (`drizzle-kit` BigInt default serialization):** `CLOSED` — SQL literal defaults verified in live Postgres.
+- **`S1` / `S2` / `C1` / `C2` (`trades.source_platform` NOT NULL, explicit FK `onDelete`, `.env.example` `?api-key=`, HTTPS check on `PUBLIC_BASE_URL`/`PYTH_HERMES_URL`):** `CLOSED` — applied and verified in live DB & unit tests.
+- **`A10` / `B2` (Phase 3 External Prerequisite — `OPEN` / `BLOCKED` for Phase 3 only):** Pyth Hermes v2 `/v2/updates/price/*` endpoints return HTTP `401` without an API key; `PYTH_API_KEY` must be provisioned before Phase 3.
+- **Unverified Outside Phase 0 Scope:** Docker image build (`docker build`) was not executed (Dockerfile statically verified); `src/index.ts` HTTP server boot not run as a daemon (genesis assertion verified via unit test + `--rpc` probe); Rabbit Hole Protocol §10.1 durable handoff state machine remains a provisional OpenCode child-session compatibility note (non-blocking for this task).
+
+### 7. Final Status & Next Continuation Action
+- **Phase 0 / Gate 0 Verdict:** **`PASS`** (strictly bounded to Phase 0 scope; `$0` mainnet spend).
+- **Smallest Concrete Next Action:** Expand **Phase 1** (Core Mainnet Solana Engine, DM Wallet Crypto, Relayer Guard, Fee Ledger & `scripts/e2e-mainnet-canary.ts`) in `docs/TASK.md` and confirm Phase 1 `.env` prerequisites (`WAGENN_MASTER_KEK_HEX`, micro-funded `RELAYER_PRIVATE_KEY`, `FEE_ROUTER_PRIVATE_KEY` + `FEE_ROUTER_PUBKEY`) before dispatching Phase 1 sub-agents.
+
+---
+
+## [2026-12-04] Phase 1 Workstream A — Mainnet SDK Math, Non-ATA Rent (#1), Fee-Router Blast Radius (#2) & Jupiter V2 Tx Size (#3) Grounding (`PASS` · `$0` Spend)
+
+### 1. Grounded Facts (`arch-worker` `P1-A1`–`P1-A6`, Read-Only, `$0` Mainnet Spend)
+1. **Check #1 — Classic SPL Token & Exact Account Sizes (`PROVEN` on-chain + IDL):**
+   - Outcome YES/NO mints and USDC use classic **SPL Token (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`, 165B ATA, 82B mint)** — zero Token-2022 extensions.
+   - Live SIMD-0437 Step 2 dynamic rent (`(size + 128) * 5,080` lamports): ATA `165B = 1,488,440` lamports, `CommitPosition` `106B = 1,188,720` lamports (`init_if_needed` on first `vaultCommit`), `LpPosition` `145B = 1,386,840` lamports (first `depositLiquidity`/`claimCommitter`), `CommitmentVault` `288B = 2,113,280`, **`Market` `443B = 2,900,680`** (14B larger than IDL's 429B; use `fetchAllMarkets(443)`).
+   - **`swap` creates NO per-user PDA** (requires both YES & NO ATAs pre-existing).
+   - **Non-reclaimable PDA rent (`PROVEN`):** PREDICT IDL has NO close instruction for `CommitPosition` or `LpPosition` — only SPL token ATAs are reclaimable via atomic `CloseAccount`. Finalized exact integer micro-USDC reimbursement per missing account `s_i`: `reimb_i = max(150_000n, ceil(usdE6(rentL(s_i)) * 12_500n / 10_000n))`, summed across missing accounts (`0/1/2` ATAs + `CommitPosition`/`LpPosition` if applicable).
+2. **Check #2 — `FEE_ROUTER_PRIVATE_KEY` Blast-Radius Isolation (`PROVEN`):**
+   - On-chain `SWAP_FEE_BPS = 200` (2% on USDC leg) streams 50% `dao_usdc` (`PROTOCOL_DAO = 4qXyczAr5DuBVaHUwmZT5Xt6hgQ6RwqBYcFGtrv8QEph`) + 50% `creator_usdc` (`owner == market.authority`) directly per swap — **zero programmatic sweeps needed in Phase 1**.
+   - Hot trading path (`swap`, `vaultCommit`, `depositLiquidity`, `claimCommitter`, `claimWinnings`, `withdrawLiquidity`, `redeemPair`, `launchVaultMarket` with relayer as payer) MUST reference **`FEE_ROUTER_PUBKEY` ONLY** and NEVER read/load `FEE_ROUTER_PRIVATE_KEY`.
+   - Authority-only signing (`initializeMarket`, `initializeVault`, `resolveMarket`) isolated in dedicated `src/wallet/authoritySigner.ts`, gated by a new `AUTHORITY_OPS_ENABLED` flag (default `false`), enforcing `DEV_SAFETY_CAPS`, SOL spend cap, program whitelist, rate limits, `simulateTransaction()`, and pubkey derivation equality (`Keypair(FEE_ROUTER_PRIVATE_KEY).publicKey === FEE_ROUTER_PUBKEY`).
+   - `src/config.ts` refined: `LIVE_TRADING_ENABLED=true` requires `RELAYER_PRIVATE_KEY`, `FEE_ROUTER_PUBKEY`, `WAGENN_MASTER_KEK_HEX`; `AUTHORITY_OPS_ENABLED=true` requires `FEE_ROUTER_PRIVATE_KEY`, `FEE_ROUTER_PUBKEY`.
+3. **Check #3 — Jupiter V2 `/build` + `@pm-amm/sdk` Tx Size & ALTs (`PROVEN` via live measurements):**
+   - Full single atomic SOL tx (Jupiter + 2 ATAs + rent transfer + `ix.swap`) = **`1,262–1,420` bytes** (> Solana 1,232B limit; 2,028B without ALTs).
+   - **Locked Architecture Verdict:**
+     - **SOL wagers ⇒ `TWO_TX_IDEMPOTENT`**: Tx 1 Jupiter V2 `/build` SOL → USDC (`703–1,220` bytes with ALTs) + Tx 2 re-quote & pm-AMM `ix.swap` + ATAs + rent (`825` bytes). Crash-safe: if Tx 1 confirms and Tx 2 fails, USDC remains in user DM wallet — retry Tx 2 only, never re-run Tx 1.
+     - **USDC-only wagers ⇒ `SINGLE_TX`**: pm-AMM `ix.swap` + 2 ATAs + rent = **`825` bytes** (≤ 1,232B).
+   - **Decision `R1` (Journaling within locked 6-table schema):** Use sentinel `trades.pm_amm_tx_sig = 'pending:<uuid>'` on Tx 1 `JUPITER_CONFIRMED`, updated atomically on Tx 2 confirm, with startup reconciliation for `pending:%` rows — avoids adding a 7th table.
+   - **Jupiter `/build` & Priority Fee Caveats:** Jupiter returns `SetComputeUnitPrice` only (Wagenn adds simulated `SetComputeUnitLimit`, `1.2×` capped at `1_400_000`). Helius live `high` level hit `950,000` µLamports/CU (and omits `priorityFeeEstimate` when `includeAllPriorityFeeLevels: true`) — parse explicit level (`Medium`) and enforce a hard priority-fee cap (`≤ 200,000` µLamports/CU under `DEV_SAFETY_CAPS`).
+   - **Relayer Program Whitelist:** Enforced strictly on **top-level `instructions[].programId` ONLY** (`GV1FM...N16y`, `Tokenkeg...`, `ATokenGP...`, `ComputeBudget...`, `11111111...`, `JUP6LkbZ...`) so route-dependent DEX CPI targets nested inside JUP6 do not false-positive.
+4. **SDK Math (`P1-A1`, `PROVEN`):**
+   - On-chain `l_zero`, `reserve_yes`, `reserve_no` are `u128` i80f48 fixed-point (`i80f48ToNumber()`); `L_eff(t) = lZero * sqrt(max(0, endTs - nowSecs))` (verified live: `35.03% === 3503 bps`).
+   - `estimateSwapOutput` is fee-unaware (2% off input for buys); sells use closed-form `capitalPhi`/`phi` inverse with 2% off curve output (verify sell formula & gross-vs-net `min_output` `R2` via `$0` `simulateTransaction()` in `P1-T2`).
+
+### 2. Open Risks / Next Action
+- **`R2` (sell `min_output` gross-vs-net):** To be proven via `$0` `simulateTransaction()` in `P1-T2`.
+- **`R3` (Check #5 safe `push` → `migrate` transition):** Retire `db:push --force`, add `db:migrate` / `db:check`, and never blindly run `drizzle-kit migrate` against existing push-created tables without baseline tracking.
+- **Next Action:** Dispatch `build-worker` (`P1-B1`–`P1-B4`) and `test-worker` (`P1-T1`–`P1-T2`) for Phase 1 Stage A (`$0` spend).
+
+---
+
+## [2026-12-04] Phase 1 Stage A — Core Mainnet Engine, 5 Mandatory Checks & `$0` Simulation Gate (`PARTIAL` — Stage A `PASS` / Stage B Awaiting Auth & Keys)
+
+### 1. Implementation Completed (`build-worker` `P1-B1`–`P1-B4` + Root-Cause Fixes)
+- **`src/config.ts` & `.env.example` (Check #2):** Added `AUTHORITY_OPS_ENABLED` (default `false`), decoupled `FEE_ROUTER_PRIVATE_KEY` from `LIVE_TRADING_ENABLED=true` (hot trade path needs `FEE_ROUTER_PUBKEY` only; authority ops require `AUTHORITY_OPS_ENABLED=true` + `FEE_ROUTER_PRIVATE_KEY` + `FEE_ROUTER_PUBKEY`); exported `MAX_PRIORITY_FEE_MICRO_LAMPORTS_DEV = 200_000`, `MAX_TX_BYTES = 1_232`, `MARKET_ACCOUNT_DATA_SIZE = 443`.
+- **`package.json` (Check #5):** Retired `db:push` (zero `--force` anywhere in `package.json`/`src`/`scripts`); added `db:migrate`, `db:check`, and `e2e:canary`.
+- **`src/wallet/crypto.ts` (Check #4):** Bun-native `node:crypto` (`crypto`) AES-256-GCM envelope encryption (32B KEK, 12B IV, 16B tag) with `finally { secret.fill(0); kp.secretKey.fill(0); }` scrubbing. Zero native C/Rust npm bindings (`oven/bun:1-alpine` musl safe).
+- **`src/wallet/manager.ts` (Check #1 + Check #2 Hot Isolation):** Classic SPL `ACCOUNT_SIZES` (`165/106/145/443/288`), dynamic `<=60s` rent cache, exact integer rent reimbursement formula, SPL-only `CloseAccount` reclaim (never closes non-reclaimable `CommitPosition`/`LpPosition` PDAs), DM wallet provisioning, `$1.00`/`0.01 SOL` floor + `DEV_SAFETY_CAPS` (`$2.00`/`0.03 SOL`/`$10` seed), Helius `getPriorityFeeEstimate` + hard cap, top-level-only Relayer Program Whitelist, `0%`-fee `yesToNo`/`noToYes` sponsorship refusal, `VelocityLimiter` (`5/min`, `40/day`), `<0.25 SOL` balance alert, `IdempotencyGuard` + `sendGuardedTransaction` (≤1,232B + mandatory `simulateTransaction()` gate). Zero reads of `FEE_ROUTER_PRIVATE_KEY`.
+- **`src/wallet/authoritySigner.ts` (Check #2 Isolated Authority):** Sole module reading `FEE_ROUTER_PRIVATE_KEY`; enforces `AUTHORITY_OPS_ENABLED=true`, derived pubkey === `FEE_ROUTER_PUBKEY`, `DEV_SAFETY_CAPS`, SOL spend cap, top-level whitelist, dedicated rate limiter, ≤1,232B, `simulateTransaction()`, and idempotency.
+- **`src/core/canonical.ts`:** SHA-256 Pyth hash, expiry sanity guard (`seconds`, `>300s`, `≤30d`), `WGN-XXXX` codes, `PREDICT_CREATOR_FEE_BPS = 100n` (1.00%), exact integer 30/10/20/40 split with conservation assertion, thin-market presets & status badges.
+- **`src/core/poolCache.ts`:** `Map<marketPda, PoolState>` with `lastAccrualTs`, on-chain accrual reserve scaling (`accrualFactor = min(1, L(now)/L(lastAccrualTs))`), buy via `estimateSwapOutput`, sell via closed-form `capitalPhi`/`phi` + fee-first integer deduction (`fee = (gross*2n)/100n; net = gross - fee`), `< 0.02 ms` quotes, `needsConfirm` triggers (`drift > 200`, `impact > 1000`, `missingAtaCount > 0`).
+- **`src/core/jupiter.ts` & `src/core/pmamm.ts` (Check #3):** Direct live Jupiter Swap V2 `/build` (0 bps, ALT hydration, ≤1,232B); `SINGLE_TX` USDC wagers (`749B`) and `TWO_TX_IDEMPOTENT` SOL wagers (`584–1,038B` + `749B`) with `pending:<uuid>` sentinel journaling & `recoverPendingSolWagers` (live Jupiter `solUsdE6` derivation, Tx2-only retry); atomic Drizzle `trades` + 4-bucket `fee_ledger` + `markets` persistence.
+- **`scripts/e2e-mainnet-canary.ts`:** `--dry-run` (`$0` spend, live mainnet `simulateTransaction()`) and hard-gated `--live` (`--i-authorize-mainnet-spend` + `LIVE_TRADING_ENABLED=true` + `AUTHORITY_OPS_ENABLED=true` + `DEV_SAFETY_CAPS=true`).
+- **`tests/phase0.test.ts` & `tests/phase1.{wallet,canonical,core}.test.ts` (`test-worker`):** Reconciled Check #2 Phase 0 tests and added 105 independent Phase 1 unit/adversarial/5-check/regression tests.
+
+### 2. Defects Caught & Closed at `$0` Spend (Rabbit Hole Loop)
+| ID | Defect | Severity | Root Cause & Fix | Disposition |
+|---|---|---|---|---|
+| **F1** | Creator fee 10× overstated | HIGH | `canonical.ts` used `CREATOR_FEE_SPLIT_BPS.CREATOR` (`1000` bps = 10%) instead of `PREDICT_CREATOR_FEE_BPS = 100n` (1.00%). Fixed & regression-tested (`$100→$1`, `$1→$0.01`). | **`CLOSED`** |
+| **F2** | Canary hardcoded `$200/SOL` rent (`744,220n`) | MED-HIGH | Removed `SOL_USD_E6_DEFAULT`; derived live `solUsdE6` from Jupiter `/build` (`~$64.63/SOL` → `300,000n` 2-ATA rent). | **`CLOSED`** |
+| **F3** | `recoverPendingSolWagers` hardcoded `$200/SOL` | MEDIUM | Replaced with injected `getSolUsdE6` / live Jupiter `/build` derivation; rejects non-positive prices. | **`CLOSED`** |
+| **R2** | Sell/buy quotes off +443%/+53% on stale-accrual markets + 1 µUSDC sell rounding | HIGH | `arch-worker` proved on-chain `swap` accrues first (scaling reserves by `L(now)/L(lastAccrualTs)`) and `min_output` compares **NET** USDC. Added `lastAccrualTs` accrual scaling + fee-first sell rounding (`60,720n` exact on-chain match); both buy and sell now pass live mainnet simulation at **200 bps**. | **`CLOSED`** |
+
+### 3. Independent Stage A Verification (`test-worker`, Final Tree, `$0` Mainnet Spend)
+| Command | Tier | Exit | Actual Observed Outcome |
+|---|---|---:|---|
+| `bun run typecheck` | Static TS | `0` | Zero errors |
+| `bun test` | Unit + Adversarial (4 files) | `0` | **139 pass / 0 fail**, 679 assertions (`phase0` 34, `wallet` 46, `canonical` 21, `core` 38) |
+| `bun run e2e:canary --dry-run` | Live Read-Only Mainnet + `simulateTransaction()` (`$0` spend) | `0` | **14 PASS / 1 INFO / 0 FAIL**: Genesis match, live `$64.63/SOL`, 2-ATA rent `300,000n`, Jupiter Tx1 `584B` OK, pm-AMM buy (`1,939,555n`) & sell (`60,830n`) @ **200 bps** `749B` OK, `initVault+commit` `565B` OK, `depositLiquidity` `459B` OK, `CloseAccount` `352B` OK, `claimWinnings` `621B` size-verified (`INFO`: no unclaimed winners) |
+| `bun run e2e:canary --live` (without auth flag) | Safety Gate Refusal | `1` | Refused cleanly before config/network call |
+| Secret-leak regex scan (full dry-run + refusal logs) | Security Hygiene | Clean | **0 hits**; `.env` never read/printed |
+
+**All 5 Mandatory Checks:** Check #1 (`PASS`), Check #2 (`PASS`), Check #3 (`PASS`), Check #4 (`PASS`), Check #5 (`PASS`).
+
+### 4. Status & Smallest Next Action
+- **Phase 1 Overall Status:** **`PARTIAL`** — **Stage A (`$0` Simulation Gate) = `PASS`**; **Stage B (`P1-T3` Live `e2e:canary --live`) = `BLOCKED`** pending funded Phase 1 `.env` keys (`WAGENN_MASTER_KEK_HEX`, micro-funded `RELAYER_PRIVATE_KEY`, separate `FEE_ROUTER_PRIVATE_KEY` + `FEE_ROUTER_PUBKEY`) and explicit user authorization to broadcast micro-stake (`$1–$2`) mainnet transactions.
+- **Smallest Next Action:** User adds Phase 1 `.env` keys and grants explicit Stage B spend authorization (`--live`), then Neon dispatches `test-worker` (`P1-T3`) to execute `bun run e2e:canary --live` and close Gate 1.
+
+---
+
+## [2026-12-04] Phase 1 Option 1 Upgrade & `F4`/`F5`/`F6` Closures (`PASS` — Stage A Updated, `$0` Spend)
+
+### 1. Summary of Changes
+- **Stage B Wallet Audit (`arch-worker`):** Discovered original `--live` executed only one `$1` USDC wager without auto-funding, idempotent USDC ATAs, or market creation. User authorized Option 1 upgrade (`$0` spend).
+- **Option 1 Implementation (`build-worker`):** Upgraded `src/wallet/manager.ts` (`buildIdempotentAtaInstruction`, `computeCanaryFundingRequirements`, `ACCOUNT_SIZES.MINT=82`, `METAPLEX_METADATA=607`), `src/core/pmamm.ts` (post-Tx1 `post − pre` USDC delta in `executeSolWager`), and `scripts/e2e-mainnet-canary.ts` (idempotent USDC ATAs for W1/W2/UserA/UserB, upfront `checkRelayerBalance` + fail-fast W1/W2 balance checks, `$5` Commitment Vault 60s/300s with `launchVaultMarket` `payer=W1` keeping W2 `< 0.03 SOL`, auto-funding User A `0.000 SOL` & User B `0.025 SOL` from W1, full Gate 1 lifecycle in `--live`, expanded `--dry-run`).
+- **Defects Closed (`test-worker` caught, `build-worker` fixed, `test-worker` independently verified):**
+  - **`F4` (`CLOSED`):** Included live `2×82B` mint + `2×607B` Metaplex metadata rent (`9,601,200` lamports) in `relayer.minSolLamports` (`56,750,280` min / `66,750,280` rec).
+  - **`F5` (`CLOSED`):** Dynamic User A USDC funding `1_000_000n + userARentReimb + 200_000n` (`$1.50` at `$64.59/SOL`, `$1.94422` at `$200/SOL`).
+  - **`F6` (`CLOSED`):** `executeSolWager` reads actual `post − pre` USDC ATA balance delta after Tx 1, subtracts dynamic rent, enforces `$1.00` floor before sizing Tx 2.
+
+### 2. Final Independent Verification (`test-worker`, `$0` Spend)
+- `bun run typecheck` → exit **`0`**
+- `bun test` → exit **`0`** (**149 pass / 0 fail**, 779 assertions across 4 files)
+- `bun run e2e:canary --dry-run` → exit **`0`** (**20 PASS / 1 INFO / 0 FAIL**, `$0` spend; all serialized txs `≤ 1,232B`; W2 budget `5.62M < 30M` cap)
+- `bun run e2e:canary --live` (no auth flag) → exit **`1`** (refused before config/network); secret scan **CLEAN (0 hits)**
+- Persisted reports updated: `docs/reports/phase_0_report.md`, `docs/reports/phase_1_stage_a_report.md`. Stage B remains held pending user `.env` funding & explicit authorization.
+
+---
+
+## [2026-12-04] Phase 1 Stage B (Gate 1) — Live Mainnet-Beta Canary & Full Lifecycle Closure (`PASS`)
+
+### 1. Live Mainnet-Beta Proof & Reusable 14-Day Market
+- **14-Day Reusable Market PDA (Save in `.env` for Phases 2–3):** **`PRIVATE_TEST_MARKET_PDA=DozPPyVJ9tsQhR5AfjDnuVtqfPGFsVifQfsNLpHhm3cw`** (`endTs = 1797626728`, `authority = W2`, `$6.00` LP + `$2.226` volume, OPEN & unresolved for Phase 2–3 debugging).
+- **Attempt 7 Confirmed Mainnet Signatures (9/9 landed):**
+  - `initializeVault`: `4ZzTMvMjoHbUZ2F4t7WErzuDCj6cBHyNdMrQrmun7uz2DV9ahxpGTDFyfwMbircVsgUDQPwZNcFnnDX3JzTC54wK`
+  - `vaultCommit` (`$3 YES + $2 NO`): `2pXTaZyYgC4eqAxRdRhFYwvqhtTxGC5vcigBQMUBuqYD1uFSUCcYhWpVkxbjDESrPPjydzJ1cSpcEb65GwRLShQN`
+  - `launchVaultMarket`: `3yDGc3xRLeoT1LcH1K8XoBrJZmARgJ1Q4qmKPKbVJXT3ZdjWj2fS8D2QMtLJ4TgB6jYCrPHkWxZ3gqHBNm9RePmr`
+  - `claimCommitter`: `5aG2odjeH4d7FPDxBFPB1jVFKjYurSibAuZSxghpehwtDAzUDVcgAXGk1ruQ2G89R6aJKWdZg6sw7r1wHXg5abJZ`
+  - Co-Host `depositLiquidity` (`$1.00`): `2Rmg34gPx6LhchfuRPSdhgKE95p7JWQKGKLr5fCms6bYmzKEDavYuMCLSsPmJv1g5e7sQuNmeDxjtghaUzgcdKGk`
+  - User A Gasless USDC Wager (`$1.00` + `$0.30` 2-ATA rent): `4z4a4KtLuTpjr9yCqPaYSqZBc7htixEtmvY7xLy6JmBc7B1awZLxCd63ysWH8UTjjQPZdWifiXSDHyMQ229CYFk4`
+  - User B Outcome ATAs: `5AGBQLpeDc6e7XhsYJdhWYz8TTDQoj3dFzk2twbMjPWtY98u2UWR75iL4BnhhSsuaVs99XZLHW8n5po3r1BJU9Sz`
+  - User B SOL Wager Tx 1 (Jupiter V2 `0.02 SOL → USDC`): `5qkyPzixjUnUqattHvxoa3Ufz5SWaWa98tX62wXUnrEZoFoGEXzY1ukW5GPsQTLiAbHBeVf7Fx11SCWfVbonUHC1`
+  - User B SOL Wager Tx 2 (pm-AMM): `2hhtZMBayZfipa6hoS1JwD6h1f7YRV9y9i5gFsRp4esxD5Lo5Jwp4e7Eaw2JefA75QmXVD7FNxL72Dd2CWaQVKB7`
+- **Additional Live Mainnet Lifecycle Proofs (Prior Stage B Runs):**
+  - Idempotent 4-ATA USDC Setup (`5uFJ9JLQ...`), Vault 1:1 `$5.00` Refund (`2MDpqBsr...`), Authority `resolveMarket` (`2ahyQu8y...`), Post-Resolution LP Settlement `claimLpResiduals + claimWinnings` (`5PtB38Z2...` `+$5.417157` on `HwoBe...`; `2CKmxgWJ...` `+$4.999999` on `9248...`), and User A `claimWinnings` + Atomic ATA Close (`6BCNeDqR...` `+$1.562840` + `+2,976,880` lamports).
+
+### 2. Live Defects Discovered & Closed During Stage B
+- **Landing Hardening (`CLOSED`):** Post-sim fresh blockhash + `broadcastAndConfirmIdempotent` (2s dual Helius+OrbitFlare same-sig rebroadcast) + `25k` µLamport priority floor.
+- **Keypair Aliasing (`CLOSED` — CRITICAL):** `Keypair.fromSecretKey(bytes)` aliased buffer zeroed in `finally` → fixed with `Uint8Array.from(bytes)` copy + local Ed25519 `assertValidTransactionSignatures(tx)` guard pre-broadcast.
+- **Vault Duration (`CLOSED`):** `300s` left `298s < 300s` at launch (`InvalidDuration 6012`) → upgraded to `14d` (`1,209,600s`) reusable market with non-hanging keep-open handling.
+- **`F12`–`F14` (`CLOSED`):** Scaled `lp_shares_raw` via `raw >> 48n` (no int8 overflow, no schema migration), inserted `markets` row before `claimCommitter`/LP persistence, added `+20M` Metaplex creation fee + `650,240` W2 reserve.
+- **`F15`–`F16` (`CLOSED`):** Replaced post-resolve `withdrawLiquidity` (`MarketAlreadyResolved 6000`) with `claimLpResiduals + claimWinnings` and removed duplicate `CloseAccount` (program closes ATAs atomically).
+- **`F17` (`CLOSED`):** Added `fetchSizedJupiterBuild` (`maxAccounts=32` + automatic `onlyDirectRoutes=true&maxAccounts=20` fallback) keeping Jupiter Tx1 strictly `≤ 1,232 B`.
+- **`F18` (`CLOSED`):** Added transactional `COUNT(DISTINCT user_id)` → `markets.unique_traders` inside `finalizePendingSolWager` and reconciled `DozPPy...` to `unique_traders = 2`.
+
+### 3. Final Verification & Balances
+- **Final `$0` Sweep (`test-worker`):** `bun run typecheck` exit `0`, `bun test` **164 pass / 0 fail** (849 expects), `bun run e2e:canary --dry-run` **22 PASS / 1 INFO / 0 FAIL** (exercising live `DozPPy...`), secret scan **CLEAN**.
+- **Postgres (`DozPPy...`):** `status=LIVE`, `unique_traders=2`, `volume_usdc_e6=2,226,497`, `lp_shares_raw=6,000,002`, `0` `pending:%`, `fee_ledger` 100% conserved (`10,000 == 10,000` & `12,264 == 12,264`).
+- **Final Wallet Balances:** W1 = `0.063357 SOL` / `$3.517256 USDC`; W2 = `0.004777 SOL` / `$0.032265 USDC`; User A = `0.002977 SOL` / `$0.462840 USDC`; User B = `0.005000 SOL` / `$0.000000 USDC`.
+- **Verdict & Persisted Report:** **Phase 1 / Gate 1 = `PASS`**. Persisted report saved at `docs/reports/phase_1_report.md`.
+- **Next Continuation Action:** User saves `PRIVATE_TEST_MARKET_PDA=DozPPyVJ9tsQhR5AfjDnuVtqfPGFsVifQfsNLpHhm3cw` in `.env`, commits verified Phase 0 + Phase 1 baseline to Git, and authorizes Phase 2 (Telegram Bot API 10.3 ephemerals, Helius WS listener, 3-tier `cardBroadcaster`, Hono `/metrics`).

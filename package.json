@@ -1,0 +1,35 @@
+{
+  "name": "wagenn",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:check": "drizzle-kit check",
+    "verify:phase0": "bun run scripts/verify-phase0.ts",
+    "e2e:canary": "bun run scripts/e2e-mainnet-canary.ts"
+  },
+  "dependencies": {
+    "@anchor-lang/core": "1.2.2",
+    "@pm-amm/sdk": "0.2.0",
+    "@pythnetwork/hermes-client": "3.1.0",
+    "@solana/spl-token": "0.4.15",
+    "@solana/web3.js": "1.98.4",
+    "bs58": "6.0.0",
+    "discord.js": "14.28.1",
+    "drizzle-orm": "0.45.4",
+    "grammy": "1.48.0",
+    "hono": "4.13.23",
+    "postgres": "4.2.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "drizzle-kit": "0.31.11",
+    "typescript": "5.9.3"
+  }
+}

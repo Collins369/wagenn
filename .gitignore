@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+node_modules/
+drizzle/
+*.log
+.DS_Store
