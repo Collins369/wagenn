@@ -167,6 +167,10 @@ export interface HealthSnapshot {
   readonly devSafetyCaps: boolean;
   readonly liveTradingEnabled: boolean;
   readonly authorityOpsEnabled?: boolean;
+  /** True when the Discord bot has logged in and is serving interactions. */
+  readonly discordReady?: boolean;
+  /** True when the Pyth auto-resolver worker is enabled. */
+  readonly pythResolverEnabled?: boolean;
 }
 
 export interface WebAppDeps {
@@ -319,7 +323,7 @@ async function resolveMetrics(deps: WebAppDeps): Promise<MetricsSnapshot> {
 function defaultHealth(deps: WebAppDeps): HealthSnapshot {
   return {
     status: "ok",
-    phase: 2,
+    phase: 3,
     chain: "mainnet-beta",
     genesisVerified: false,
     ws: null,
@@ -327,6 +331,8 @@ function defaultHealth(deps: WebAppDeps): HealthSnapshot {
     devSafetyCaps: deps.config.devSafetyCaps,
     liveTradingEnabled: deps.config.liveTradingEnabled,
     authorityOpsEnabled: deps.config.authorityOpsEnabled,
+    discordReady: false,
+    pythResolverEnabled: deps.config.PYTH_RESOLVER_ENABLED,
   };
 }
 

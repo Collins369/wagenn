@@ -60,6 +60,7 @@ import {
 } from "./workers/heliusListener";
 import {
   CardBroadcaster,
+  createDiscordCardAdapter,
   createPostgresSyndicationRepository,
   createTelegramCardAdapter,
   type BroadcastTarget,
@@ -73,9 +74,17 @@ import {
 import {
   createMarketWithAuthority,
   OperatorDisabledError,
+  resolveSocialMarket,
 } from "./bots/authorityOps";
 import {
+  createDiscordBot,
+  createDiscordCardApiFromClient,
+  type DiscordBotHandle,
+} from "./bots/discord";
+import { PythResolver } from "./workers/pythResolver";
+import {
   renderCard,
+  renderDiscordMarketCard,
   type CardStatus,
   type MarketCardModel,
 } from "./bots/cardRenderer";
@@ -159,6 +168,13 @@ function renderTargetCard(
     isCohosted: target.isCohosted ?? false,
   };
   const rendered = renderCard(model, target.platform);
+  if (target.platform === "DISCORD") {
+    // Discord edits are embed-based (see `createDiscordCardApiFromClient`):
+    // use the markdown card body so the in-place embed matches the `/join`
+    // card exactly (no Telegram HTML-entity artifacts).
+    const discordCard = renderDiscordMarketCard(model);
+    return { text: discordCard.embed.description, buttons: discordCard.rows };
+  }
   return { text: rendered.text, buttons: rendered.buttons };
 }
 
@@ -213,13 +229,15 @@ function createTelegramAuthorityOps(params: {
   };
 }
 
-/** H2: flag-gated USDC/SOL wager execution for the Telegram confirm flow. */
+/** H2: flag-gated USDC/SOL wager execution shared by Telegram + Discord. */
 function createTelegramWagerExecutor(params: {
   config: AppConfig;
   connection: Connection;
   db: ReturnType<typeof getDb>;
   client: ReturnType<typeof createPmammClient>;
+  platform: "TELEGRAM" | "DISCORD";
 }) {
+  const platformPrefix = params.platform === "TELEGRAM" ? "tg" : "dc";
   return async (
     request: TelegramWagerRequest,
   ): Promise<{ ok: boolean; message?: string }> => {
@@ -234,7 +252,7 @@ function createTelegramWagerExecutor(params: {
     let user;
     try {
       user = await getUserByPlatformIdentity(params.db, {
-        platform: "TELEGRAM",
+        platform: params.platform,
         platformUserId: BigInt(request.userId),
       });
     } catch {
@@ -264,7 +282,7 @@ function createTelegramWagerExecutor(params: {
         async (wallet) => {
           // Live SOL/USD is required for dynamic rent reimbursement on both legs.
           const solUsdE6 = await deriveSolUsdE6(params.config);
-          const idempotencyKey = `tg:${request.userId}:${Bun.randomUUIDv7()}`;
+          const idempotencyKey = `${platformPrefix}:${request.userId}:${Bun.randomUUIDv7()}`;
           const common = {
             connection: params.connection,
             config: params.config,
@@ -278,7 +296,7 @@ function createTelegramWagerExecutor(params: {
             marketPda,
             slippageBps: 200,
             solUsdE6,
-            sourcePlatform: "TELEGRAM" as const,
+            sourcePlatform: params.platform,
             sourceChatId: request.sourceChatId,
             idempotencyKey,
             direction:
@@ -519,6 +537,8 @@ export async function start(): Promise<StartedServer> {
         db,
         logger: consoleLogger,
         operatorUserIds: operatorResolution.operatorUserIds,
+        connection,
+        pmammClient: client,
         refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
           if (!cardEditAdapter) throw new Error("card adapter not ready");
           await cardEditAdapter.editCard(
@@ -542,7 +562,20 @@ export async function start(): Promise<StartedServer> {
           connection,
           db,
           client,
+          platform: "TELEGRAM",
         }),
+        resolveSocialMarket: (request) =>
+          resolveSocialMarket({
+            db,
+            config,
+            connection,
+            platform: "TELEGRAM",
+            platformUserId: BigInt(request.platformUserId),
+            operatorIds: request.operatorIds,
+            shortCode: request.shortCode,
+            winningSide: request.winningSide,
+            client,
+          }),
         estimateAtaSetup: async (tgUserId, marketPda) => {
           const user = await getUserByPlatformIdentity(db, {
             platform: "TELEGRAM",
@@ -707,11 +740,106 @@ export async function start(): Promise<StartedServer> {
     );
   }
 
+  // 3b) Discord bot (only when a token is configured). Uses only the
+  // non-privileged Guilds intent; handlers are fully injectable.
+  const discordAuthority = createTelegramAuthorityOps({ config, connection });
+  const discord: DiscordBotHandle | null = config.DISCORD_BOT_TOKEN
+    ? createDiscordBot({
+        config,
+        db,
+        connection,
+        pmammClient: client,
+        logger: consoleLogger,
+        operatorUserIds: config.adminDiscordUserIds,
+        createMarket: ({ raw }) => discordAuthority.createMarket({ raw }),
+        resolveSocialMarket: (request) =>
+          resolveSocialMarket({
+            db,
+            config,
+            connection,
+            platform: "DISCORD",
+            platformUserId: request.platformUserId,
+            operatorIds: request.operatorIds,
+            shortCode: request.shortCode,
+            winningSide: request.winningSide,
+            client,
+          }),
+        executeWager: createTelegramWagerExecutor({
+          config,
+          connection,
+          db,
+          client,
+          platform: "DISCORD",
+        }),
+        getSolUsdE6: () => deriveSolUsdE6(config),
+        loadWalletBalances: async (walletPubkey) => {
+          const owner = new PublicKey(walletPubkey);
+          const lamports = BigInt(
+            await connection.getBalance(owner, "confirmed"),
+          );
+          let usdcE6 = 0n;
+          try {
+            const ata = getAssociatedTokenAddressSync(
+              new PublicKey(MAINNET_USDC_MINT),
+              owner,
+            );
+            const balance = await connection.getTokenAccountBalance(ata);
+            usdcE6 = BigInt(balance.value.amount);
+          } catch {
+            usdcE6 = 0n;
+          }
+          return { usdcE6, lamports };
+        },
+        deleteWallet: ({ platformUserId, expectedWalletPubkey }) =>
+          deleteOrUnbindUserWallet(
+            db,
+            { platform: "DISCORD", platformUserId },
+            { expectedWalletPubkey },
+          ),
+        isMarketFresh: (marketPda) => listener.isMarketFresh(marketPda),
+        refreshMarketState: async (marketPda) => {
+          try {
+            const info = await connection.getAccountInfo(
+              new PublicKey(marketPda),
+              "confirmed",
+            );
+            if (!info?.data) return null;
+            const account = decodeMarketAccountData(Uint8Array.from(info.data));
+            return ingestMarketAccount(marketPda, account);
+          } catch {
+            return null;
+          }
+        },
+        liveTradingEnabled: config.liveTradingEnabled,
+      })
+    : null;
+
+  // 3c) Pyth auto-resolver (fails closed unless explicitly enabled).
+  const pythResolver = new PythResolver({
+    db,
+    config,
+    connection,
+    logger: consoleLogger,
+    onMarketResolved: (event) => {
+      console.log(
+        `[${SERVICE_NAME}] pyth resolved ${event.shortCode} → ${event.winningSide}${
+          event.signature ? ` (${event.signature.slice(0, 8)}…)` : " (simulated)"
+        }`,
+      );
+    },
+  });
+
   // 4) 3-tier card broadcaster (sole owner of card edits).
   const repository = createPostgresSyndicationRepository(db, {
     devSafetyCaps: config.devSafetyCaps,
   });
-  const adapters = cardEditAdapter ? [cardEditAdapter] : [];
+  const adapters: CardEditAdapter[] = [];
+  if (cardEditAdapter) adapters.push(cardEditAdapter);
+  if (discord) {
+    adapters.push(
+      createDiscordCardAdapter(createDiscordCardApiFromClient(discord.client)),
+    );
+  }
   const broadcaster = new CardBroadcaster({
     loadTargets: () => repository.listDirty(),
     renderCard: renderTargetCard,
@@ -728,6 +856,18 @@ export async function start(): Promise<StartedServer> {
     logger: consoleLogger,
   });
   broadcaster.start();
+
+  // 5) Optional Phase 3 workers: Pyth auto-resolver + Discord gateway.
+  if (config.PYTH_RESOLVER_ENABLED) {
+    pythResolver.start();
+  }
+  if (discord) {
+    void discord.start().catch((error) => {
+      console.error(
+        `[${SERVICE_NAME}] discord login failed (${safeMessage(error)})`,
+      );
+    });
+  }
 
   // 6) Relayer < 0.25 SOL low-balance loop (console warnings only, no TG DM).
   const alertTimer = startRelayerAlertLoop({ config, connection });
@@ -749,7 +889,7 @@ export async function start(): Promise<StartedServer> {
     loadMetrics: createMetricsSnapshotLoader(db),
     loadHealth: (): HealthSnapshot => ({
       status: "ok",
-      phase: 2,
+      phase: 3,
       chain: "mainnet-beta",
       genesisVerified: true,
       ws: listener.getStatus(),
@@ -757,6 +897,8 @@ export async function start(): Promise<StartedServer> {
       devSafetyCaps: config.devSafetyCaps,
       liveTradingEnabled: config.liveTradingEnabled,
       authorityOpsEnabled: config.authorityOpsEnabled,
+      discordReady: discord?.client.isReady() ?? false,
+      pythResolverEnabled: config.PYTH_RESOLVER_ENABLED,
     }),
   });
 
@@ -782,8 +924,14 @@ export async function start(): Promise<StartedServer> {
     if (shuttingDown) return;
     shuttingDown = true;
     if (alertTimer) clearInterval(alertTimer);
+    // Ordered graceful teardown: workers → broadcaster → listener → discord →
+    // telegram → HTTP server → DB pool.
+    pythResolver.stop();
     broadcaster.stop();
     await listener.stop();
+    if (discord) {
+      await discord.destroy();
+    }
     if (telegram) {
       try {
         await telegram.bot.stop();
@@ -807,7 +955,7 @@ export async function start(): Promise<StartedServer> {
 
   // Never log RPC URLs / API keys / tokens.
   console.log(
-    `[${SERVICE_NAME}] v${SERVICE_VERSION} Phase 2 boot complete; Mainnet-Beta genesis verified; listening on :${server.port ?? config.port}`,
+    `[${SERVICE_NAME}] v${SERVICE_VERSION} Phase 3 boot complete; Mainnet-Beta genesis verified; listening on :${server.port ?? config.port}`,
   );
 
   return {

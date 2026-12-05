@@ -121,6 +121,14 @@ const escapeHtml = (value: string): string =>
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
 
+/**
+ * Discord-markdown-safe escaping: escapes characters that could otherwise
+ * inject formatting (`\ * _ ~ ` | [ ] < >`). Unlike `escapeHtml` it never
+ * emits `&amp;`/`&lt;` entities, so card text renders cleanly in Discord.
+ */
+const escapeMarkdown = (value: string): string =>
+  value.replace(/([\\*_~`|\[\]<>])/g, "\\$1");
+
 function groupDigits(value: bigint): string {
   const raw = value.toString();
   let out = "";
@@ -288,34 +296,54 @@ function formatPortfolioAssets(input: PortfolioTextInput): string {
   return line;
 }
 
-function formatPortfolioPosition(line: PortfolioPositionLine): string {
+function formatPortfolioPosition(
+  line: PortfolioPositionLine,
+  markup: "html" | "markdown" = "html",
+): string {
   const side = line.side ? ` ${line.side}` : "";
   const shares =
     line.shares != null ? ` ${formatShareAmount(line.shares)}` : "";
   const status = line.status ? ` · ${line.status}` : "";
-  return `• ${escapeHtml(line.shortCode)}${side}${shares}${status}`;
+  const code =
+    markup === "markdown"
+      ? escapeMarkdown(line.shortCode)
+      : escapeHtml(line.shortCode);
+  return `• ${code}${side}${shares}${status}`;
 }
 
 function formatPortfolioGroup(
   label: string,
   positions: readonly PortfolioPositionLine[],
+  markup: "html" | "markdown" = "html",
 ): string {
-  if (positions.length === 0) return `<b>${label} (0):</b> None`;
+  const bold =
+    markup === "markdown"
+      ? (text: string): string => `**${text}**`
+      : (text: string): string => `<b>${text}</b>`;
+  if (positions.length === 0) return `${bold(`${label} (0):`)} None`;
   return [
-    `<b>${label} (${positions.length}):</b>`,
-    ...positions.map(formatPortfolioPosition),
+    `${bold(`${label} (${positions.length}):`)}`,
+    ...positions.map((position) => formatPortfolioPosition(position, markup)),
   ].join("\n");
 }
 
 /**
- * Pure, HTML-escaped portfolio text shared by DM `/portfolio` and Group
- * ephemeral `📊 Portfolio`.
+ * Pure, platform-aware portfolio text shared by DM `/portfolio`, Group
+ * ephemeral `📊 Portfolio`, and Discord `/portfolio` + wallet panel.
+ *
+ * The default (`"html"`) output is byte-identical to the Phase 2 formatter.
+ * `"markdown"` emits `**bold**` headings and markdown-safe escaping (no HTML
+ * entities), for Discord. It never emits relayer/balance telemetry.
  */
-export function formatPortfolioText(input: PortfolioTextInput): string {
+export function formatPortfolioText(
+  input: PortfolioTextInput,
+  options: { markup?: "html" | "markdown" } = {},
+): string {
+  const markup = options.markup ?? "html";
   return [
     formatPortfolioAssets(input),
-    formatPortfolioGroup("Open", input.openPositions ?? []),
-    formatPortfolioGroup("Closed", input.closedPositions ?? []),
+    formatPortfolioGroup("Open", input.openPositions ?? [], markup),
+    formatPortfolioGroup("Closed", input.closedPositions ?? [], markup),
   ].join("\n");
 }
 
@@ -826,5 +854,76 @@ export function renderCard(
   return {
     text: renderCardForPlatform(platform, model),
     buttons: buildCardButtons(model),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Discord market card (embed + components)
+// ---------------------------------------------------------------------------
+
+/** A Discord embed payload the renderer owns (title/description/colour). */
+export interface DiscordMarketEmbed {
+  readonly title: string;
+  readonly description: string;
+  readonly color: number;
+}
+
+/** Discord market card: one embed plus markdown-safe component rows. */
+export interface DiscordMarketCard {
+  readonly embed: DiscordMarketEmbed;
+  readonly rows: CardButton[][];
+}
+
+/** Discord blurple embed accent colour. */
+export const DISCORD_CARD_COLOR = 0x5865f2;
+
+/**
+ * Markdown-safe version of the group card body. Mirrors every finalized
+ * Phase 2.5 rule: `Creator` defaults to `"Wagenn"`, `Co-host` shows the admin
+ * name or `"unclaimed"`, zero extra disclaimer, no `&amp;` HTML entities.
+ */
+export function renderDiscordMarketBody(model: MarketCardModel): string {
+  const nowSecs = model.nowSecs ?? BigInt(Math.floor(Date.now() / 1000));
+  const creator = model.creatorName?.trim() || "Wagenn";
+  const cohost =
+    model.isCohosted && model.cohostName?.trim()
+      ? model.cohostName.trim()
+      : "unclaimed";
+  const odds = formatOddsBarLines(model.yesPriceBps, 12).split("\n");
+  const hot = isHotMarket(model) ? " 🔥 HOT" : "";
+  return [
+    "Powered by Wagenn Markets",
+    `Creator: ${escapeMarkdown(creator)}`,
+    `Co-host: ${escapeMarkdown(cohost)}`,
+    "",
+    `${escapeMarkdown(model.question)}${hot}`,
+    odds[0] ?? "",
+    odds[1] ?? "",
+    "",
+    `Volume: ${formatCompactUsd(model.volumeUsdcE6)}`,
+    `Live Pool: ${formatCompactUsd(model.poolUsdcE6)}`,
+    `Mirrors: ${model.chatCount}`,
+    `Traders: ${model.uniqueTraders}`,
+    "",
+    `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
+    "Place your wagers",
+  ].join("\n");
+}
+
+/**
+ * Render a Discord market card: a single embed (markdown-safe, no HTML entity
+ * artifacts) plus component rows reused from `buildCardButtons` (which already
+ * hides `[ 🔗 Co-Host ]` when `isCohosted` and omits any `Asset: USDC` button).
+ */
+export function renderDiscordMarketCard(
+  model: MarketCardModel,
+): DiscordMarketCard {
+  return {
+    embed: {
+      title: `⚡ ${model.shortCode}`,
+      description: renderDiscordMarketBody(model),
+      color: DISCORD_CARD_COLOR,
+    },
+    rows: buildCardButtons(model),
   };
 }

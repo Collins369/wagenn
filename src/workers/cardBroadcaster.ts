@@ -7,6 +7,7 @@
  * blocks fan-out to healthy sibling chats.
  */
 import { desc, eq, inArray, sql } from "drizzle-orm";
+import { ChannelType, MessageFlags } from "discord-api-types/v10";
 
 import type { Database } from "../db";
 import { groupSyndications, lpPositions, markets } from "../db/schema";
@@ -173,6 +174,149 @@ export function classifyTelegramEditError(
 }
 
 // ---------------------------------------------------------------------------
+// Discord edit error classification + adapter
+// ---------------------------------------------------------------------------
+
+/** Reason a Discord card edit was intentionally skipped (never retried). */
+export type DiscordEditSkipReason = "ANNOUNCEMENT" | "CROSSPOSTED";
+
+/**
+ * Thrown by the Discord adapter when a card must NOT be edited because it lives
+ * in a `GuildAnnouncement` channel or is already crossposted (Discord `20022`).
+ */
+export class DiscordEditSkippedError extends Error {
+  readonly reason: DiscordEditSkipReason;
+  constructor(reason: DiscordEditSkipReason) {
+    super(`Discord card edit skipped (${reason})`);
+    this.name = "DiscordEditSkippedError";
+    this.reason = reason;
+  }
+}
+
+export type DiscordEditErrorKind =
+  | "PUBLISHED"
+  | "OLD_THROTTLED"
+  | "CHAT_GONE"
+  | "RETRY_AFTER"
+  | "TRANSIENT";
+
+export interface DiscordEditErrorClassification {
+  readonly kind: DiscordEditErrorKind;
+  readonly retryAfterSec?: number;
+}
+
+interface DiscordLikeError {
+  code?: number;
+  status?: number;
+  httpStatus?: number;
+  retryAfter?: number;
+  retry_after?: number;
+}
+
+/**
+ * Map a thrown Discord edit error into an actionable class:
+ *   - `DiscordEditSkippedError` / `code === 20022` → PUBLISHED (skip, keep card)
+ *   - `code === 30046` → OLD_THROTTLED (skip, never prune, no dirty loop)
+ *   - `code ∈ {10008,10003,50001,50013}` → CHAT_GONE (prune card id only)
+ *   - HTTP `429` / `retry_after` → RETRY_AFTER (per-chat + global backoff)
+ *   - anything else → TRANSIENT (keep dirty for retry)
+ */
+export function classifyDiscordEditError(
+  error: unknown,
+): DiscordEditErrorClassification {
+  if (error instanceof DiscordEditSkippedError) {
+    return { kind: "PUBLISHED" };
+  }
+  if (!error || typeof error !== "object") {
+    return { kind: "TRANSIENT" };
+  }
+  const candidate = error as DiscordLikeError;
+  const code = candidate.code;
+
+  if (code === 20022) return { kind: "PUBLISHED" };
+  if (code === 30046) return { kind: "OLD_THROTTLED" };
+  if (
+    code === 10008 ||
+    code === 10003 ||
+    code === 50001 ||
+    code === 50013
+  ) {
+    return { kind: "CHAT_GONE" };
+  }
+  if (candidate.status === 429 || candidate.httpStatus === 429 || code === 429) {
+    const retryAfterSec =
+      candidate.retry_after ??
+      candidate.retryAfter ??
+      1;
+    return {
+      kind: "RETRY_AFTER",
+      retryAfterSec: Number.isFinite(retryAfterSec)
+        ? Math.max(1, Math.ceil(retryAfterSec))
+        : 1,
+    };
+  }
+  return { kind: "TRANSIENT" };
+}
+
+/** Minimal Discord API surface needed to safely edit (or skip) a card. */
+export interface DiscordEditMessageParams {
+  readonly channelId: string;
+  readonly messageId: string;
+  readonly text: string;
+  readonly buttons?: CardButton[][];
+  /** Card short code, used to build the in-place embed title. */
+  readonly shortCode?: string;
+  /** Explicit embed override (otherwise built from `text` + `shortCode`). */
+  readonly embed?: { title: string; description: string; color: number };
+}
+
+export interface DiscordCardApi {
+  editMessage(params: DiscordEditMessageParams): Promise<unknown>;
+  /** Discord `ChannelType` for the channel, or `undefined` when unknown. */
+  getChannelType(channelId: string): Promise<number | undefined>;
+  /** Whether the message carries the `MessageFlags.Crossposted` (1) bitflag. */
+  isCrossposted(channelId: string, messageId: string): Promise<boolean>;
+}
+
+/**
+ * Discord card adapter. Before editing, refuses to touch cards in
+ * `GuildAnnouncement` channels or already-crossposted messages (Discord `20022`)
+ * by throwing `DiscordEditSkippedError`, so the broadcaster marks them rendered
+ * and never loops on an un-editable message.
+ *
+ * The target's `shortCode` is forwarded so `editMessage` can rebuild the embed
+ * title and update the embed (rather than only `content`) in place.
+ */
+export function createDiscordCardAdapter(api: DiscordCardApi): CardEditAdapter {
+  return {
+    platform: "DISCORD",
+    async editCard(target, text, buttons) {
+      const channelType = await api.getChannelType(target.chatId);
+      if (channelType === ChannelType.GuildAnnouncement) {
+        throw new DiscordEditSkippedError("ANNOUNCEMENT");
+      }
+      const messageId = target.cardMessageId ?? "";
+      if (await api.isCrossposted(target.chatId, String(messageId))) {
+        throw new DiscordEditSkippedError("CROSSPOSTED");
+      }
+      await api.editMessage({
+        channelId: target.chatId,
+        messageId: String(messageId),
+        text,
+        buttons,
+        shortCode: target.shortCode,
+      });
+    },
+  };
+}
+
+/** True when the crosspost bitflag is set (exported for `discord.ts`). */
+export function isCrosspostedFlag(flagsValue: number | undefined): boolean {
+  if (typeof flagsValue !== "number") return false;
+  return (flagsValue & MessageFlags.Crossposted) === MessageFlags.Crossposted;
+}
+
+// ---------------------------------------------------------------------------
 // Broadcaster
 // ---------------------------------------------------------------------------
 
@@ -185,6 +329,11 @@ export interface BroadcastTarget {
   readonly lastActivityAt: number | Date;
   readonly lastEditedAtMs: number | null;
   readonly isDirty: boolean;
+  /**
+   * Millisecond timestamp when the Discord card message was first created; used
+   * for the Discord error `30046` (>1h-old edit throttle) guard.
+   */
+  readonly cardCreatedAtMs?: number | null;
   /** Optional card-render fields (populated by the Postgres repository). */
   readonly syndicationId?: string;
   readonly liveBps?: number;
@@ -350,7 +499,17 @@ export class CardBroadcaster {
 
     if (!target.cardMessageId) return "skipped";
 
-    const tier = tierFor(target.lastActivityAt, nowMs);
+    let tier = tierFor(target.lastActivityAt, nowMs);
+    // Discord error `30046`: messages older than 1h get throttled/refused on
+    // edit, so force the slowest tier. terminal/manualRefresh still bypass via
+    // shouldFlush below.
+    if (
+      target.platform === "DISCORD" &&
+      target.cardCreatedAtMs != null &&
+      nowMs - target.cardCreatedAtMs >= 3_600_000
+    ) {
+      tier = "IDLE";
+    }
     const liveBps =
       typeof target.liveBps === "number"
         ? target.liveBps
@@ -382,6 +541,9 @@ export class CardBroadcaster {
       this.refreshRequests.delete(this.targetKey(target));
       return "edited";
     } catch (error) {
+      if (target.platform === "DISCORD") {
+        return this.handleDiscordError(target, chatKey, nowMs, error);
+      }
       const classified = classifyTelegramEditError(error);
       switch (classified.kind) {
         case "MESSAGE_NOT_MODIFIED":
@@ -407,6 +569,37 @@ export class CardBroadcaster {
           await this.options.markDirty(target).catch(() => undefined);
           return "failed";
       }
+    }
+  }
+
+  /** Discord-specific error handling (kept separate from Telegram semantics). */
+  private async handleDiscordError(
+    target: BroadcastTarget,
+    chatKey: string,
+    nowMs: number,
+    error: unknown,
+  ): Promise<Outcome> {
+    const classified = classifyDiscordEditError(error);
+    switch (classified.kind) {
+      case "PUBLISHED":
+      case "OLD_THROTTLED":
+        // Crossposted/announcement cards and >1h-old cards cannot be edited:
+        // mark rendered and skip forever (never prune, never dirty-loop).
+        await this.options.markRendered(target).catch(() => undefined);
+        this.refreshRequests.delete(this.targetKey(target));
+        return "skipped";
+      case "CHAT_GONE":
+        await this.options.markGone(target).catch(() => undefined);
+        this.refreshRequests.delete(this.targetKey(target));
+        return "gone";
+      case "RETRY_AFTER": {
+        const delayMs = (classified.retryAfterSec ?? 1) * 1_000;
+        this.chatBackoff.set(chatKey, nowMs + delayMs);
+        return "skipped";
+      }
+      default:
+        await this.options.markDirty(target).catch(() => undefined);
+        return "failed";
     }
   }
 }
@@ -513,6 +706,7 @@ export function createPostgresSyndicationRepository(
           lastActivityAt: groupSyndications.lastActivityAt,
           lastEditedAt: groupSyndications.lastEditedAt,
           isDirty: groupSyndications.isDirty,
+          cardCreatedAt: groupSyndications.cardCreatedAt,
           shortCode: markets.shortCode,
           question: markets.question,
           status: markets.status,
@@ -593,6 +787,9 @@ export function createPostgresSyndicationRepository(
           lastActivityAt: row.lastActivityAt.getTime(),
           lastEditedAtMs: row.lastEditedAt ? row.lastEditedAt.getTime() : null,
           isDirty: row.isDirty,
+          cardCreatedAtMs: row.cardCreatedAt
+            ? row.cardCreatedAt.getTime()
+            : null,
           status: row.status,
           shortCode: row.shortCode,
           question: row.question,

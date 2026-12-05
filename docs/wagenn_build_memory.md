@@ -275,3 +275,34 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - **Tests/docs (`test-worker`):** aligned 13 superseded assertions; added 11 refinement tests (3 card, 8 Telegram), bringing final **389 pass / 0 fail / 1,875 assertions** across 9 files (169 Phase 0/1 + 220 Phase 2/2.5). Updated `docs/TASK.md` (`P2.5-B3/B4/T2` `[x]`, Phase 2.5 `PASS`), `docs/reports/phase_2_5_report.md`, and this entry.
 - **Validation:** `bun run typecheck` exit `0`; `bun test` **389/0** (1,875 assertions); `verify-phase2 --stage-a` **13/13 PASS** (`$0`; live metrics `wallets=5 markets=2 trades=5 vol=5.246899`); `git diff --exit-code src/db/schema.ts` exit `0`; blast-radius + `editMessageText`-free + secret/PII scans **0 hits**.
 - **Limitations / next:** no git commit/push; no server restart; live Telegram visual pass remains a `$0` `TG_MODE=polling` follow-up. `build_memory_keeper` was loaded via canonical disk fallback (skill-tool permission denied). **Status: Phase 2.5 = `PASS`.**
+
+---
+
+## [2026-12-05] Phase 3 Stage A — Pyth Auto-Resolver & Cross-Platform Discord Sync (`PARTIAL` — Stage A `PASS` at Hard Pause / Stage B Awaiting Discord+Pyth Keys & Auth)
+
+### 1. Objective, Scope & Locked Decisions
+- **Sources of Truth:** `docs/wagenn_blueprint.md` (v2.2), `docs/TASK.md` (§9 Phase 3 + 4 explicit requirements).
+- **Spend & Safety:** Strictly **`$0.00`** mainnet spend (`LIVE_TRADING_ENABLED=false`, `AUTHORITY_OPS_ENABLED=false`, `PYTH_RESOLVER_ENABLED=false`, `DEV_SAFETY_CAPS=true`). Zero `src/db/schema.ts` changes.
+- **Decisions Locked:**
+  - **`F1`:** DB `price_operator` enum is `ABOVE|BELOW` (no schema change); locked exact integer tie semantics: `ABOVE` → `YES` iff `comparePythToStrikeE6 >= 0`; `BELOW` → `YES` iff `< 0`.
+  - **4 Explicit Requirements Verified `PASS`:** (1) `interaction.showModal(...)` immediately on Discord Import Key click before DB/RPC, never after `deferReply()`; (2) `@pythnetwork/hermes-client@3.1.0` `accessToken` (`Authorization: Bearer`), fixed public `resolution_proof_url` (`https://hermes.pyth.network`), `PYTH_API_KEY` redaction on logs/errors, and thin `PriceOracleProvider` interface; (3) Phase 2.5 UX parity on `renderDiscordMarketCard`, Discord `/wallet`, and `/portfolio` (Creator `"Wagenn"`, Co-host `"unclaimed"`, hide Co-Host when `isCohosted`, zero Beta/Asset/Relayer-balance text, shared markdown Portfolio formatter); (4) `DiscordBroadcasterAdapter` checks **BOTH** `ChannelType.GuildAnnouncement` **AND** `MessageFlags.Crossposted` (`20022` guard) plus `card_created_at > 1h` forced Idle 60s (`30046` guard).
+
+### 2. Implementation & Files Changed
+- **Modified:** `.env.example`, `src/config.ts` (`ADMIN_DISCORD_USER_IDS`, `PYTH_POLL_INTERVAL_MS`), `src/bots/authorityOps.ts` (`resolveMarketWithAuthority`, shared `resolveSocialMarket`), `src/bots/cardRenderer.ts` (`renderDiscordMarketCard`, `formatPortfolioText` `markup: "markdown"`), `src/bots/telegram.ts` (`/resolve <code> YES|NO`), `src/workers/cardBroadcaster.ts` (`cardCreatedAtMs`, `DiscordBroadcasterAdapter`, `classifyDiscordEditError`), `src/web/server.ts` (`phase: 3`, `discordReady`, `pythResolverEnabled`), `src/index.ts`, `docs/TASK.md`.
+- **Created:** `src/workers/pythResolver.ts`, `src/bots/discord.ts`, `tests/phase3.{pyth,discord,broadcaster,resolve}.test.ts` (100 new tests), `scripts/verify-phase3.ts` (`18/18 PASS`), `docs/reports/phase_3_report.md`.
+
+### 3. Independent Review Defects Closed & Residuals
+- **Closed (`CLOSED` and independently re-verified by `test-worker`):** `H1` (Discord card edits now update `{ content, embeds, components }` with Discord markdown body), `M1` (dry-run/simulation `sent === false || !signature` never mutates Postgres `status = "RESOLVED"`), `M2` (`10003 Unknown Channel` coded REST errors propagate → `CHAT_GONE` prune), `M3` (Discord `/wager` wired to operator allowlist + `AUTHORITY_OPS_ENABLED` + `authorityOps`), `L1` (`discordReady` uses `client.isReady()`), `L2` (Discord `/wallet` calls `deferReply` before DB lookup).
+- **Non-Gating LOW Residuals (`OPEN`):** `L3` (standalone Telegram `/resolve` fallback omits `connection`; runtime `index.ts` supplies it), `L4` (Discord card edit duplicates `content` + embed description; cosmetic — recommend `content: ""` before Stage B live UX).
+
+### 4. Exact Validation Commands & Outcomes (Final Tree, `$0` Spend)
+- `bun run typecheck` → exit **`0`**
+- `bun test` → exit **`0`**, **500 pass / 0 fail**, 2,258 assertions across 13 files (400 pre-existing + 100 Phase 3)
+- `LIVE_TRADING_ENABLED=false AUTHORITY_OPS_ENABLED=false PYTH_RESOLVER_ENABLED=false bun run scripts/verify-phase3.ts --stage-a` → exit **`0`**, **18 PASS / 0 FAIL / 0 SKIP**
+- `git diff --exit-code src/db/schema.ts` → exit **`0`**
+- Blast-radius & secret/PII scans → **0 hits**; `.env` ignored & untracked.
+
+### 5. Status & Smallest Next Action
+- **Phase 3 Overall Status:** **`PARTIAL`** — **Stage A = `PASS` (Hard Pause Enforced)**; **Stage B (`P3-T3`) = `BLOCKED`** pending `PYTH_API_KEY`, `DISCORD_BOT_TOKEN`, `DISCORD_APP_ID`, `DISCORD_GUILD_ID` in `.env` and explicit user authorization.
+- **Persisted Report:** `docs/reports/phase_3_report.md` (zero `SKILL_DRIFT`; 100% skills loaded via `skill` tool).
+- **Smallest Next Action:** User reviews `docs/reports/phase_3_report.md` (optionally deciding on `L4` `content: ""`), provisions Phase 3 `.env` credentials (`PYTH_API_KEY`, `DISCORD_BOT_TOKEN`, `DISCORD_APP_ID`, `DISCORD_GUILD_ID`), and grants explicit Stage B authorization for live TG ↔ Discord sync + short-expiry `PRICE_PYTH` auto-resolution.

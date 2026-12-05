@@ -269,9 +269,29 @@ export const EnvSchema = z
         ),
     ),
 
+    /**
+     * Optional comma-separated list of positive numeric **Discord** user ids
+     * that may run operator commands (`/resolve`). Mirrors
+     * `ADMIN_TG_USER_IDS`; it is the only way to authorize Discord operators.
+     */
+    ADMIN_DISCORD_USER_IDS: optionalStr(
+      z
+        .string()
+        .trim()
+        .regex(
+          /^[1-9]\d*(?:\s*,\s*[1-9]\d*)*$/,
+          "ADMIN_DISCORD_USER_IDS must be a comma-separated list of positive numeric Discord user IDs",
+        ),
+    ),
+
     // Phase 3 optional (Pyth resolver + Discord) ----------------------------
     PYTH_RESOLVER_ENABLED: booleanEnv(false),
     PYTH_API_KEY: optionalStr(z.string().min(1)),
+    /** Auto-resolver poll cadence in milliseconds (1s..300s, default 15s). */
+    PYTH_POLL_INTERVAL_MS: z.preprocess(
+      emptyToUndefined,
+      z.coerce.number().int().min(1_000).max(300_000).default(15_000),
+    ),
     PYTH_HERMES_URL: optionalHttpsUrl("PYTH_HERMES_URL").transform(
       (value) => value ?? PYTH_HERMES_URL_DEFAULT,
     ),
@@ -408,6 +428,10 @@ export interface AppConfig extends Env {
   readonly adminTgChatId?: string;
   /** Parsed `ADMIN_TG_USER_IDS` allowlist (`[]` when unset). */
   readonly adminTgUserIds: readonly string[];
+  /** Parsed `ADMIN_DISCORD_USER_IDS` operator allowlist (`[]` when unset). */
+  readonly adminDiscordUserIds: readonly string[];
+  /** Pyth auto-resolver poll cadence in milliseconds (default 15s). */
+  readonly pythPollIntervalMs: number;
 }
 
 const hasQueryParam = (rawUrl: string, param: string): boolean => {
@@ -462,6 +486,11 @@ export function loadConfig(source: EnvSource = process.env): AppConfig {
       .split(",")
       .map((value) => value.trim())
       .filter((value) => value.length > 0),
+    adminDiscordUserIds: (env.ADMIN_DISCORD_USER_IDS ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0),
+    pythPollIntervalMs: env.PYTH_POLL_INTERVAL_MS,
   };
 }
 

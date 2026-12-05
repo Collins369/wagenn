@@ -24,6 +24,8 @@ import type {
   KeyboardButton,
   ReplyKeyboardMarkup,
 } from "grammy/types";
+import type { PmAmmClient } from "@pm-amm/sdk";
+import type { Connection } from "@solana/web3.js";
 
 import {
   DEV_SAFETY_CAPS,
@@ -76,6 +78,10 @@ import {
   type ConfirmNonceMeta,
 } from "./confirmNonce";
 import { OperatorDisabledError } from "./authorityOps";
+import {
+  resolveSocialMarket as defaultResolveSocialMarket,
+  type ResolveSocialMarketResult,
+} from "./authorityOps";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -113,6 +119,14 @@ export interface TelegramWagerRequest {
   readonly sourceChatId?: string;
 }
 
+/** Injected `/resolve` request (index.ts binds db/config/connection). */
+export interface TelegramResolveRequest {
+  readonly platformUserId: string;
+  readonly shortCode: string;
+  readonly winningSide: "YES" | "NO";
+  readonly operatorIds: readonly string[];
+}
+
 export interface TelegramBotDeps {
   readonly mode?: "webhook" | "polling";
   readonly db?: Database;
@@ -124,10 +138,18 @@ export interface TelegramBotDeps {
   readonly authorityOps?: {
     createMarket: (params: unknown) => Promise<unknown>;
   };
+  /** Optional live RPC connection for the standalone `/resolve` fallback. */
+  readonly connection?: Connection;
+  /** Optional pm-AMM client for the standalone `/resolve` fallback. */
+  readonly pmammClient?: PmAmmClient;
   readonly loadMarketByCode?: (shortCode: string) => Promise<MarketLookup | null>;
   readonly executeWager?: (
     request: TelegramWagerRequest,
   ) => Promise<{ ok: boolean; message?: string }>;
+  /** Shared SOCIAL `/resolve` implementation (index-wired or default). */
+  readonly resolveSocialMarket?: (
+    request: TelegramResolveRequest,
+  ) => Promise<ResolveSocialMarketResult>;
   /** Explicit live-trading flag (index passes `config.liveTradingEnabled`). */
   readonly liveTradingEnabled?: boolean;
   /** Optional live-trading predicate (takes precedence over the boolean). */
@@ -2636,6 +2658,77 @@ export function createTelegramBot(
     }
   }
 
+  /** `/resolve <code> YES|NO` — shared SOCIAL resolution, fail-closed. */
+  async function handleResolveCommand(
+    ctx: Context,
+    rawArgs?: string,
+  ): Promise<void> {
+    if (!ctx.chat) return;
+    const from = ctx.from;
+    if (!from) return;
+    const raw =
+      rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
+    const tokens = raw.trim().split(/\s+/).filter(Boolean);
+    const code = tokens[0] ?? "";
+    const sideRaw = (tokens[1] ?? "").toUpperCase();
+    if (!code || (sideRaw !== "YES" && sideRaw !== "NO")) {
+      await ctx.reply("Usage: /resolve <code> YES|NO");
+      return;
+    }
+    const winningSide: "YES" | "NO" = sideRaw;
+    const operatorIds = (
+      deps.operatorUserIds ?? resolveOperatorUserIds(config).operatorUserIds
+    ).map((value) => String(value));
+
+    let result: ResolveSocialMarketResult;
+    try {
+      if (deps.resolveSocialMarket) {
+        result = await deps.resolveSocialMarket({
+          platformUserId: String(from.id),
+          shortCode: code,
+          winningSide,
+          operatorIds,
+        });
+      } else {
+        if (!hasSelect(deps.db)) {
+          await ctx.reply("Resolution is unavailable right now.");
+          return;
+        }
+        result = await defaultResolveSocialMarket({
+          db: deps.db,
+          config,
+          connection: deps.connection,
+          platform: "TELEGRAM",
+          platformUserId: BigInt(from.id),
+          operatorIds,
+          shortCode: code,
+          winningSide,
+          client: deps.pmammClient,
+        });
+      }
+    } catch (error) {
+      if (error instanceof OperatorDisabledError) {
+        await ctx.reply(
+          "Market resolution is disabled (AUTHORITY_OPS_ENABLED=false).",
+        );
+        return;
+      }
+      await ctx.reply("Resolution failed. Please try again.");
+      return;
+    }
+
+    if (result.ok) {
+      const proof = result.signature
+        ? `\nhttps://solscan.io/tx/${result.signature}`
+        : "";
+      await ctx.reply(
+        `✅ Resolved ${result.shortCode} as ${result.winningSide}.${proof}`,
+      );
+      return;
+    }
+    await ctx.reply(result.message);
+  }
+
   async function handleWithdrawCommand(
     ctx: Context,
     rawArgs?: string,
@@ -2841,6 +2934,9 @@ export function createTelegramBot(
       case "join":
         await handleJoinCommand(ctx, args);
         return true;
+      case "resolve":
+        await handleResolveCommand(ctx, args);
+        return true;
       default:
         return false;
     }
@@ -2857,6 +2953,7 @@ export function createTelegramBot(
   bot.command("export", handleExportCommand);
   bot.command("wager", (ctx) => handleWagerCommand(ctx));
   bot.command("join", (ctx) => handleJoinCommand(ctx));
+  bot.command("resolve", (ctx) => handleResolveCommand(ctx));
   bot.on("message:text", async (ctx) => {
     const text = ctx.message?.text ?? "";
     if (text.startsWith("/")) {
@@ -2911,6 +3008,7 @@ export function createTelegramBot(
         { command: "withdraw", description: "Withdraw USDC or SOL to an address" },
         { command: "wager", description: "Create a market (operator)" },
         { command: "join", description: "Join a market by code" },
+        { command: "resolve", description: "Resolve a market (operator)" },
       ]);
     } catch {
       // Network failure is non-fatal; commands can be registered later.
