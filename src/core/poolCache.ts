@@ -264,3 +264,86 @@ export function quotePool(state: PoolState, params: QuoteParams): QuoteResult {
     accrualFactor,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2 — cache freshness + card-facing price helpers (additive)
+// ---------------------------------------------------------------------------
+
+/** A cached pool state older than this is considered stale for quoting. */
+export const POOL_STALE_MS = 15_000;
+
+/**
+ * True when the cached pool state is missing or has not been refreshed within
+ * `staleMs`. A non-finite/negative threshold fails safe (treated as stale).
+ */
+export function isPoolStale(
+  state: PoolState | null | undefined,
+  nowMs = Date.now(),
+  staleMs = POOL_STALE_MS,
+): boolean {
+  if (!state) return true;
+  if (!Number.isFinite(staleMs) || staleMs < 0) return true;
+  return nowMs - state.updatedAtMs > staleMs;
+}
+
+/**
+ * Current YES price in basis points, accrual-aware to exactly match the
+ * reserve scaling `quotePool` applies before pricing. When liquidity has fully
+ * decayed the initial seed price is returned instead of throwing.
+ */
+export function priceBpsFromPoolState(
+  state: PoolState,
+  nowSecs = Date.now() / 1000,
+): number {
+  const lastAccrualTs =
+    state.lastAccrualTs > 0 ? state.lastAccrualTs : state.startTs;
+  const now = Math.max(nowSecs, lastAccrualTs);
+  const lEff = computeLEff(state.lZero, state.endTs, now);
+  if (!Number.isFinite(lEff) || lEff <= 0) {
+    return clampBps(state.initialPriceBps);
+  }
+  const lPrev = computeLEff(state.lZero, state.endTs, lastAccrualTs);
+  const accrualFactor = lPrev > 0 ? Math.min(1, lEff / lPrev) : 1;
+  const x = state.reserveYes * accrualFactor;
+  const y = state.reserveNo * accrualFactor;
+  return toBps(priceFromReserves(x, y, lEff));
+}
+
+/** Aggregate cache health for `/health` and the metrics dashboard. */
+export interface PoolCacheStatus {
+  /** Number of cached markets. */
+  readonly size: number;
+  /** Number of cached markets considered stale. */
+  readonly staleCount: number;
+  /** Alias of `size` (descriptive). */
+  readonly markets: number;
+  /** Alias of `staleCount` (descriptive). */
+  readonly stale: number;
+  readonly oldestUpdatedAtMs: number | null;
+}
+
+/** Summarize the process-wide pool cache. */
+export function getPoolCacheStatus(
+  nowMs = Date.now(),
+  staleMs = POOL_STALE_MS,
+): PoolCacheStatus {
+  let stale = 0;
+  let oldestUpdatedAtMs: number | null = null;
+  for (const state of poolCache.values()) {
+    if (isPoolStale(state, nowMs, staleMs)) stale += 1;
+    if (
+      oldestUpdatedAtMs === null ||
+      state.updatedAtMs < oldestUpdatedAtMs
+    ) {
+      oldestUpdatedAtMs = state.updatedAtMs;
+    }
+  }
+  const size = poolCache.size;
+  return {
+    size,
+    staleCount: stale,
+    markets: size,
+    stale,
+    oldestUpdatedAtMs,
+  };
+}

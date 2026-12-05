@@ -1,0 +1,621 @@
+/**
+ * 3-tier priority card broadcaster — the SOLE owner of live card edits.
+ *
+ * Trade handlers mark syndications `is_dirty`; this worker flushes with a
+ * Hot 5s / Warm 20s / Idle 60s cadence, abiding `message is not modified`,
+ * `429` per-chat + global backoff, and `403` kicked-chat pruning that NEVER
+ * blocks fan-out to healthy sibling chats.
+ */
+import { desc, eq, inArray, sql } from "drizzle-orm";
+
+import type { Database } from "../db";
+import { groupSyndications, lpPositions, markets } from "../db/schema";
+import type { CardButton, CardStatus } from "../bots/cardRenderer";
+import { getPoolState, priceBpsFromPoolState } from "../core/poolCache";
+
+// ---------------------------------------------------------------------------
+// Tier + policy
+// ---------------------------------------------------------------------------
+
+export type BroadcastTier = "HOT" | "WARM" | "IDLE";
+
+export interface TierPolicy {
+  readonly intervalMs: number;
+  readonly minDeltaBps: number;
+}
+
+const TIER_POLICY: Record<BroadcastTier, TierPolicy> = {
+  HOT: { intervalMs: 5_000, minDeltaBps: 100 },
+  WARM: { intervalMs: 20_000, minDeltaBps: 200 },
+  IDLE: { intervalMs: 60_000, minDeltaBps: 500 },
+};
+
+/** Derive the chat tier from its last activity timestamp. */
+export function tierFor(
+  lastActivityAt: number | Date | null | undefined,
+  nowMs = Date.now(),
+): BroadcastTier {
+  if (lastActivityAt == null) return "IDLE";
+  const ts =
+    lastActivityAt instanceof Date ? lastActivityAt.getTime() : lastActivityAt;
+  if (!Number.isFinite(ts)) return "IDLE";
+  const age = nowMs - ts;
+  if (age < 5 * 60_000) return "HOT";
+  if (age < 60 * 60_000) return "WARM";
+  return "IDLE";
+}
+
+/** Exact flush interval + minimum bps delta for a tier. */
+export function tierPolicy(tier: BroadcastTier): TierPolicy {
+  return TIER_POLICY[tier];
+}
+
+export interface ShouldFlushInput {
+  readonly tier: BroadcastTier;
+  readonly lastRenderedBps: number | null;
+  readonly liveBps: number;
+  readonly lastEditedAtMs: number | null;
+  readonly nowMs: number;
+  readonly statusChanged?: boolean;
+  readonly terminal?: boolean;
+  readonly manualRefresh?: boolean;
+}
+
+/**
+ * Decide whether a card should be re-rendered right now. Status changes,
+ * terminal statuses and manual refreshes always win; otherwise the tier's
+ * interval and bps delta both gate the flush.
+ */
+export function shouldFlush(input: ShouldFlushInput): boolean {
+  if (input.statusChanged || input.terminal || input.manualRefresh) {
+    return true;
+  }
+  if (input.lastRenderedBps == null) return true;
+  const policy = tierPolicy(input.tier);
+  if (
+    input.lastEditedAtMs != null &&
+    input.nowMs - input.lastEditedAtMs < policy.intervalMs
+  ) {
+    return false;
+  }
+  return Math.abs(input.liveBps - input.lastRenderedBps) >= policy.minDeltaBps;
+}
+
+// ---------------------------------------------------------------------------
+// Telegram edit error classification
+// ---------------------------------------------------------------------------
+
+export type TelegramEditErrorKind =
+  | "MESSAGE_NOT_MODIFIED"
+  | "RETRY_AFTER"
+  | "CHAT_GONE"
+  | "BAD_REQUEST"
+  | "PERMANENT"
+  | "TRANSIENT"
+  | "UNKNOWN";
+
+export interface TelegramEditErrorClassification {
+  readonly kind: TelegramEditErrorKind;
+  readonly retryAfterSec?: number;
+  readonly global?: boolean;
+}
+
+interface TelegramLikeError {
+  error_code?: number;
+  status?: number;
+  statusCode?: number;
+  description?: string;
+  message?: string;
+  parameters?: { retry_after?: number };
+  global?: boolean;
+}
+
+function retryAfterFromDescription(description: string): number | undefined {
+  const match = /retry after (\d+)/i.exec(description);
+  return match ? Number(match[1]) : undefined;
+}
+
+/** Map a thrown Telegram edit error into an actionable class. */
+export function classifyTelegramEditError(
+  error: unknown,
+): TelegramEditErrorClassification {
+  if (!error || typeof error !== "object") {
+    return { kind: "UNKNOWN" };
+  }
+  const candidate = error as TelegramLikeError;
+  const code = candidate.error_code ?? candidate.status ?? candidate.statusCode;
+  const description = `${candidate.description ?? ""} ${candidate.message ?? ""}`;
+
+  if (code === 429) {
+    const retryAfterSec =
+      candidate.parameters?.retry_after ??
+      retryAfterFromDescription(description) ??
+      1;
+    return {
+      kind: "RETRY_AFTER",
+      retryAfterSec,
+      global: candidate.global === true,
+    };
+  }
+  if (code === 400 && /message is not modified/i.test(description)) {
+    return { kind: "MESSAGE_NOT_MODIFIED" };
+  }
+  if (code === 403) {
+    return { kind: "CHAT_GONE" };
+  }
+  if (
+    code === 400 &&
+    /(message to edit not found|message can't be edited|cannot be edited)/i.test(
+      description,
+    )
+  ) {
+    return { kind: "CHAT_GONE" };
+  }
+  if (code === 400) {
+    return { kind: "BAD_REQUEST" };
+  }
+  if (code === 401 || code === 404) {
+    return { kind: "PERMANENT" };
+  }
+  if (typeof code === "number" && code >= 500) {
+    return { kind: "TRANSIENT" };
+  }
+  if (code === undefined) {
+    // Transport / network errors without a Telegram error code.
+    return { kind: "TRANSIENT" };
+  }
+  return { kind: "UNKNOWN" };
+}
+
+// ---------------------------------------------------------------------------
+// Broadcaster
+// ---------------------------------------------------------------------------
+
+export interface BroadcastTarget {
+  readonly marketPda: string;
+  readonly platform: "TELEGRAM" | "DISCORD";
+  readonly chatId: string;
+  readonly cardMessageId: string | null;
+  readonly lastRenderedBps: number | null;
+  readonly lastActivityAt: number | Date;
+  readonly lastEditedAtMs: number | null;
+  readonly isDirty: boolean;
+  /** Optional card-render fields (populated by the Postgres repository). */
+  readonly syndicationId?: string;
+  readonly liveBps?: number;
+  readonly status?: CardStatus;
+  readonly shortCode?: string;
+  readonly question?: string;
+  readonly poolUsdcE6?: bigint;
+  readonly volumeUsdcE6?: bigint;
+  readonly uniqueTraders?: number;
+  readonly chatCount?: number;
+  readonly expiryTs?: bigint;
+  readonly presetAsset?: "USDC" | "SOL";
+  readonly asset?: "USDC" | "SOL";
+  readonly devSafetyCaps?: boolean;
+  readonly winningSide?: "YES" | "NO" | null;
+  readonly resolver?:
+    | { readonly kind: "AUTO" }
+    | { readonly kind: "ADMIN"; readonly handle: string };
+  readonly statusChanged?: boolean;
+  readonly manualRefresh?: boolean;
+}
+
+/** A rendered card payload: legacy text-only or text + inline buttons. */
+export type CardRenderResult =
+  | string
+  | { readonly text: string; readonly buttons?: CardButton[][] };
+
+export interface BroadcastLogger {
+  trace?: (...args: unknown[]) => void;
+  debug?: (...args: unknown[]) => void;
+  info?: (...args: unknown[]) => void;
+  warn?: (...args: unknown[]) => void;
+  error?: (...args: unknown[]) => void;
+  fatal?: (...args: unknown[]) => void;
+}
+
+export interface BroadcastFlushResult {
+  edited: number;
+  skipped: number;
+  gone: number;
+  failed: number;
+}
+
+export interface CardBroadcasterOptions {
+  readonly loadTargets: () => Promise<BroadcastTarget[]>;
+  readonly renderCard: (target: BroadcastTarget) => CardRenderResult;
+  readonly editCard: (
+    target: BroadcastTarget,
+    text: string,
+    buttons?: CardButton[][],
+  ) => Promise<unknown>;
+  readonly markRendered: (target: BroadcastTarget) => Promise<void>;
+  readonly markGone: (target: BroadcastTarget) => Promise<void>;
+  readonly markDirty: (target: BroadcastTarget) => Promise<void>;
+  readonly now?: () => number;
+  readonly logger?: BroadcastLogger;
+  readonly tickIntervalMs?: number;
+}
+
+type Outcome = "edited" | "skipped" | "gone" | "failed";
+
+export class CardBroadcaster {
+  private readonly options: CardBroadcasterOptions;
+  private readonly now: () => number;
+  private readonly tickIntervalMs: number;
+  private running = false;
+  private timer?: ReturnType<typeof setInterval>;
+  private ticking = false;
+
+  private globalBackoffUntil = 0;
+  private readonly chatBackoff = new Map<string, number>();
+  private readonly refreshRequests = new Set<string>();
+
+  constructor(options: CardBroadcasterOptions) {
+    this.options = options;
+    this.now = options.now ?? Date.now;
+    this.tickIntervalMs = options.tickIntervalMs ?? 2_000;
+  }
+
+  /** One fan-out pass. Honors per-chat and global 429 backoff windows. */
+  async flushOnce(nowMs = this.now()): Promise<BroadcastFlushResult> {
+    const result: BroadcastFlushResult = {
+      edited: 0,
+      skipped: 0,
+      gone: 0,
+      failed: 0,
+    };
+    if (this.ticking) return result;
+    this.ticking = true;
+    try {
+      const targets = await this.options.loadTargets();
+      if (nowMs < this.globalBackoffUntil) {
+        result.skipped = targets.length;
+        return result;
+      }
+
+      const outcomes = await Promise.allSettled(
+        targets.map((target) => this.process(target, nowMs)),
+      );
+      for (const settled of outcomes) {
+        const outcome: Outcome =
+          settled.status === "fulfilled" ? settled.value : "failed";
+        if (outcome === "edited") result.edited += 1;
+        else if (outcome === "gone") result.gone += 1;
+        else if (outcome === "skipped") result.skipped += 1;
+        else result.failed += 1;
+      }
+      return result;
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  /** Alias of `flushOnce` for callers that prefer a tick phrasing. */
+  async tickOnce(nowMs = this.now()): Promise<BroadcastFlushResult> {
+    return this.flushOnce(nowMs);
+  }
+
+  /** Manually force a refresh of a syndication on the next pass. */
+  requestRefresh(target: BroadcastTarget): void {
+    const key = this.targetKey(target);
+    this.refreshRequests.add(key);
+    void this.options.markDirty(target).catch(() => undefined);
+    if (target.syndicationId) {
+      this.refreshRequests.add(target.syndicationId);
+    }
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.timer = setInterval(() => {
+      // DB outages / render failures must never become unhandled rejections.
+      void this.flushOnce().catch((error) => {
+        this.options.logger?.warn?.("broadcaster: flush failed", error);
+      });
+    }, this.tickIntervalMs);
+    (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  stop(): void {
+    this.running = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private targetKey(target: BroadcastTarget): string {
+    return target.syndicationId ?? `${target.platform}:${target.chatId}`;
+  }
+
+  private async process(
+    target: BroadcastTarget,
+    nowMs: number,
+  ): Promise<Outcome> {
+    const chatKey = `${target.platform}:${target.chatId}`;
+    const chatUntil = this.chatBackoff.get(chatKey) ?? 0;
+    if (nowMs < chatUntil) return "skipped";
+
+    if (!target.cardMessageId) return "skipped";
+
+    const tier = tierFor(target.lastActivityAt, nowMs);
+    const liveBps =
+      typeof target.liveBps === "number"
+        ? target.liveBps
+        : (target.lastRenderedBps ?? 0);
+    const manualRefresh =
+      this.refreshRequests.has(this.targetKey(target)) ||
+      target.manualRefresh === true;
+    const terminal =
+      target.status === "RESOLVED" || target.status === "REFUNDED";
+
+    const flush = shouldFlush({
+      tier,
+      lastRenderedBps: target.lastRenderedBps,
+      liveBps,
+      lastEditedAtMs: target.lastEditedAtMs,
+      nowMs,
+      statusChanged: target.statusChanged,
+      terminal,
+      manualRefresh,
+    });
+    if (!flush) return "skipped";
+
+    const rendered = this.options.renderCard(target);
+    const text = typeof rendered === "string" ? rendered : rendered.text;
+    const buttons = typeof rendered === "string" ? undefined : rendered.buttons;
+    try {
+      await this.options.editCard(target, text, buttons);
+      await this.options.markRendered(target);
+      this.refreshRequests.delete(this.targetKey(target));
+      return "edited";
+    } catch (error) {
+      const classified = classifyTelegramEditError(error);
+      switch (classified.kind) {
+        case "MESSAGE_NOT_MODIFIED":
+          await this.options.markRendered(target).catch(() => undefined);
+          this.refreshRequests.delete(this.targetKey(target));
+          return "skipped";
+        case "CHAT_GONE":
+          await this.options.markGone(target).catch(() => undefined);
+          this.refreshRequests.delete(this.targetKey(target));
+          return "gone";
+        case "RETRY_AFTER": {
+          const delayMs = (classified.retryAfterSec ?? 1) * 1_000;
+          this.chatBackoff.set(chatKey, nowMs + delayMs);
+          if (classified.global) {
+            this.globalBackoffUntil = Math.max(
+              this.globalBackoffUntil,
+              nowMs + delayMs,
+            );
+          }
+          return "skipped";
+        }
+        default:
+          await this.options.markDirty(target).catch(() => undefined);
+          return "failed";
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Platform adapters + Postgres repository (runtime wiring for index.ts)
+// ---------------------------------------------------------------------------
+
+export interface CardEditAdapter {
+  readonly platform: "TELEGRAM" | "DISCORD";
+  editCard(
+    target: BroadcastTarget,
+    text: string,
+    buttons?: CardButton[][],
+  ): Promise<void>;
+}
+
+/** Minimal grammY `Api` surface needed to edit a card. */
+export interface TelegramCardApi {
+  editMessageText(
+    chatId: string,
+    messageId: number,
+    text: string,
+    other?: {
+      parse_mode?: string;
+      reply_markup?: {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      };
+    },
+  ): Promise<unknown>;
+}
+
+function toInlineKeyboard(
+  buttons?: CardButton[][],
+): { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } | undefined {
+  if (!buttons || buttons.length === 0) return undefined;
+  return {
+    inline_keyboard: buttons.map((row) =>
+      row.map((button) => ({
+        text: button.text,
+        callback_data: button.callbackData,
+      })),
+    ),
+  };
+}
+
+/** Telegram adapter; Phase 3 adds a Discord adapter with the same interface. */
+export function createTelegramCardAdapter(api: TelegramCardApi): CardEditAdapter {
+  return {
+    platform: "TELEGRAM",
+    async editCard(target, text, buttons) {
+      const messageId = Number(target.cardMessageId);
+      if (!Number.isFinite(messageId)) {
+        throw new Error("invalid card message id");
+      }
+      const replyMarkup = toInlineKeyboard(buttons);
+      await api.editMessageText(target.chatId, messageId, text, {
+        parse_mode: "HTML",
+        // H1: always carry quick-bet buttons so edits never strip them.
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      });
+    },
+  };
+}
+
+export interface SyndicationRepository {
+  listDirty(limit?: number): Promise<BroadcastTarget[]>;
+  markFlushed(target: BroadcastTarget): Promise<void>;
+  clearCardMessage(target: BroadcastTarget): Promise<void>;
+  markDirty(target: BroadcastTarget): Promise<void>;
+}
+
+/** Postgres-backed syndication repository (join `group_syndications`/`markets`). */
+export function createPostgresSyndicationRepository(
+  db: Database,
+  options: { readonly devSafetyCaps?: boolean } = {},
+): SyndicationRepository {
+  return {
+    async listDirty(limit = 200) {
+      const rows = await db
+        .select({
+          id: groupSyndications.id,
+          marketPda: groupSyndications.marketPda,
+          platform: groupSyndications.platform,
+          chatId: groupSyndications.chatId,
+          cardMessageId: groupSyndications.cardMessageId,
+          lastRenderedBps: groupSyndications.lastRenderedBps,
+          lastActivityAt: groupSyndications.lastActivityAt,
+          lastEditedAt: groupSyndications.lastEditedAt,
+          isDirty: groupSyndications.isDirty,
+          shortCode: markets.shortCode,
+          question: markets.question,
+          status: markets.status,
+          marketType: markets.marketType,
+          resolverHandle: markets.resolverHandle,
+          poolUsdcE6: markets.poolUsdcE6,
+          volumeUsdcE6: markets.volumeUsdcE6,
+          uniqueTraders: markets.uniqueTraders,
+          expiryTs: markets.expiryTs,
+          yesPriceBps: markets.yesPriceBps,
+          winningSide: markets.winningSide,
+        })
+        .from(groupSyndications)
+        .innerJoin(
+          markets,
+          eq(groupSyndications.marketPda, markets.marketPda),
+        )
+        .where(eq(groupSyndications.isDirty, true))
+        .orderBy(desc(groupSyndications.lastActivityAt))
+        .limit(limit);
+
+      // H1: real per-market syndicated chat count (not a hardcoded 0).
+      const marketIds = [...new Set(rows.map((row) => row.marketPda))];
+      const chatCounts = new Map<string, number>();
+      const activeLpDepth = new Map<string, bigint>();
+      const hasLpPositions = new Set<string>();
+      if (marketIds.length > 0) {
+        const countRows = await db
+          .select({
+            marketPda: groupSyndications.marketPda,
+            count: sql<number>`count(*)::int`,
+          })
+          .from(groupSyndications)
+          .where(inArray(groupSyndications.marketPda, marketIds))
+          .groupBy(groupSyndications.marketPda);
+        for (const countRow of countRows) {
+          chatCounts.set(countRow.marketPda, countRow.count);
+        }
+
+        // F4: active LP depth (0 when all LPs withdraw; fallback only when no rows).
+        const lpRows = await db
+          .select({
+            marketPda: lpPositions.marketPda,
+            count: sql<number>`count(*)::int`,
+            active: sql<string>`coalesce(sum(${lpPositions.usdcContributedE6}) filter (where ${lpPositions.withdrawn} = false), 0)::text`,
+          })
+          .from(lpPositions)
+          .where(inArray(lpPositions.marketPda, marketIds))
+          .groupBy(lpPositions.marketPda);
+        for (const lpRow of lpRows) {
+          hasLpPositions.add(lpRow.marketPda);
+          activeLpDepth.set(lpRow.marketPda, BigInt(lpRow.active ?? "0"));
+        }
+      }
+
+      return rows.map((row) => {
+        const state = getPoolState(row.marketPda);
+        const effectivePoolUsdcE6 = hasLpPositions.has(row.marketPda)
+          ? (activeLpDepth.get(row.marketPda) ?? 0n)
+          : row.poolUsdcE6;
+        return {
+          syndicationId: row.id,
+          marketPda: row.marketPda,
+          platform: row.platform,
+          chatId: row.chatId,
+          cardMessageId: row.cardMessageId,
+          lastRenderedBps: row.lastRenderedBps,
+          lastActivityAt: row.lastActivityAt.getTime(),
+          lastEditedAtMs: row.lastEditedAt ? row.lastEditedAt.getTime() : null,
+          isDirty: row.isDirty,
+          status: row.status,
+          shortCode: row.shortCode,
+          question: row.question,
+          poolUsdcE6: effectivePoolUsdcE6,
+          volumeUsdcE6: row.volumeUsdcE6,
+          uniqueTraders: row.uniqueTraders,
+          chatCount: chatCounts.get(row.marketPda) ?? 0,
+          expiryTs: row.expiryTs,
+          presetAsset: "USDC",
+          asset: "USDC",
+          winningSide: row.winningSide ?? null,
+          devSafetyCaps: options.devSafetyCaps ?? true,
+          resolver:
+            row.marketType === "PRICE_PYTH"
+              ? { kind: "AUTO" }
+              : { kind: "ADMIN", handle: row.resolverHandle ?? "" },
+          liveBps: state
+            ? priceBpsFromPoolState(state)
+            : row.yesPriceBps,
+        } satisfies BroadcastTarget;
+      });
+    },
+    async markFlushed(target) {
+      if (!target.syndicationId) return;
+      const renderedBps = target.liveBps ?? target.lastRenderedBps ?? 0;
+      // M3 self-healing: only clear `is_dirty` when the persisted market price
+      // still matches what was just rendered. If a concurrent listener update
+      // advanced it, the row stays dirty for the next tier tick.
+      await db
+        .update(groupSyndications)
+        .set({
+          lastRenderedBps: renderedBps,
+          lastEditedAt: new Date(),
+          isDirty: sql<boolean>`coalesce(
+            (select m.yes_price_bps <> ${renderedBps}
+               from ${markets} as m
+              where m.market_pda = ${groupSyndications.marketPda}),
+            false
+          )`,
+        })
+        .where(eq(groupSyndications.id, target.syndicationId));
+    },
+    async clearCardMessage(target) {
+      if (!target.syndicationId) return;
+      // Neon Decision: 403 kicked-chat pruning clears card_message_id + dirty,
+      // never deletes the syndication row.
+      await db
+        .update(groupSyndications)
+        .set({ cardMessageId: null, isDirty: false })
+        .where(eq(groupSyndications.id, target.syndicationId));
+    },
+    async markDirty(target) {
+      if (!target.syndicationId) return;
+      await db
+        .update(groupSyndications)
+        .set({ isDirty: true })
+        .where(eq(groupSyndications.id, target.syndicationId));
+    },
+  };
+}

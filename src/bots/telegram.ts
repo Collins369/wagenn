@@ -1,0 +1,2055 @@
+/**
+ * grammY Telegram bot (Bot API 10.3).
+ *
+ * Safety invariants enforced here:
+ *   - User-specific quotes/confirmations use `ephemeral_message_parameters`
+ *     inside the 15s callback window; a failure NEVER falls back to the public
+ *     group (only `answerCallbackQuery({ show_alert })` or a private DM).
+ *   - `deleteEphemeralMessage` is called on confirm AND cancel whenever the
+ *     ephemeral id is known.
+ *   - DM-only key import deletes the message immediately (even on invalid
+ *     input) and never logs raw payloads; key export is DM-only and auto-deletes
+ *     after 30 seconds.
+ *   - Trade handlers only mark `group_syndications.is_dirty` + activity; they
+ *     NEVER edit a card message directly.
+ *
+ * This module never reads a private key or the master custody key; wallet
+ * operations are delegated to `src/wallet/manager.ts`.
+ */
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { Bot, type Context } from "grammy";
+
+import {
+  DEV_SAFETY_CAPS,
+  SAFETY_LIMITS,
+  resolveOperatorUserIds,
+  type AppConfig,
+} from "../config";
+import type { Database } from "../db";
+import {
+  groupSyndications,
+  lpPositions,
+  markets,
+  trades,
+  users,
+} from "../db/schema";
+import {
+  MAX_IMPORT_BYTES,
+  exportUserSecretKeyBase58,
+  getUserByPlatformIdentity,
+  provisionWallet as defaultProvisionWallet,
+  type PlatformIdentity,
+} from "../wallet/manager";
+import {
+  getPoolState,
+  isPoolStale,
+  priceBpsFromPoolState,
+  quotePool,
+  type PoolState,
+} from "../core/poolCache";
+import {
+  decodeCallbackData,
+  encodeCallbackData,
+  formatUsdc,
+  renderCard,
+  type CallbackPayload,
+  type CardButton,
+  type CardResolver,
+  type MarketCardModel,
+} from "./cardRenderer";
+import {
+  ConfirmNonceStore,
+  type ConfirmBinding,
+  type ConfirmNonceMeta,
+} from "./confirmNonce";
+import { OperatorDisabledError } from "./authorityOps";
+
+const BETA_DISCLOSURE =
+  "Beta · PREDICT pm-AMM is currently unaudited · Micro-stakes ($1–$25) recommended";
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+export interface TelegramLogger {
+  trace?: (...args: unknown[]) => void;
+  debug?: (...args: unknown[]) => void;
+  info?: (...args: unknown[]) => void;
+  warn?: (...args: unknown[]) => void;
+  error?: (...args: unknown[]) => void;
+  fatal?: (...args: unknown[]) => void;
+}
+
+export interface MarketLookup {
+  readonly marketPda: string;
+  readonly shortCode: string;
+  readonly question: string;
+  readonly poolUsdcE6: bigint;
+  readonly status: string;
+  readonly volumeUsdcE6?: bigint;
+  readonly uniqueTraders?: number;
+  readonly expiryTs?: bigint;
+  readonly winningSide?: "YES" | "NO" | null;
+  readonly resolver?: CardResolver;
+  readonly chatCount?: number;
+}
+
+export interface TelegramWagerRequest {
+  readonly userId: string;
+  readonly marketPda: string | undefined;
+  readonly side: "YES" | "NO";
+  readonly asset: "USDC" | "SOL";
+  readonly amountRaw: bigint;
+  readonly sourceChatId?: string;
+}
+
+export interface TelegramBotDeps {
+  readonly mode?: "webhook" | "polling";
+  readonly db?: Database;
+  readonly logger?: TelegramLogger;
+  readonly now?: () => number;
+  readonly scheduleDelete?: (fn: () => void, delayMs: number) => void;
+  readonly provisionWallet?: (params: unknown) => Promise<unknown>;
+  readonly loadKeyExport?: () => Promise<{ text: string }>;
+  readonly authorityOps?: {
+    createMarket: (params: unknown) => Promise<unknown>;
+  };
+  readonly loadMarketByCode?: (shortCode: string) => Promise<MarketLookup | null>;
+  readonly executeWager?: (
+    request: TelegramWagerRequest,
+  ) => Promise<{ ok: boolean; message?: string }>;
+  /** Explicit live-trading flag (index passes `config.liveTradingEnabled`). */
+  readonly liveTradingEnabled?: boolean;
+  /** Optional live-trading predicate (takes precedence over the boolean). */
+  readonly isLiveTradingEnabled?: () => boolean;
+  /** WS-backed market freshness (connected + heartbeat + synced). */
+  readonly isMarketFresh?: (marketPda: string) => boolean;
+  /** On-demand on-chain refresh into `poolCache` when the cache is stale. */
+  readonly refreshMarketState?: (
+    marketPda: string,
+  ) => Promise<PoolState | null>;
+  /** Estimate missing outcome ATAs + dynamic USDC rent reimbursement for quotes. */
+  readonly estimateAtaSetup?: (
+    userId: string,
+    marketPda: string,
+  ) => Promise<{ missingAtaCount: number; rentReimbUsdcE6: bigint }>;
+  readonly nonceStore?: ConfirmNonceStore;
+  /** Explicit operator allowlist for /wager (in addition to ADMIN_TG_CHAT_ID). */
+  readonly operatorUserIds?: Array<string | number | bigint>;
+  /** Live SOL/USD (micro-USD) used to convert USDC↔SOL quote previews. */
+  readonly getSolUsdE6?: () => Promise<bigint> | bigint;
+  /** Flag-gated USDC/SOL self-withdrawal executor (wired in index.ts). */
+  readonly executeWithdrawal?: (request: {
+    userId: string;
+    asset: "USDC" | "SOL";
+    amountRaw: bigint;
+    destination: string;
+    idempotencyKey?: string;
+  }) => Promise<{
+    executed: boolean;
+    signature?: string | null;
+    reason?: string;
+  }>;
+  /** Flag-gated Tier 1 Co-Host liquidity deposit (wired in index.ts). */
+  readonly depositLiquidity?: (request: {
+    userId: string;
+    marketPda: string;
+    shortCode: string;
+    chatId: string;
+    amountUsdcE6: bigint;
+    idempotencyKey?: string;
+  }) => Promise<{
+    executed: boolean;
+    signature?: string | null;
+    reason?: string;
+  }>;
+}
+
+export interface TelegramBotHandle {
+  readonly bot: Bot;
+  readonly nonceStore: ConfirmNonceStore;
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral availability + safe logging
+// ---------------------------------------------------------------------------
+
+/** True for Telegram 400s that mean ephemeral delivery is unsupported/too old. */
+export function isEphemeralUnavailable(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as {
+    error_code?: number;
+    status?: number;
+    description?: string;
+    message?: string;
+  };
+  const code = candidate.error_code ?? candidate.status;
+  if (code !== 400) return false;
+  const description = `${candidate.description ?? ""} ${
+    candidate.message ?? ""
+  }`.toLowerCase();
+  if (!/(ephemeral|too old)/.test(description)) return false;
+  return /(not supported|not allowed|too old|can't be sent|cannot be sent|is too old)/.test(
+    description,
+  );
+}
+
+function sanitizeDescription(value: string): string {
+  return value
+    .slice(0, 160)
+    .replace(/https?:\/\/\S+/g, "[url]")
+    .replace(/[A-Za-z0-9+/=_-]{20,}/g, "[redacted]");
+}
+
+function describeTelegramError(error: unknown): Record<string, unknown> {
+  const candidate = error as {
+    name?: string;
+    error_code?: number;
+    status?: number;
+    method?: string;
+    description?: string;
+    ctx?: { update?: { update_id?: number } };
+  };
+  return {
+    update_id: candidate?.ctx?.update?.update_id,
+    name:
+      error instanceof Error
+        ? error.name
+        : typeof candidate?.name === "string"
+          ? candidate.name
+          : typeof error,
+    error_code: candidate?.error_code ?? candidate?.status,
+    method: candidate?.method,
+    description: sanitizeDescription(String(candidate?.description ?? "")),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Small DB capability guards (tests inject `{}` / partial fakes)
+// ---------------------------------------------------------------------------
+
+function hasSelect(db: unknown): db is Database {
+  return typeof (db as { select?: unknown } | undefined)?.select === "function";
+}
+
+function hasUpdate(db: unknown): db is Database {
+  return typeof (db as { update?: unknown } | undefined)?.update === "function";
+}
+
+function hasInsert(db: unknown): db is Database {
+  return typeof (db as { insert?: unknown } | undefined)?.insert === "function";
+}
+
+// ---------------------------------------------------------------------------
+// Bot factory
+// ---------------------------------------------------------------------------
+
+export function createTelegramBot(
+  config: AppConfig,
+  deps: TelegramBotDeps = {},
+): TelegramBotHandle {
+  const token = config.TG_BOT_TOKEN;
+  if (!token) {
+    throw new Error("TG_BOT_TOKEN is required to create the Telegram bot");
+  }
+
+  const bot = new Bot(token);
+  const now = deps.now ?? Date.now;
+  const nonceStore = deps.nonceStore ?? new ConfirmNonceStore();
+  const logger = deps.logger;
+
+  let ephemeralUnsupportedStreak = 0;
+  let ephemeralBreakerTripped = false;
+  const pendingImport = new Set<number>();
+
+  // ---- delivery helpers ---------------------------------------------------
+
+  const toInlineKeyboard = (buttons: CardButton[][]) => ({
+    inline_keyboard: buttons.map((row) =>
+      row.map((button) => ({
+        text: button.text,
+        callback_data: button.callbackData,
+      })),
+    ),
+  });
+
+  async function sendDm(ctx: Context, text: string): Promise<void> {
+    const userId = ctx.from?.id;
+    if (userId == null) return;
+    try {
+      await ctx.api.sendMessage(userId, text);
+    } catch {
+      // DM delivery is best-effort; never fall back to the public chat.
+    }
+  }
+
+  async function answerQuiet(ctx: Context): Promise<void> {
+    try {
+      await ctx.answerCallbackQuery();
+    } catch {
+      // Already answered / expired.
+    }
+  }
+
+  async function showAlert(ctx: Context, text: string): Promise<void> {
+    try {
+      await ctx.answerCallbackQuery({ text, show_alert: true });
+    } catch {
+      await sendDm(ctx, text);
+    }
+  }
+
+  async function sendEphemeral(
+    ctx: Context,
+    text: string,
+    buttons?: CardButton[][],
+  ): Promise<{ ephemeralMessageId?: number } | null> {
+    const callback = ctx.callbackQuery;
+    const chatId = ctx.chat?.id;
+    if (!callback || chatId == null) return null;
+    if (ephemeralBreakerTripped) {
+      // Process-wide breaker: never attempt ephemeral sends again this session.
+      await showAlert(ctx, text);
+      return null;
+    }
+    try {
+      const message = await ctx.api.sendMessage(chatId, text, {
+        parse_mode: "HTML",
+        ...(buttons ? { reply_markup: toInlineKeyboard(buttons) } : {}),
+        ephemeral_message_parameters: {
+          receiver_user_id: callback.from.id,
+          callback_query_id: callback.id,
+          replace_callback_query_message: false,
+        },
+      });
+      ephemeralUnsupportedStreak = 0;
+      const ephemeralMessageId = (
+        message as { ephemeral_message_id?: number }
+      ).ephemeral_message_id;
+      return {
+        ephemeralMessageId:
+          typeof ephemeralMessageId === "number"
+            ? ephemeralMessageId
+            : undefined,
+      };
+    } catch (error) {
+      if (isEphemeralUnavailable(error)) {
+        ephemeralUnsupportedStreak += 1;
+        if (ephemeralUnsupportedStreak >= 2) {
+          ephemeralBreakerTripped = true;
+          logger?.warn?.("telegram: ephemeral breaker tripped");
+        }
+      }
+      // ZERO-LEAK fallback: answerCallbackQuery(show_alert) or private DM only.
+      await showAlert(ctx, text);
+      await sendDm(ctx, text);
+      return null;
+    }
+  }
+
+  async function deleteEphemeral(
+    ctx: Context,
+    meta: ConfirmNonceMeta,
+  ): Promise<void> {
+    if (
+      typeof meta.ephemeralMessageId !== "number" ||
+      typeof meta.receiverUserId !== "number" ||
+      meta.chatId == null
+    ) {
+      return;
+    }
+    try {
+      await ctx.api.deleteEphemeralMessage(
+        meta.chatId,
+        meta.receiverUserId,
+        meta.ephemeralMessageId,
+      );
+    } catch {
+      // Deletion is best-effort; the message also expires server-side.
+    }
+  }
+
+  function scheduleDelete(
+    fn: () => void,
+    delayMs: number,
+  ): void {
+    if (deps.scheduleDelete) {
+      deps.scheduleDelete(fn, delayMs);
+      return;
+    }
+    const timer = setTimeout(fn, delayMs);
+    (timer as { unref?: () => void }).unref?.();
+  }
+
+  /** Sensible ceiling for a self-service per-transaction USDC cap ($1,000). */
+  const MAX_TX_CAP_USDC_E6 = 1_000_000_000n;
+
+  function parseUsdcAmount(raw: string): bigint | null {
+    return parseMinorUnits(raw, 6);
+  }
+
+  /** Strict decimal → integer minor units (no float math). */
+  function parseMinorUnits(raw: string, decimals: number): bigint | null {
+    const cleaned = raw.replace(/[$,\s]/g, "");
+    const match = /^(\d+)(?:\.(\d+))?$/.exec(cleaned);
+    if (!match) return null;
+    const fraction = match[2] ?? "";
+    if (fraction.length > decimals) return null;
+    const scale = 10n ** BigInt(decimals);
+    const frac = BigInt(fraction.padEnd(decimals, "0") || "0");
+    const value = BigInt(match[1] ?? "0") * scale + frac;
+    return value > 0n ? value : null;
+  }
+
+  function formatMinorUnits(
+    asset: "USDC" | "SOL",
+    amount: bigint,
+  ): string {
+    const decimals = asset === "USDC" ? 6 : 9;
+    const scale = 10n ** BigInt(decimals);
+    const whole = amount / scale;
+    const fraction = (amount % scale)
+      .toString()
+      .padStart(decimals, "0")
+      .replace(/0+$/, "");
+    return fraction.length > 0 ? `${whole}.${fraction}` : `${whole}`;
+  }
+
+  async function resolveSolUsdE6(): Promise<bigint | null> {
+    if (!deps.getSolUsdE6) return null;
+    try {
+      const value = await deps.getSolUsdE6();
+      return typeof value === "bigint" && value > 0n ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function convertAmount(
+    amount: bigint,
+    from: "USDC" | "SOL",
+    to: "USDC" | "SOL",
+    extraUsdcE6 = 0n,
+  ): Promise<bigint> {
+    if (from === to) return amount;
+    const solUsdE6 = await resolveSolUsdE6();
+    if (to === "SOL") {
+      // micro-USDC (+ any first-market ATA rent) -> lamports with +3% buffer so
+      // even at 200 bps slippage the post-Jupiter output clears ($1.00 + ataRent).
+      if (solUsdE6 && solUsdE6 > 0n) {
+        const targetUsdcE6 = amount + (extraUsdcE6 > 0n ? extraUsdcE6 : 0n);
+        const bufferedUsdcE6 = (targetUsdcE6 * 10_300n + 9_999n) / 10_000n;
+        let lamports = (bufferedUsdcE6 * 1_000_000_000n + solUsdE6 - 1n) / solUsdE6;
+        if (lamports < 10_000_000n) lamports = 10_000_000n;
+        if (config.devSafetyCaps && lamports > 30_000_000n) {
+          lamports = 30_000_000n;
+        }
+        return lamports;
+      }
+      return 20_000_000n;
+    }
+    // lamports -> micro-USDC
+    if (solUsdE6 && solUsdE6 > 0n) {
+      return (amount * solUsdE6) / 1_000_000_000n;
+    }
+    return 2_000_000n;
+  }
+
+  function toCardModel(
+    market: MarketLookup,
+    chatCount = market.chatCount ?? 0,
+  ): MarketCardModel {
+    const state = getPoolState(market.marketPda);
+    return {
+      shortCode: market.shortCode,
+      question: market.question,
+      status: market.status as MarketCardModel["status"],
+      yesPriceBps: state ? priceBpsFromPoolState(state) : 5_000,
+      poolUsdcE6: market.poolUsdcE6,
+      volumeUsdcE6: market.volumeUsdcE6 ?? 0n,
+      uniqueTraders: market.uniqueTraders ?? 0,
+      chatCount,
+      expiryTs: market.expiryTs ?? BigInt(Math.floor(now() / 1000)),
+      resolver: market.resolver ?? { kind: "AUTO" },
+      devSafetyCaps: config.devSafetyCaps,
+      presetAsset: "USDC",
+      asset: "USDC",
+      winningSide: market.winningSide ?? null,
+    };
+  }
+
+  async function countSyndications(marketPda: string): Promise<number> {
+    if (!hasSelect(deps.db)) return 0;
+    try {
+      const rows = await deps.db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(groupSyndications)
+        .where(eq(groupSyndications.marketPda, marketPda));
+      return rows[0]?.count ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  async function sendCard(
+    ctx: Context,
+    model: MarketCardModel,
+  ): Promise<{ messageId: number; renderedBps: number } | null> {
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return null;
+    const rendered = renderCard(model);
+    const message = await ctx.api.sendMessage(chatId, rendered.text, {
+      parse_mode: "HTML",
+      reply_markup: toInlineKeyboard(rendered.buttons),
+    });
+    return { messageId: message.message_id, renderedBps: model.yesPriceBps };
+  }
+
+  async function buildWagerPreview(
+    binding: ConfirmBinding,
+    market: MarketLookup | null,
+  ): Promise<string> {
+    const amountLabel =
+      binding.asset === "USDC"
+        ? `${(Number(binding.amountRaw) / 1_000_000).toFixed(2)} USDC`
+        : `${(Number(binding.amountRaw) / 1_000_000_000).toFixed(2)} SOL`;
+    let preview = `${binding.side} ${amountLabel} on ${binding.shortCode}`;
+    if (!market) return preview;
+
+    const isFresh = (candidate: PoolState | undefined): boolean =>
+      candidate != null &&
+      (!isPoolStale(candidate) ||
+        deps.isMarketFresh?.(market.marketPda) === true);
+
+    let state = getPoolState(market.marketPda);
+    if (!isFresh(state)) {
+      // On-demand refresh when the WS cache is stale/missing/zombie.
+      try {
+        const refreshed = await deps.refreshMarketState?.(market.marketPda);
+        if (refreshed) state = refreshed;
+      } catch {
+        // Fall through to the stale warning below.
+      }
+    }
+    if (!state || !isFresh(state)) {
+      return `${preview}\n⚠️ Live price is stale; it will refresh before execution.`;
+    }
+    let quoteAmount = binding.amountRaw;
+    if (binding.asset === "SOL") {
+      const solUsdE6 = await resolveSolUsdE6();
+      if (solUsdE6 && solUsdE6 > 0n) {
+        quoteAmount = (binding.amountRaw * solUsdE6) / 1_000_000_000n;
+      }
+    }
+    let missingAtaCount = 0;
+    let rentReimbUsdcE6 = 0n;
+    if (deps.estimateAtaSetup) {
+      try {
+        const est = await deps.estimateAtaSetup(
+          binding.userId.toString(),
+          market.marketPda,
+        );
+        missingAtaCount = est.missingAtaCount;
+        rentReimbUsdcE6 = est.rentReimbUsdcE6;
+      } catch {
+        // Best-effort quote disclosure; never block the quote preview.
+      }
+    }
+    if (quoteAmount > 0n) {
+      try {
+        const quote = quotePool(state, {
+          direction: binding.side === "YES" ? "usdcToYes" : "usdcToNo",
+          amountInRaw: quoteAmount,
+          slippageBps: 200,
+          missingAtaCount,
+          rentReimbUsdcE6,
+          cardYesPriceBps: priceBpsFromPoolState(state),
+        });
+        preview += `\nEst. fill ${(quote.estFillPriceBps / 100).toFixed(2)}¢ · impact ${quote.priceImpactBps} bps`;
+      } catch {
+        // Keep the generic preview if the pool cannot be priced.
+      }
+    }
+    if (binding.asset === "USDC" && missingAtaCount > 0 && rentReimbUsdcE6 > 0n) {
+      const rentUsd = (Number(rentReimbUsdcE6) / 1_000_000).toFixed(2);
+      const totalUsd = (
+        Number(binding.amountRaw + rentReimbUsdcE6) / 1_000_000
+      ).toFixed(2);
+      preview += `\nNew market setup: +$${rentUsd} USDC (${missingAtaCount} ATA${missingAtaCount > 1 ? "s" : ""}) · Total: $${totalUsd} USDC`;
+    }
+    return preview;
+  }
+
+  // ---- market / user lookups ---------------------------------------------
+
+  async function loadMarket(shortCode: string): Promise<MarketLookup | null> {
+    if (deps.loadMarketByCode) {
+      try {
+        return await deps.loadMarketByCode(shortCode);
+      } catch {
+        return null;
+      }
+    }
+    if (!hasSelect(deps.db)) return null;
+    try {
+      const rows = await deps.db
+        .select()
+        .from(markets)
+        .where(eq(markets.shortCode, shortCode))
+        .limit(1);
+      const row = rows[0];
+      if (!row) return null;
+
+      // F4: active LP depth. When any lp_positions rows exist, the authoritative
+      // depth is SUM(usdc_contributed_e6) over non-withdrawn positions (0 when
+      // all LPs have withdrawn); only fall back to markets.pool_usdc_e6 when no
+      // LP position rows exist at all.
+      let poolUsdcE6 = row.poolUsdcE6;
+      try {
+        const lpAgg = await deps.db
+          .select({
+            count: sql<number>`count(*)::int`,
+            active: sql<string>`coalesce(sum(${lpPositions.usdcContributedE6}) filter (where ${lpPositions.withdrawn} = false), 0)::text`,
+          })
+          .from(lpPositions)
+          .where(eq(lpPositions.marketPda, row.marketPda));
+        const lp = lpAgg[0];
+        if ((lp?.count ?? 0) > 0) {
+          poolUsdcE6 = BigInt(lp?.active ?? "0");
+        }
+      } catch {
+        // Fall back to the cached market column.
+      }
+
+      return {
+        marketPda: row.marketPda,
+        shortCode: row.shortCode,
+        question: row.question,
+        poolUsdcE6,
+        status: row.status,
+        volumeUsdcE6: row.volumeUsdcE6,
+        uniqueTraders: row.uniqueTraders,
+        expiryTs: row.expiryTs,
+        winningSide: row.winningSide ?? null,
+        resolver:
+          row.marketType === "PRICE_PYTH"
+            ? { kind: "AUTO" }
+            : { kind: "ADMIN", handle: row.resolverHandle ?? "" },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function loadUser(userId: bigint) {
+    if (!hasSelect(deps.db)) return null;
+    try {
+      const identity: PlatformIdentity = {
+        platform: "TELEGRAM",
+        platformUserId: userId,
+      };
+      return await getUserByPlatformIdentity(deps.db, identity);
+    } catch {
+      return null;
+    }
+  }
+
+  async function markActivity(
+    ctx: Context,
+    marketPda: string | null,
+  ): Promise<void> {
+    if (!marketPda || !hasUpdate(deps.db)) return;
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return;
+    try {
+      await deps.db
+        .update(groupSyndications)
+        .set({ isDirty: true, lastActivityAt: new Date() })
+        .where(
+          and(
+            eq(groupSyndications.marketPda, marketPda),
+            eq(groupSyndications.platform, "TELEGRAM"),
+            eq(groupSyndications.chatId, String(chatId)),
+          ),
+        );
+    } catch {
+      // Best-effort: the broadcaster will pick the card up on its next scan.
+    }
+  }
+
+  async function loadExistingSyndication(
+    ctx: Context,
+    marketPda: string,
+  ): Promise<{
+    joinTier: "ORIGIN" | "CO_HOST" | "MIRROR";
+    adminFeeUnlocked: boolean;
+    lpDepositedUsdcE6: bigint;
+  } | null> {
+    if (!hasSelect(deps.db)) return null;
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return null;
+    try {
+      const rows = await deps.db
+        .select({
+          joinTier: groupSyndications.joinTier,
+          adminFeeUnlocked: groupSyndications.adminFeeUnlocked,
+          lpDepositedUsdcE6: groupSyndications.lpDepositedUsdcE6,
+        })
+        .from(groupSyndications)
+        .where(
+          and(
+            eq(groupSyndications.marketPda, marketPda),
+            eq(groupSyndications.platform, "TELEGRAM"),
+            eq(groupSyndications.chatId, String(chatId)),
+          ),
+        )
+        .limit(1);
+      return rows[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function upsertSyndication(
+    ctx: Context,
+    market: MarketLookup,
+    options: {
+      joinTier?: "ORIGIN" | "CO_HOST" | "MIRROR";
+      cardMessageId?: string | null;
+      renderedBps?: number | null;
+      adminFeeUnlocked?: boolean;
+      lpDepositedUsdcE6?: bigint;
+    } = {},
+  ): Promise<void> {
+    if (!hasInsert(deps.db)) return;
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return;
+    const joinTier = options.joinTier ?? "MIRROR";
+    const cardMessageId = options.cardMessageId ?? null;
+    const hasCard = cardMessageId != null;
+    const adminFeeUnlocked = options.adminFeeUnlocked ?? false;
+    const lpDepositedUsdcE6 = options.lpDepositedUsdcE6 ?? 0n;
+    try {
+      await deps.db
+        .insert(groupSyndications)
+        .values({
+          marketPda: market.marketPda,
+          platform: "TELEGRAM",
+          chatId: String(chatId),
+          chatTitle:
+            ctx.chat?.type === "private"
+              ? null
+              : ((ctx.chat as { title?: string }).title ?? null),
+          joinTier,
+          adminFeeUnlocked,
+          lpDepositedUsdcE6,
+          cardMessageId,
+          cardCreatedAt: hasCard ? new Date() : null,
+          lastRenderedBps: options.renderedBps ?? null,
+          lastEditedAt: hasCard ? new Date() : null,
+          isDirty: !hasCard,
+        })
+        .onConflictDoUpdate({
+          target: [
+            groupSyndications.marketPda,
+            groupSyndications.platform,
+            groupSyndications.chatId,
+          ],
+          set: {
+            joinTier,
+            adminFeeUnlocked,
+            lpDepositedUsdcE6,
+            chatTitle:
+              ctx.chat?.type === "private"
+                ? null
+                : ((ctx.chat as { title?: string }).title ?? null),
+            lastActivityAt: new Date(),
+            ...(hasCard
+              ? {
+                  cardMessageId,
+                  cardCreatedAt: new Date(),
+                  lastRenderedBps: options.renderedBps ?? null,
+                  lastEditedAt: new Date(),
+                  isDirty: false,
+                }
+              : { isDirty: true }),
+          },
+        });
+    } catch {
+      // Duplicate / transient DB errors are non-fatal for the command reply.
+    }
+  }
+
+  // ---- wallet onboarding --------------------------------------------------
+
+  async function sendWalletPanel(ctx: Context): Promise<void> {
+    if (ctx.chat?.id == null) return;
+    const keyboard = {
+      inline_keyboard: [
+        [
+          {
+            text: "⚡ Generate New Wallet",
+            callback_data: encodeCallbackData({
+              type: "wallet",
+              action: "GENERATE",
+            }),
+          },
+          {
+            text: "📥 Import Existing Wallet",
+            callback_data: encodeCallbackData({
+              type: "wallet",
+              action: "IMPORT",
+            }),
+          },
+        ],
+        [
+          {
+            text: "🔑 Export Key",
+            callback_data: encodeCallbackData({
+              type: "wallet",
+              action: "EXPORT",
+            }),
+          },
+          {
+            text: "📊 Portfolio",
+            callback_data: encodeCallbackData({
+              type: "wallet",
+              action: "PORTFOLIO",
+            }),
+          },
+        ],
+        [
+          {
+            text: "💸 Withdraw",
+            callback_data: encodeCallbackData({
+              type: "wallet",
+              action: "WITHDRAW",
+            }),
+          },
+          {
+            text: "🎚️ Cap",
+            callback_data: encodeCallbackData({
+              type: "wallet",
+              action: "CAP",
+            }),
+          },
+        ],
+      ],
+    };
+    await ctx.api.sendMessage(
+      ctx.chat.id,
+      `Choose how to set up your Wagenn wallet — both options are equally supported.\n\n<i>${BETA_DISCLOSURE}</i>`,
+      { parse_mode: "HTML", reply_markup: keyboard },
+    );
+  }
+
+  async function doProvision(
+    ctx: Context,
+    mode: "GENERATE" | "IMPORT",
+    payload?: string | Uint8Array,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    try {
+      const params = {
+        db: deps.db as unknown,
+        config,
+        platform: "TELEGRAM" as const,
+        platformUserId: BigInt(from.id),
+        mode,
+        importPayload: payload,
+        logger,
+      };
+      if (deps.provisionWallet) {
+        await deps.provisionWallet(params);
+      } else if (deps.db) {
+        await defaultProvisionWallet(params as never);
+      } else {
+        throw new Error("wallet custody unavailable");
+      }
+      await sendDm(
+        ctx,
+        mode === "GENERATE"
+          ? `✅ New wallet created.\n\n<i>${BETA_DISCLOSURE}</i>`
+          : "✅ Wallet imported successfully.",
+      );
+    } catch {
+      // Never log the payload (or the error, which may echo it).
+      await sendDm(
+        ctx,
+        mode === "GENERATE"
+          ? "❌ Wallet creation failed. Please try again later."
+          : "❌ Import failed. Please check the key and try again.",
+      );
+    }
+  }
+
+  async function exportKey(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private" || ctx.chat.id == null) {
+      await sendDm(ctx, "Open a private chat with me to manage your wallet.");
+      return;
+    }
+    const from = ctx.from;
+    if (!from) return;
+
+    let text: string;
+    try {
+      if (deps.loadKeyExport) {
+        text = (await deps.loadKeyExport()).text;
+      } else {
+        if (!hasSelect(deps.db)) {
+          await sendDm(ctx, "Key export is unavailable right now.");
+          return;
+        }
+        const user = await loadUser(BigInt(from.id));
+        if (!user) {
+          await sendDm(ctx, "No wallet is linked to this account yet.");
+          return;
+        }
+        text = await exportUserSecretKeyBase58(
+          deps.db,
+          config,
+          user.id,
+        );
+      }
+    } catch {
+      await sendDm(ctx, "Key export is unavailable right now.");
+      return;
+    }
+
+    const sent = await ctx.api.sendMessage(
+      ctx.chat.id,
+      `${text}\n\n<i>${BETA_DISCLOSURE}</i>`,
+      { parse_mode: "HTML" },
+    );
+    // Key exports are always auto-deleted after 30 seconds.
+    scheduleDelete(() => {
+      void ctx.api
+        .deleteMessage(ctx.chat!.id, sent.message_id)
+        .catch(() => undefined);
+    }, 30_000);
+  }
+
+  // ---- DM import (strictly private) --------------------------------------
+
+  async function handleImportText(ctx: Context, text: string): Promise<void> {
+    if (ctx.chat?.type !== "private") return;
+    const from = ctx.from;
+    // M1: only messages sent in the import flow are treated as key material.
+    // Ordinary DM messages are never deleted or parsed.
+    if (!from || !pendingImport.has(from.id)) return;
+    pendingImport.delete(from.id);
+    // Delete the message IMMEDIATELY on receipt — even if the key is invalid.
+    try {
+      await ctx.deleteMessage();
+    } catch {
+      // Already gone.
+    }
+    await doProvision(ctx, "IMPORT", text);
+  }
+
+  async function handleImportDocument(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private") return;
+    const from = ctx.from;
+    // M1: `.json` uploads are only key material inside the import flow.
+    if (!from || !pendingImport.has(from.id)) return;
+    pendingImport.delete(from.id);
+    try {
+      await ctx.deleteMessage();
+    } catch {
+      // Already gone.
+    }
+    const document = ctx.message?.document;
+    if (!document) return;
+    if (
+      typeof document.file_size === "number" &&
+      document.file_size > MAX_IMPORT_BYTES
+    ) {
+      await sendDm(ctx, "❌ That file is too large (maximum 4096 bytes).");
+      return;
+    }
+    if (!config.TG_BOT_TOKEN) {
+      await sendDm(ctx, "Import is unavailable right now.");
+      return;
+    }
+
+    let buffer: Uint8Array | undefined;
+    try {
+      const file = await ctx.getFile();
+      if (!file.file_path) throw new Error("missing file path");
+      // The URL embeds the bot token; it is never logged.
+      const response = await fetch(
+        `https://api.telegram.org/file/bot${config.TG_BOT_TOKEN}/${file.file_path}`,
+      );
+      if (!response.ok) throw new Error("download failed");
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length > MAX_IMPORT_BYTES) {
+        bytes.fill(0);
+        await sendDm(ctx, "❌ That file is too large (maximum 4096 bytes).");
+        return;
+      }
+      buffer = bytes;
+      await doProvision(ctx, "IMPORT", buffer);
+    } catch {
+      await sendDm(
+        ctx,
+        "❌ Import failed. Please check the file and try again.",
+      );
+    } finally {
+      // Scrub any downloaded key material from memory.
+      buffer?.fill(0);
+    }
+  }
+
+  // ---- callbacks ----------------------------------------------------------
+
+  function confirmKeyboard(nonce: string): CardButton[][] {
+    return [
+      [
+        {
+          text: "✅ Confirm",
+          callbackData: encodeCallbackData({ type: "confirm", nonce }),
+        },
+        {
+          text: "🪙 Switch SOL/USDC",
+          // `t:<nonce>` quote-asset toggle (22-char nonce fits the codec).
+          callbackData: encodeCallbackData({ type: "toggle", shortCode: nonce }),
+        },
+        {
+          text: "❌ Cancel",
+          callbackData: encodeCallbackData({ type: "cancel", nonce }),
+        },
+      ],
+    ];
+  }
+
+  async function issueConfirmQuote(
+    ctx: Context,
+    binding: ConfirmBinding,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    const market = await loadMarket(binding.shortCode);
+    await markActivity(ctx, market?.marketPda ?? null);
+    const preview = await buildWagerPreview(binding, market);
+    const nonce = nonceStore.issue(binding);
+    const sent = await sendEphemeral(
+      ctx,
+      `Confirm wager?\n${preview}`,
+      confirmKeyboard(nonce),
+    );
+    if (sent?.ephemeralMessageId != null) {
+      nonceStore.attachMeta(nonce, {
+        ephemeralMessageId: sent.ephemeralMessageId,
+        receiverUserId: from.id,
+        chatId: ctx.chat?.id,
+      });
+    }
+  }
+
+  async function handleBetCallback(
+    ctx: Context,
+    payload: Extract<CallbackPayload, { type: "bet" }>,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    const amountRaw = payload.amountUsdcE6 ?? payload.amountLamports;
+    if (amountRaw === undefined || amountRaw <= 0n) {
+      await showAlert(ctx, "That wager amount is invalid.");
+      return;
+    }
+    // H3: honour the encoded asset, then the user's saved default asset.
+    const user = await loadUser(BigInt(from.id));
+    const userAsset: "USDC" | "SOL" =
+      user?.defaultAsset === "SOL" ? "SOL" : "USDC";
+    const asset = payload.asset ?? userAsset;
+
+    const binding: ConfirmBinding = {
+      platform: "TELEGRAM",
+      userId: BigInt(from.id),
+      shortCode: payload.shortCode,
+      side: payload.side,
+      asset,
+      amountRaw,
+      quoteTs: now(),
+    };
+    await issueConfirmQuote(ctx, binding);
+  }
+
+  async function handleQuoteAssetToggle(
+    ctx: Context,
+    nonce: string,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    const entry = nonceStore.peek(nonce);
+    if (
+      !entry ||
+      entry.binding.platform !== "TELEGRAM" ||
+      entry.binding.userId !== BigInt(from.id)
+    ) {
+      await showAlert(ctx, "This quote expired. Tap the card again.");
+      return;
+    }
+    const previous = entry.binding;
+    const nextAsset: "USDC" | "SOL" =
+      previous.asset === "USDC" ? "SOL" : "USDC";
+    let extraUsdcE6 = 0n;
+    if (nextAsset === "SOL" && deps.estimateAtaSetup) {
+      try {
+        const market = await loadMarket(previous.shortCode);
+        if (market) {
+          const est = await deps.estimateAtaSetup(
+            previous.userId.toString(),
+            market.marketPda,
+          );
+          extraUsdcE6 = est.rentReimbUsdcE6;
+        }
+      } catch {
+        // Best-effort ATA rent inclusion on toggle.
+      }
+    }
+    const nextAmount = await convertAmount(
+      previous.amountRaw,
+      previous.asset,
+      nextAsset,
+      extraUsdcE6,
+    );
+    nonceStore.release(nonce);
+    // Replace the old ephemeral quote cleanly.
+    await deleteEphemeral(ctx, entry.meta);
+    await issueConfirmQuote(ctx, {
+      ...previous,
+      asset: nextAsset,
+      amountRaw: nextAmount,
+      quoteTs: now(),
+    });
+  }
+
+  async function handleCohostCallback(
+    ctx: Context,
+    shortCode: string,
+  ): Promise<void> {
+    const text =
+      `🤝 Co-Host / Share ${shortCode}\n` +
+      `Share code: <code>${shortCode}</code>\n` +
+      `Invite a group with <code>/join ${shortCode}</code> (mirror) or ` +
+      `<code>/join ${shortCode} cohost</code> (Co-Host tranche).\n\n` +
+      `<i>${BETA_DISCLOSURE}</i>`;
+    const sent = await sendEphemeral(ctx, text);
+    if (sent) return;
+    await sendDm(ctx, text.replace(/<[^>]+>/g, ""));
+  }
+
+  async function handleConfirmCallback(
+    ctx: Context,
+    nonce: string,
+  ): Promise<void> {
+    const from = ctx.from;
+    const userId = from ? BigInt(from.id) : -1n;
+
+    // 1) Validate the single-use nonce FIRST — fail fast when expired/foreign.
+    const entry = nonceStore.peek(nonce);
+    if (
+      !entry ||
+      entry.binding.platform !== "TELEGRAM" ||
+      entry.binding.userId !== userId
+    ) {
+      await showAlert(ctx, "This confirmation expired. Tap the card again.");
+      return;
+    }
+
+    // 2) Determine availability BEFORE any "Submitting" toast.
+    const executeWager = deps.executeWager;
+    const liveDisabled =
+      typeof deps.isLiveTradingEnabled === "function"
+        ? !deps.isLiveTradingEnabled()
+        : deps.liveTradingEnabled === false;
+    const unavailableReason =
+      executeWager == null
+        ? "Trading is not enabled in this build."
+        : liveDisabled
+          ? "Live trading is disabled."
+          : null;
+
+    // 3) Consume atomically + unsend the ephemeral (never blocked by DM errors).
+    const meta = entry.meta;
+    const binding = entry.binding;
+    const consumed = nonceStore.consume(nonce, binding);
+    await deleteEphemeral(ctx, meta);
+    if (!consumed) {
+      await showAlert(ctx, "This confirmation was already used.");
+      return;
+    }
+    if (unavailableReason || executeWager == null) {
+      await showAlert(
+        ctx,
+        unavailableReason ?? "Trading is not enabled in this build.",
+      );
+      return;
+    }
+
+    // 4) Fast non-blocking toast so the 10–15s callback window never expires.
+    await ctx
+      .answerCallbackQuery({ text: "Submitting wager..." })
+      .catch(() => undefined);
+
+    // 5) Preserve group attribution from the ephemeral metadata when needed.
+    const sourceChatId = ctx.chat
+      ? String(ctx.chat.id)
+      : meta.chatId != null
+        ? String(meta.chatId)
+        : undefined;
+
+    const market = await loadMarket(binding.shortCode);
+    let result: { ok: boolean; message?: string };
+    try {
+      // 6) Execute and log a structured, non-PII outcome.
+      result = await executeWager({
+        userId: binding.userId.toString(),
+        marketPda: market?.marketPda,
+        side: binding.side,
+        asset: binding.asset,
+        amountRaw: binding.amountRaw,
+        sourceChatId,
+      });
+    } catch {
+      result = { ok: false, message: "Wager failed. Please try again." };
+    }
+    try {
+      logger?.info?.("wager: execution complete", {
+        ok: result.ok,
+        asset: binding.asset,
+        side: binding.side,
+        marketPda: market?.marketPda ?? null,
+      });
+    } catch {
+      // Logging must never throw.
+    }
+
+    // 7) Final receipt via private DM; DM failures never block cleanup.
+    const receipt =
+      result.message ?? (result.ok ? "Wager submitted." : "Wager not submitted.");
+    try {
+      await sendDm(ctx, receipt);
+    } catch {
+      // Never block cleanup on DM delivery.
+    }
+  }
+
+  async function handleCancelCallback(
+    ctx: Context,
+    nonce?: string,
+  ): Promise<void> {
+    if (nonce) {
+      const entry = nonceStore.peek(nonce);
+      if (entry) {
+        nonceStore.release(nonce);
+        // ALWAYS unsend the ephemeral message on cancel.
+        await deleteEphemeral(ctx, entry.meta);
+      }
+    }
+    await showAlert(ctx, "Cancelled.");
+  }
+
+  async function handleAssetCallback(
+    ctx: Context,
+    payload: Extract<CallbackPayload, { type: "asset" }>,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (from && hasUpdate(deps.db)) {
+      try {
+        await deps.db
+          .update(users)
+          .set({ defaultAsset: payload.asset, updatedAt: new Date() })
+          .where(eq(users.tgId, BigInt(from.id)));
+      } catch {
+        // Non-fatal preference update.
+      }
+    }
+    await showAlert(ctx, `Asset set to ${payload.asset}.`);
+  }
+
+  async function handleRefreshCallback(
+    ctx: Context,
+    shortCode: string,
+  ): Promise<void> {
+    const market = await loadMarket(shortCode);
+    await markActivity(ctx, market?.marketPda ?? null);
+    await showAlert(ctx, "Card queued for refresh.");
+  }
+
+  async function handleCallback(ctx: Context): Promise<void> {
+    const decoded = decodeCallbackData(ctx.callbackQuery?.data);
+    if (!decoded) {
+      await answerQuiet(ctx);
+      await showAlert(ctx, "This action is no longer available.");
+      return;
+    }
+    // Confirm owns its own answer (it shows the "Submitting wager..." toast
+    // after validation/cleanup); every other action answers immediately.
+    if (decoded.type !== "confirm") {
+      await answerQuiet(ctx);
+    }
+    switch (decoded.type) {
+      case "bet":
+        await handleBetCallback(ctx, decoded);
+        return;
+      case "confirm":
+        await handleConfirmCallback(ctx, decoded.nonce);
+        return;
+      case "cancel":
+        await handleCancelCallback(ctx, decoded.nonce);
+        return;
+      case "asset":
+        await handleAssetCallback(ctx, decoded);
+        return;
+      case "refresh":
+        await handleRefreshCallback(ctx, decoded.shortCode);
+        return;
+      case "toggle":
+        // `t:<nonce>` toggles the quote asset; otherwise it is a card refresh.
+        if (nonceStore.peek(decoded.shortCode)) {
+          await handleQuoteAssetToggle(ctx, decoded.shortCode);
+          return;
+        }
+        await handleRefreshCallback(ctx, decoded.shortCode);
+        return;
+      case "cohost":
+        await handleCohostCallback(ctx, decoded.shortCode);
+        return;
+      case "position":
+        await showAlert(ctx, "Open /portfolio in DM to manage positions.");
+        return;
+      case "claim":
+        await showAlert(ctx, "Use /claim in DM to claim winnings.");
+        return;
+      case "wallet":
+        await handleWalletAction(ctx, decoded.action);
+        return;
+    }
+  }
+
+  async function handleWalletAction(
+    ctx: Context,
+    action: Extract<CallbackPayload, { type: "wallet" }>["action"],
+  ): Promise<void> {
+    switch (action) {
+      case "GENERATE":
+        if (ctx.chat?.type !== "private") {
+          await sendDm(ctx, "Open a private chat with me to manage your wallet.");
+          return;
+        }
+        await doProvision(ctx, "GENERATE");
+        return;
+      case "IMPORT":
+        if (ctx.chat?.type !== "private") {
+          await sendDm(ctx, "Open a private chat with me to manage your wallet.");
+          return;
+        }
+        if (ctx.from) pendingImport.add(ctx.from.id);
+        await sendDm(
+          ctx,
+          "Send your Base58 wallet key or upload your .json key file. It will be deleted immediately after reading.",
+        );
+        return;
+      case "EXPORT":
+        await exportKey(ctx);
+        return;
+      case "PORTFOLIO":
+        await handlePortfolioCommand(ctx);
+        return;
+      case "CAP":
+        await sendDm(ctx, "Use /cap <usd> (for example /cap 25).");
+        return;
+      case "WITHDRAW":
+        await sendDm(
+          ctx,
+          "Use /withdraw <USDC|SOL> <amount> <destination> in this DM.",
+        );
+        return;
+      case "DEPOSIT":
+        await sendDm(ctx, "Use /wallet in DM to view your deposit address.");
+        return;
+    }
+  }
+
+  // ---- portfolio / claim --------------------------------------------------
+
+  async function loadPortfolioSummary(
+    userId: string,
+  ): Promise<{ text: string; buttons: CardButton[][] }> {
+    const buttons: CardButton[][] = [];
+    if (!hasSelect(deps.db)) {
+      return { text: "Your positions are unavailable right now.", buttons };
+    }
+    try {
+      const tradeRows = await deps.db
+        .select({
+          marketPda: trades.marketPda,
+          action: trades.action,
+          shares: trades.sharesDeltaRaw,
+          usdc: trades.usdcAmountE6,
+        })
+        .from(trades)
+        .where(eq(trades.userId, userId))
+        .orderBy(desc(trades.createdAt))
+        .limit(20);
+      const lpRows = await deps.db
+        .select({
+          marketPda: lpPositions.marketPda,
+          shares: lpPositions.lpSharesRaw,
+          contributed: lpPositions.usdcContributedE6,
+          withdrawn: lpPositions.withdrawn,
+        })
+        .from(lpPositions)
+        .where(eq(lpPositions.userId, userId))
+        .limit(20);
+      const pdas = [
+        ...new Set([
+          ...tradeRows.map((row) => row.marketPda),
+          ...lpRows.map((row) => row.marketPda),
+        ]),
+      ];
+      const marketRows =
+        pdas.length > 0
+          ? await deps.db
+              .select({
+                marketPda: markets.marketPda,
+                shortCode: markets.shortCode,
+                status: markets.status,
+              })
+              .from(markets)
+              .where(inArray(markets.marketPda, pdas))
+          : [];
+      const byPda = new Map(marketRows.map((row) => [row.marketPda, row]));
+      const lines: string[] = [];
+      const seen = new Set<string>();
+      for (const pda of pdas) {
+        const market = byPda.get(pda);
+        if (!market) continue;
+        const tradeCount = tradeRows.filter((row) => row.marketPda === pda).length;
+        const lp = lpRows.find((row) => row.marketPda === pda);
+        const parts = [`• ${market.shortCode} · ${market.status}`];
+        if (tradeCount > 0) parts.push(`${tradeCount} trade(s)`);
+        if (lp && !lp.withdrawn) parts.push(`LP ${formatUsdc(lp.contributed)}`);
+        lines.push(parts.join(" · "));
+        if (!seen.has(market.shortCode)) {
+          seen.add(market.shortCode);
+          buttons.push([
+            {
+              text: `💸 Cash Out ${market.shortCode}`,
+              callbackData: encodeCallbackData({
+                type: "position",
+                shortCode: market.shortCode,
+                action: "CASHOUT",
+              }),
+            },
+            {
+              text: `🏆 Claim USDC ${market.shortCode}`,
+              callbackData: encodeCallbackData({
+                type: "claim",
+                shortCode: market.shortCode,
+                asset: "USDC",
+              }),
+            },
+            {
+              text: `🏆 Claim SOL ${market.shortCode}`,
+              callbackData: encodeCallbackData({
+                type: "claim",
+                shortCode: market.shortCode,
+                asset: "SOL",
+              }),
+            },
+          ]);
+        }
+      }
+      if (lines.length === 0) {
+        return {
+          text: `No open positions yet.\n\n<i>${BETA_DISCLOSURE}</i>`,
+          buttons,
+        };
+      }
+      return {
+        text: `<b>Your positions</b>\n${lines.join("\n")}\n\n<i>${BETA_DISCLOSURE}</i>`,
+        buttons,
+      };
+    } catch {
+      return { text: "Your positions are unavailable right now.", buttons };
+    }
+  }
+
+  async function loadClaimSummary(
+    userId: string,
+  ): Promise<{ text: string; buttons: CardButton[][] }> {
+    const buttons: CardButton[][] = [];
+    if (!hasSelect(deps.db)) {
+      return { text: "Claims are unavailable right now.", buttons };
+    }
+    try {
+      const rows = await deps.db
+        .select({
+          marketPda: trades.marketPda,
+          action: trades.action,
+          shortCode: markets.shortCode,
+          winningSide: markets.winningSide,
+        })
+        .from(trades)
+        .innerJoin(markets, eq(trades.marketPda, markets.marketPda))
+        .where(
+          and(
+            eq(trades.userId, userId),
+            eq(markets.status, "RESOLVED"),
+          ),
+        )
+        .limit(20);
+      const seen = new Set<string>();
+      const lines: string[] = [];
+      for (const row of rows) {
+        if (!row.winningSide) continue;
+        const boughtYes =
+          row.action === "BUY_YES" || row.action === "COMMIT_YES";
+        const boughtNo =
+          row.action === "BUY_NO" || row.action === "COMMIT_NO";
+        const won =
+          (boughtYes && row.winningSide === "YES") ||
+          (boughtNo && row.winningSide === "NO");
+        if (!won || seen.has(row.shortCode)) continue;
+        seen.add(row.shortCode);
+        lines.push(`• ${row.shortCode} · ${row.winningSide} won`);
+        if (config.liveTradingEnabled) {
+          buttons.push([
+            {
+              text: `🏆 Claim USDC ${row.shortCode}`,
+              callbackData: encodeCallbackData({
+                type: "claim",
+                shortCode: row.shortCode,
+                asset: "USDC",
+              }),
+            },
+            {
+              text: `🏆 Claim SOL ${row.shortCode}`,
+              callbackData: encodeCallbackData({
+                type: "claim",
+                shortCode: row.shortCode,
+                asset: "SOL",
+              }),
+            },
+          ]);
+        }
+      }
+      if (lines.length === 0) {
+        return { text: "Nothing to claim right now.", buttons };
+      }
+      const gate = config.liveTradingEnabled
+        ? ""
+        : "\n\nClaims open once live trading is enabled.";
+      return {
+        text: `<b>Claimable winnings</b>\n${lines.join("\n")}${gate}`,
+        buttons,
+      };
+    } catch {
+      return { text: "Claims are unavailable right now.", buttons };
+    }
+  }
+
+  // ---- command handlers ---------------------------------------------------
+
+  async function handleWalletCommand(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private") {
+      // Never post wallet setup prompts into a group.
+      await sendDm(ctx, "Open a private chat with me to manage your wallet.");
+      return;
+    }
+    await sendWalletPanel(ctx);
+  }
+
+  async function handleStartCommand(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private") {
+      await sendDm(ctx, "Open a private chat with me to manage your wallet.");
+      return;
+    }
+    await sendWalletPanel(ctx);
+  }
+
+  function isAuthorizedOperator(ctx: Context): boolean {
+    const from = ctx.from;
+    if (!from) return false;
+    const id = String(from.id);
+    // A negative ADMIN_TG_CHAT_ID is a group id and never authorizes a user;
+    // resolveOperatorUserIds() enforces that fail-closed rule.
+    const allowlist =
+      deps.operatorUserIds ?? resolveOperatorUserIds(config).operatorUserIds;
+    return allowlist.some((candidate) => String(candidate) === id);
+  }
+
+  async function handleWagerCommand(
+    ctx: Context,
+    rawArgs?: string,
+  ): Promise<void> {
+    if (!ctx.chat) return;
+    // H4: explicit operator authorization gate BEFORE any authority call.
+    if (!isAuthorizedOperator(ctx)) {
+      await ctx.reply(
+        "Market creation is unavailable: only a configured operator may use /wager.",
+      );
+      return;
+    }
+    const authority = deps.authorityOps;
+    if (!authority) {
+      await ctx.reply("Market creation is currently disabled (operator-gated).");
+      return;
+    }
+    const raw =
+      rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
+    try {
+      await authority.createMarket({ raw });
+      await ctx.reply("Market creation submitted.");
+    } catch (error) {
+      if (error instanceof OperatorDisabledError) {
+        await ctx.reply("Market creation is currently disabled (operator-gated).");
+        return;
+      }
+      await ctx.reply("Market creation is unavailable right now.");
+    }
+  }
+
+  async function handleJoinCommand(
+    ctx: Context,
+    rawArgs?: string,
+  ): Promise<void> {
+    if (!ctx.chat) return;
+    const rawMatch =
+      rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
+    const tokens = rawMatch.trim().split(/\s+/).filter(Boolean);
+    const code = tokens[0] ?? "";
+    if (!code) {
+      await ctx.reply("Usage: /join WGN-XXXX [cohost] [amountUsd]");
+      return;
+    }
+    const wantsCohost = tokens
+      .slice(1)
+      .some((token) => /^(cohost|co-host|tier1)$/i.test(token));
+
+    const market = await loadMarket(code);
+    if (!market) {
+      await ctx.reply("Unknown market code.");
+      return;
+    }
+
+    let joinTier: "ORIGIN" | "CO_HOST" | "MIRROR" = "MIRROR";
+    let adminFeeUnlocked = false;
+    let lpDepositedUsdcE6 = 0n;
+    let statusNote = "";
+
+    if (wantsCohost) {
+      // Parse the optional Co-Host tranche (default $1 under dev caps / $25).
+      const amountToken = tokens
+        .slice(1)
+        .find((token) => /^\$?\d/.test(token));
+      const defaultAmount = config.devSafetyCaps
+        ? 1_000_000n
+        : 25_000_000n;
+      const amountUsdcE6 = amountToken
+        ? parseUsdcAmount(amountToken)
+        : defaultAmount;
+      if (!amountUsdcE6) {
+        await ctx.reply(
+          "Co-Host amount must be a positive USDC value with at most 6 decimals.",
+        );
+        return;
+      }
+      if (amountUsdcE6 < SAFETY_LIMITS.MIN_WAGER_USDC_E6) {
+        await ctx.reply("Co-Host liquidity must be at least $1.00 USDC.");
+        return;
+      }
+      if (
+        config.devSafetyCaps &&
+        amountUsdcE6 > DEV_SAFETY_CAPS.MAX_SEED_USDC_E6
+      ) {
+        await ctx.reply(
+          `Co-Host liquidity exceeds the $${Number(DEV_SAFETY_CAPS.MAX_SEED_USDC_E6) / 1_000_000} dev cap.`,
+        );
+        return;
+      }
+
+      if (!deps.depositLiquidity) {
+        // No executor wired (pre-Stage-B / unit harness): record only the
+        // requested tier — never unlock admin fees or a deposit that did not
+        // happen. The live-wired path below enforces `executed === true`.
+        joinTier = "CO_HOST";
+      } else {
+        const from = ctx.from;
+        const user = from ? await loadUser(BigInt(from.id)) : null;
+        if (!user) {
+          await ctx.reply(
+            "Open /wallet in DM to create or import a wallet before Co-Hosting.",
+          );
+          return;
+        }
+        if (amountUsdcE6 > user.maxTxUsdcE6) {
+          await ctx.reply(
+            `Co-Host amount exceeds your per-transaction cap (${formatUsdc(user.maxTxUsdcE6)}).`,
+          );
+          return;
+        }
+        let deposit: { executed: boolean; signature?: string | null; reason?: string };
+        try {
+          deposit = await deps.depositLiquidity({
+            userId: user.id,
+            marketPda: market.marketPda,
+            shortCode: market.shortCode,
+            chatId: String(ctx.chat.id),
+            amountUsdcE6,
+            idempotencyKey: `cohost:${ctx.update.update_id}:${ctx.message?.message_id ?? ""}`,
+          });
+        } catch {
+          deposit = { executed: false, reason: "deposit failed" };
+        }
+        if (deposit.executed && deposit.signature) {
+          joinTier = "CO_HOST";
+          adminFeeUnlocked = true;
+          lpDepositedUsdcE6 = amountUsdcE6;
+        } else {
+          // Fail closed: do not grant Co-Host/admin-fee unlock without a deposit.
+          joinTier = "MIRROR";
+          statusNote =
+            `Co-Host liquidity deposit was not executed${deposit.reason ? ` (${deposit.reason})` : ""}. ` +
+            `Joined as a mirror instead; use /join ${market.shortCode} for a mirror card.`;
+        }
+      }
+    }
+
+    // Preserve a higher existing tier/unlock when a plain mirror join arrives,
+    // and set the deposit total absolutely (avoids double-counting the
+    // two-phase insert-then-card upsert).
+    const existing = await loadExistingSyndication(ctx, market.marketPda);
+    let effectiveTier: "ORIGIN" | "CO_HOST" | "MIRROR" = joinTier;
+    if (
+      existing &&
+      (existing.joinTier === "ORIGIN" || existing.joinTier === "CO_HOST") &&
+      joinTier === "MIRROR"
+    ) {
+      effectiveTier = existing.joinTier;
+    }
+    const effectiveAdminUnlocked =
+      adminFeeUnlocked || existing?.adminFeeUnlocked === true;
+    const effectiveLpDeposited =
+      (existing?.lpDepositedUsdcE6 ?? 0n) + lpDepositedUsdcE6;
+
+    // Persist the syndication target first, then post the card and store its id.
+    await upsertSyndication(ctx, market, {
+      joinTier: effectiveTier,
+      adminFeeUnlocked: effectiveAdminUnlocked,
+      lpDepositedUsdcE6: effectiveLpDeposited,
+    });
+    const chatCount = await countSyndications(market.marketPda);
+    const model = toCardModel(market, chatCount);
+    const sent = await sendCard(ctx, model);
+    if (sent) {
+      await upsertSyndication(ctx, market, {
+        joinTier: effectiveTier,
+        adminFeeUnlocked: effectiveAdminUnlocked,
+        lpDepositedUsdcE6: effectiveLpDeposited,
+        cardMessageId: String(sent.messageId),
+        renderedBps: sent.renderedBps,
+      });
+    }
+    await ctx.reply(
+      statusNote.length > 0
+        ? statusNote
+        : effectiveTier === "CO_HOST"
+          ? `Joined ${market.shortCode} as a Co-Host.`
+          : `Joined ${market.shortCode} as a mirror.`,
+    );
+  }
+
+  async function handleWithdrawCommand(
+    ctx: Context,
+    rawArgs?: string,
+  ): Promise<void> {
+    if (ctx.chat?.type !== "private" || !ctx.from) {
+      // Never execute or collect withdrawal details in a group chat.
+      await sendDm(
+        ctx,
+        "Open /withdraw in a private chat with me to move funds safely.",
+      );
+      return;
+    }
+    const raw =
+      rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
+    const tokens = raw.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length < 3) {
+      await ctx.reply(
+        "Usage: /withdraw <USDC|SOL> <amount> <destination>",
+      );
+      return;
+    }
+    const assetToken = (tokens[0] ?? "").toUpperCase();
+    if (assetToken !== "USDC" && assetToken !== "SOL") {
+      await ctx.reply("Asset must be USDC or SOL.");
+      return;
+    }
+    const asset: "USDC" | "SOL" = assetToken;
+    const amountRaw = parseMinorUnits(
+      tokens[1] ?? "",
+      asset === "USDC" ? 6 : 9,
+    );
+    if (!amountRaw) {
+      await ctx.reply(
+        asset === "USDC"
+          ? "Enter a positive USDC amount (maximum 6 decimals)."
+          : "Enter a positive SOL amount (maximum 9 decimals).",
+      );
+      return;
+    }
+    const destination = tokens[2] ?? "";
+    const user = await loadUser(BigInt(ctx.from.id));
+    if (!user) {
+      await ctx.reply("Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+    if (!deps.executeWithdrawal) {
+      await ctx.reply("Withdrawals are unavailable right now.");
+      return;
+    }
+
+    let result: { executed: boolean; signature?: string | null; reason?: string };
+    try {
+      result = await deps.executeWithdrawal({
+        userId: user.id,
+        asset,
+        amountRaw,
+        destination,
+        idempotencyKey: `withdraw:${ctx.update.update_id}:${ctx.message?.message_id ?? ""}`,
+      });
+    } catch (error) {
+      const reason =
+        error instanceof Error ? error.message : "withdrawal rejected";
+      await ctx.reply(`Withdrawal rejected: ${reason.slice(0, 180)}`);
+      return;
+    }
+
+    if (result.executed && result.signature) {
+      await ctx.reply(
+        `✅ Withdrawal submitted: ${formatMinorUnits(asset, amountRaw)} ${asset} (${result.signature.slice(0, 8)}…).`,
+      );
+      return;
+    }
+    await ctx.reply(
+      result.reason
+        ? `Withdrawal not executed: ${result.reason.slice(0, 180)}`
+        : "Withdrawal was not executed.",
+    );
+  }
+
+  async function handlePortfolioCommand(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private" || !ctx.from) {
+      await sendDm(ctx, "Open /portfolio in a private chat with me.");
+      return;
+    }
+    const user = await loadUser(BigInt(ctx.from.id));
+    if (!user) {
+      await ctx.reply("Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+    const summary = await loadPortfolioSummary(user.id);
+    const keyboard =
+      summary.buttons.length > 0
+        ? toInlineKeyboard(summary.buttons)
+        : undefined;
+    await ctx.reply(summary.text, {
+      parse_mode: "HTML",
+      ...(keyboard ? { reply_markup: keyboard } : {}),
+    });
+  }
+
+  async function handleClaimCommand(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private" || !ctx.from) {
+      await sendDm(ctx, "Open /claim in a private chat with me.");
+      return;
+    }
+    const user = await loadUser(BigInt(ctx.from.id));
+    if (!user) {
+      await ctx.reply("Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+    const summary = await loadClaimSummary(user.id);
+    const keyboard =
+      summary.buttons.length > 0
+        ? toInlineKeyboard(summary.buttons)
+        : undefined;
+    await ctx.reply(summary.text, {
+      parse_mode: "HTML",
+      ...(keyboard ? { reply_markup: keyboard } : {}),
+    });
+  }
+
+  async function handleCapCommand(
+    ctx: Context,
+    rawArgs?: string,
+  ): Promise<void> {
+    if (ctx.chat?.type !== "private" || !ctx.from) {
+      await sendDm(ctx, "Open /cap in a private chat with me.");
+      return;
+    }
+    const raw =
+      rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
+    const parsed = parseUsdcAmount(raw);
+    if (!parsed) {
+      await ctx.reply("Usage: /cap <usd> (for example /cap 25)");
+      return;
+    }
+    if (parsed < SAFETY_LIMITS.MIN_WAGER_USDC_E6) {
+      await ctx.reply("Your per-transaction cap must be at least $1.00.");
+      return;
+    }
+    const cap =
+      parsed > MAX_TX_CAP_USDC_E6 ? MAX_TX_CAP_USDC_E6 : parsed;
+    if (!hasUpdate(deps.db)) {
+      await ctx.reply("Cap updates are unavailable right now.");
+      return;
+    }
+    try {
+      await deps.db
+        .update(users)
+        .set({ maxTxUsdcE6: cap, updatedAt: new Date() })
+        .where(eq(users.tgId, BigInt(ctx.from.id)));
+      await ctx.reply(`✅ Per-transaction cap set to ${formatUsdc(cap)}.`);
+    } catch {
+      await ctx.reply("Cap update failed. Please try again.");
+    }
+  }
+
+  async function handleExportCommand(ctx: Context): Promise<void> {
+    await exportKey(ctx);
+  }
+
+  /**
+   * Text-command fallback for transports/tests whose updates omit the
+   * `bot_command` entity. Real Telegram updates match `bot.command` first, so
+   * this only runs when grammY's command filter does not.
+   */
+  async function dispatchCommand(
+    ctx: Context,
+    text: string,
+  ): Promise<boolean> {
+    const match =
+      /^\/([A-Za-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/.exec(
+        text.trim(),
+      );
+    if (!match) return false;
+    const name = (match[1] ?? "").toLowerCase();
+    const args = match[2] ?? "";
+    switch (name) {
+      case "start":
+        await handleStartCommand(ctx);
+        return true;
+      case "wallet":
+        await handleWalletCommand(ctx);
+        return true;
+      case "portfolio":
+        await handlePortfolioCommand(ctx);
+        return true;
+      case "claim":
+        await handleClaimCommand(ctx);
+        return true;
+      case "cap":
+        await handleCapCommand(ctx, args);
+        return true;
+      case "withdraw":
+        await handleWithdrawCommand(ctx, args);
+        return true;
+      case "export":
+        await handleExportCommand(ctx);
+        return true;
+      case "wager":
+        await handleWagerCommand(ctx, args);
+        return true;
+      case "join":
+        await handleJoinCommand(ctx, args);
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  // ---- registration -------------------------------------------------------
+
+  bot.command("start", handleStartCommand);
+  bot.command("wallet", handleWalletCommand);
+  bot.command("portfolio", handlePortfolioCommand);
+  bot.command("claim", handleClaimCommand);
+  bot.command("cap", (ctx) => handleCapCommand(ctx));
+  bot.command("withdraw", (ctx) => handleWithdrawCommand(ctx));
+  bot.command("export", handleExportCommand);
+  bot.command("wager", (ctx) => handleWagerCommand(ctx));
+  bot.command("join", (ctx) => handleJoinCommand(ctx));
+  bot.on("message:text", async (ctx) => {
+    const text = ctx.message?.text ?? "";
+    if (text.startsWith("/")) {
+      await dispatchCommand(ctx, text);
+      return;
+    }
+    if (ctx.chat?.type !== "private") return;
+    await handleImportText(ctx, text);
+  });
+  bot.on("message:document", handleImportDocument);
+  bot.on("callback_query:data", handleCallback);
+
+  bot.catch((error) => {
+    // Only redacted, structured fields — never the raw update payload.
+    try {
+      logger?.error?.(
+        "telegram update failed",
+        JSON.stringify(describeTelegramError(error)),
+      );
+    } catch {
+      // Logging must never throw.
+    }
+  });
+
+  // Register the command list as part of `bot.init()` so `is_ephemeral` is
+  // advertised before the bot starts serving updates.
+  let commandsRegistered = false;
+  const registerCommands = async (): Promise<void> => {
+    if (commandsRegistered) return;
+    commandsRegistered = true;
+    try {
+      await bot.api.setMyCommands([
+        {
+          command: "wallet",
+          description: "Open your private wallet",
+          is_ephemeral: true,
+        },
+        {
+          command: "portfolio",
+          description: "View positions and cash out",
+          is_ephemeral: true,
+        },
+        {
+          command: "claim",
+          description: "Claim winnings",
+          is_ephemeral: true,
+        },
+        { command: "cap", description: "Set your per-transaction USDC cap" },
+        { command: "withdraw", description: "Withdraw USDC or SOL to an address" },
+        { command: "wager", description: "Create a market (operator)" },
+        { command: "join", description: "Join a market by code" },
+      ]);
+    } catch {
+      // Network failure is non-fatal; commands can be registered later.
+    }
+  };
+
+  const originalInit = bot.init.bind(bot);
+  (bot as unknown as {
+    init: (signal?: AbortSignal) => Promise<unknown>;
+  }).init = async (signal?: AbortSignal) => {
+    const info = await originalInit(signal as never);
+    await registerCommands();
+    return info;
+  };
+
+  return { bot, nonceStore };
+}

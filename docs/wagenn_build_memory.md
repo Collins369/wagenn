@@ -186,3 +186,62 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - **Final Wallet Balances:** W1 = `0.063357 SOL` / `$3.517256 USDC`; W2 = `0.004777 SOL` / `$0.032265 USDC`; User A = `0.002977 SOL` / `$0.462840 USDC`; User B = `0.005000 SOL` / `$0.000000 USDC`.
 - **Verdict & Persisted Report:** **Phase 1 / Gate 1 = `PASS`**. Persisted report saved at `docs/reports/phase_1_report.md`.
 - **Next Continuation Action:** User saves `PRIVATE_TEST_MARKET_PDA=DozPPyVJ9tsQhR5AfjDnuVtqfPGFsVifQfsNLpHhm3cw` in `.env`, commits verified Phase 0 + Phase 1 baseline to Git, and authorizes Phase 2 (Telegram Bot API 10.3 ephemerals, Helius WS listener, 3-tier `cardBroadcaster`, Hono `/metrics`).
+
+---
+
+## [2026-12-05] Phase 2 Stage A — Telegram Bot (10.3 Ephemerals), DM Wallet Import, Helius WS, 3-Tier Broadcaster & Hono Web Server (`PARTIAL` — Stage A `PASS` at Hard Pause / Stage B Awaiting TG Token & Auth)
+
+### 1. Objective, Scope & Locked Decisions (`D1`–`D3`)
+- **Sources of Truth:** `docs/wagenn_blueprint.md` (v2.2), `docs/TASK.md` (§7 Phase 2 locked requirements).
+- **Spend & Safety:** Strictly **`$0.00`** mainnet spend (`LIVE_TRADING_ENABLED=false`, `AUTHORITY_OPS_ENABLED=false`). Hard pause enforced at Gate 2 after Stage A.
+- **Decisions Locked:**
+  - **`D1`:** `scripts/verify-phase0.ts` remains Phase-0-only; `.env.example` kept in exact parity with `EnvSchema` (`TG_MODE`, `ADMIN_TG_CHAT_ID`).
+  - **`D2`:** Helius WS updates `poolCache` + `markets.yes_price_bps` only (`markets.pool_usdc_e6` remains the trade/LP cumulative tally).
+  - **`D3`:** `/wager` authority orchestration isolated in `src/bots/authorityOps.ts` (zero `authoritySigner` imports in `src/core/*` or `src/wallet/manager.ts`; zero `FEE_ROUTER_PRIVATE_KEY` / `RELAYER_PRIVATE_KEY` / `WAGENN_MASTER_KEK_HEX` identifiers in `src/bots/*`, `src/workers/*`, `src/web/*`).
+  - **Phase 3 Discord Prep Locked:** Discord deferred to Phase 3 (`discord.js@14.28.1` `ModalBuilder`-only `flags: MessageFlags.Ephemeral` key import); Phase 2 DB/wallet bindings, `cardRenderer`, and `cardBroadcaster` stay platform-agnostic with **zero schema migrations**.
+
+### 2. Implementation & Files Changed
+- **Grounding (`arch-worker`, `P2-A1`–`P2-A4`):** Verified `@grammyjs/types@5.2.0` (`ephemeral_message_id` returned while `message_id === 0`; `deleteEphemeralMessage` requires `{ chat_id, receiver_user_id, ephemeral_message_id }`; `replace_callback_query_message: false`; `is_ephemeral: true`), 24B max `callback_data` (`≤ 64B`), and live `$0` 443B `Market` decode on `DozPPy...`.
+- **Implementation (`build-worker`, `P2-B1`–`P2-B5` + Remediation):**
+  - Modified: `.env.example`, `src/config.ts` (`TG_MODE`, `ADMIN_TG_CHAT_ID`), `src/core/poolCache.ts` (`POOL_STALE_MS=15_000`, `isPoolStale`, `priceBpsFromPoolState`, `getPoolCacheStatus`), `src/wallet/manager.ts` (equal Generate + Import Existing: Base58 64B, Solana CLI JSON array, `.json` buffer ≤4096B; unaliased `Uint8Array.from` copies; `finally .fill(0)` scrub; DB + app-level duplicate-pubkey & overwrite guards; sole `WAGENN_MASTER_KEK_HEX` reader), `src/index.ts` (unified Phase 2 boot + flag-gated `authorityOps`/`executeWager`).
+  - Created: `src/bots/cardRenderer.ts`, `src/bots/confirmNonce.ts`, `src/bots/authorityOps.ts`, `src/bots/telegram.ts`, `src/workers/heliusListener.ts`, `src/workers/cardBroadcaster.ts`, `src/web/server.ts`.
+- **Verification & Tests (`test-worker`, `P2-T1`–`P2-T2`):** Created `tests/phase2.{wallet,card,workers,telegram,web}.test.ts` (153 tests including logger-spy secret-leak tests) and `scripts/verify-phase2.ts`.
+
+### 3. Independent Review Defects Closed & Residuals
+- **Closed (`CLOSED` with regression tests):** `H1` (`/join` card send + `card_message_id` persistence + `reply_markup` in broadcaster `editMessageText`), `H2` (flag-gated `index.ts` wiring), `H3` (SOL callback encoding + `[ 🪙 Switch SOL/USDC ]` `t:<nonce>` toggle), `H4` (operator authorization gate on `/wager`), `M1` (`pendingImport` DM gate preventing ordinary DM deletion), `M2` (`connectTimeoutMs` non-hanging WS `start()`), `M3` (broadcaster interval `.catch()` + self-healing `is_dirty`), `M4` (`Content-Length` + streaming 1 MiB `/webhook/tg` cap), and 4 Low items.
+- **Open Residuals (Explicitly Recorded):** `M5` partial (`/withdraw` execution flow & Tier 1 Co-Host `depositLiquidity` call), `H4` production wiring note (`ADMIN_TG_CHAT_ID` must equal operator user ID for `/wager`; fails closed if group ID), cosmetic `formatUsdc` 2-decimal truncation, and idle-market live `accountNotification` caveat (proven via `accountSubscribe` ack + 38 `slotNotification`s + live `getAccountInfo` 443B decode).
+
+### 4. Exact Validation Commands & Outcomes (Final Tree, `$0` Spend)
+- `bun run typecheck` → exit **`0`**
+- `bun test` → exit **`0`**, **317 pass / 0 fail**, 1,575 assertions (164/164 Phase 0+1 zero regression + 153 Phase 2)
+- `LIVE_TRADING_ENABLED=false AUTHORITY_OPS_ENABLED=false bun run scripts/verify-phase2.ts --stage-a` → exit **`0`**, **13 PASS / 0 FAIL / 0 SKIP** (`$0` spend)
+- `git diff --exit-code src/db/schema.ts` → exit **`0`** (zero schema drift)
+- Static blast-radius & secret/PII scan → **CLEAN (0 hits)**
+
+### 5. Status & Smallest Next Action
+- **Phase 2 Overall Status:** **`PARTIAL`** — **Stage A = `PASS` (Hard Pause Enforced)**; **Stage B (`P2-T3`) = `BLOCKED`** pending Phase 2 `.env` Telegram credentials (`TG_BOT_TOKEN`, `TG_WEBHOOK_SECRET` + `PUBLIC_BASE_URL` or `TG_MODE=polling`, `PRIVATE_TEST_MARKET_PDA=DozPPy...`), a private Telegram test group, and explicit user authorization.
+- **Persisted Report:** `docs/reports/phase_2_report.md` (zero `SKILL_DRIFT`; 100% skills loaded via `skill` tool).
+- **Smallest Next Action:** User reviews `docs/reports/phase_2_report.md`, decides whether to close `M5` (`/withdraw` + Co-Host `depositLiquidity`) pre-Stage-B, adds Phase 2 Telegram `.env` vars, and explicitly authorizes Stage B (`P2-T3`).
+
+---
+
+## [2026-12-05] Phase 2 Pre-Stage B Fixes — DB Constraint Proof, `M5` Closure & `H4` Hardening (`PASS` at `$0` Spend — Ready for Stage B Checklist)
+
+- **DB Constraint Verified Live (`PROVEN`):** Queried live Railway Postgres `pg_constraint` & `pg_indexes` on `users` — confirmed **`users_wallet_pubkey_unique`** (`UNIQUE (wallet_pubkey)` + backing btree unique index), alongside `users_tg_id_unique` & `users_discord_id_unique`. Zero schema migration needed.
+- **`M5` (`CLOSED`):** Added `validateWithdrawalRequest` + flag-gated `executeUserWithdrawal` (`src/wallet/manager.ts`), DM-only `/withdraw <USDC|SOL> <amount> <destination>` (`src/bots/telegram.ts`), and flag-gated `executeDepositLiquidity` (`src/core/pmamm.ts`) wired into `/join <code> cohost [amount]` (fail-closed: only promotes to `CO_HOST` + `adminFeeUnlocked=true` on `{ executed: true, signature }`). Fixed `src/index.ts` `depositLiquidity` user lookup (`eq(users.id, request.userId)` UUID lookup caught by `test-worker`).
+- **`H4` (`CLOSED`):** Preserved `ADMIN_TG_CHAT_ID`, added optional `ADMIN_TG_USER_IDS` (`src/config.ts`, `.env.example`), and wired `resolveOperatorUserIds(config)` at boot in `src/index.ts` (positive `ADMIN_TG_CHAT_ID` fallback; negative group chat ID emits boot warning and fails closed on `/wager`).
+- **Final Pre-Stage B Verification (`$0` Spend):** `bun run typecheck` exit `0`; `bun test` **341 pass / 0 fail** (1,629 assertions across 9 files: 164/164 Phase 0+1 + 177 Phase 2); `LIVE_TRADING_ENABLED=false AUTHORITY_OPS_ENABLED=false bun run scripts/verify-phase2.ts --stage-a` **13 PASS / 0 FAIL / 0 SKIP**; `git diff --exit-code src/db/schema.ts` exit `0`; blast-radius & secret/PII scan **0 hits**. Updated `docs/reports/phase_2_report.md`.
+- **Status:** Hard pause held before Stage B (`P2-T3`); no git commit yet per user instruction. Ready for Stage B-1 (`$0` live Telegram polling/DM/ephemeral checks) followed by user-authorized Stage B-2 (`LIVE_TRADING_ENABLED=true` micro-stakes on `DozPPy...`).
+
+---
+
+## [2026-12-05] Phase 2 Stage B (Gate 2) — Live Telegram Bot API 10.3 Ephemerals, Gasless USDC & SOL Mainnet Wagers (`PASS`)
+
+- **Live Stage B-1 (`$0` Spend) & Stage B-2 (User-Authorized `LIVE_TRADING_ENABLED=true`, `AUTHORITY_OPS_ENABLED=false`, `DEV_SAFETY_CAPS=true`) on `WGN-WRVY` (`DozPPyVJ9tsQhR5AfjDnuVtqfPGFsVifQfsNLpHhm3cw`):**
+  - **Step 1 — Gasless (`0.000 SOL`) `$1.00 USDC` Wager (`BUY_NO` + `$0.30` 2-ATA Setup):** `5iFwCpwBZoXfjTmS4eGzHCRUZbdFTsybNtGWs2AqiF9TftTaaVuh72mr2tQapnqQgTkLXABpV6XSrumb1HTw9xsY` (`source_chat_id: -1005721327954`, `yes_price_bps: 7095 → 6128`, `fee_ledger: 10,000 == 10,000`, live Helius WS → `cardBroadcaster` in-place edit `< 5s`).
+  - **Step 2 — `0.017880 SOL` → `$1.020402 USDC` Wager (`BUY_YES`, `$0.00` Repeat-User ATA Rent):** Tx 1 Jupiter V2 `CGBDHPA3uKiUEEYC1gXcVuvqTUdG5CyU7Cfm41W7HicBYzdGhXXPmwMqN7TJDYVerPWJpvSNRkYBbb4Z6nNfLff` + Tx 2 pm-AMM `5t3Y1fSsEKn4cKBEA6tPyFwh8pgcApBJfce5XxTYGN6NGHXqWV23QKxZrAiRD8FiHpTNUEjYMFMLzcgnF41QALWs` (`yes_price_bps: 6128 → 6663`, `fee_ledger: 10,204 == 10,204`, `0` `pending:%` sentinels, `card_message_id: 26` updated in-place `is_dirty: false`).
+- **Stage B Live Fixes & Final SOL Hardening Closed (`bun test`: `356 pass / 0 fail`, 1,680 assertions; `typecheck` exit `0`; `verify-phase2 --stage-a` `13/13 PASS`):**
+  - Fast-fail confirm callback + `meta.chatId` fallback + `try/catch` DM receipt; `slotSubscribe` WS heartbeat + post-reconnect `syncedMarkets` + on-demand `refreshMarketState`; swap-vs-LP `pool_usdc_e6` separation + `markLpPositionWithdrawn` + per-market `/api/metrics` `poolUsdcE6`/`volumeUsdcE6` + `WGN-WRVY` reconciled to `pool_usdc_e6 = 6000000`; ATA rent disclosure in ephemeral quotes + pre-simulation balance checks + structured `consoleLogger`; **Pre-Tx 1 Jupiter floor guard (`assertPreTx1SolWagerFloor`)** validating quoted + slippage-adjusted min output minus ATA rent before Tx 1 so SOL is never stranded; **first-market ATA rent + `+3%` buffer** on `USDC → SOL` toggle. `.env` reset to `LIVE_TRADING_ENABLED=false` & `AUTHORITY_OPS_ENABLED=false`.
+- **Final Live `/api/metrics` & Postgres:** `walletCount=4`, `tradeCount=5`, `syndicatedChatCount=1`, aggregate `volumeUsdcE6="5.246899"`, `WGN-WRVY` `poolUsdcE6="6.000000"`, `volumeUsdcE6="4.246899"`, `unique_traders=3`; temporary local daemon (`PID 863177`) stopped cleanly.
+- **Verdict & Persisted Report:** **Phase 2 / Gate 2 = `PASS`**. Persisted report updated at `docs/reports/phase_2_report.md`.
+- **Smallest Next Action:** Commit verified Phase 2 baseline to Git (when user says go) and begin **Phase 3** (Pyth Hermes v2 auto-resolver + `discord.js@14.28.1` `ModalBuilder`-only `MessageFlags.Ephemeral` cross-platform sync on `DozPPy...`).

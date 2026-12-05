@@ -23,12 +23,13 @@ import {
   VersionedTransaction,
 } from "@solana/web3.js";
 import type { AddressLookupTableAccount, Commitment } from "@solana/web3.js";
-import { createPublicKey, verify } from "crypto";
+import { createPrivateKey, createPublicKey, sign as ed25519Sign, verify } from "crypto";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   createAssociatedTokenAccountIdempotentInstruction,
   createCloseAccountInstruction,
+  createTransferCheckedInstruction,
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import bs58 from "bs58";
@@ -36,6 +37,7 @@ import { eq, or } from "drizzle-orm";
 
 import {
   DEV_SAFETY_CAPS,
+  MAINNET_USDC_MINT,
   MAX_PRIORITY_FEE_MICRO_LAMPORTS_CEILING,
   MAX_PRIORITY_FEE_MICRO_LAMPORTS_DEV,
   MAX_TX_BYTES,
@@ -46,7 +48,12 @@ import {
 } from "../config";
 import type { Database } from "../db";
 import { users, type User } from "../db/schema";
-import { generateEncryptedWallet } from "./crypto";
+import {
+  encryptSecretKey,
+  generateEncryptedWallet,
+  parseKekHex,
+  withDecryptedKeypair,
+} from "./crypto";
 
 /** Jupiter Swap V2 router program (mainnet). */
 export const JUPITER_V6_PROGRAM_ID =
@@ -237,6 +244,1037 @@ export async function getOrCreateUserWallet(
     throw new Error("Failed to persist a new user wallet");
   }
   return { user: created, publicKey: new PublicKey(publicKey), created: true };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 — platform-agnostic wallet onboarding (equal Generate + Import)
+// ---------------------------------------------------------------------------
+
+/** Supported bot platforms for platform-agnostic wallet binding. */
+export type Platform = "TELEGRAM" | "DISCORD";
+
+/** A platform account identifier (Telegram ids / Discord snowflakes). */
+export type PlatformUserId = bigint | number | string;
+
+/** Platform-agnostic identity used to bind a custodial wallet. */
+export interface PlatformIdentity {
+  readonly platform: Platform;
+  readonly platformUserId: PlatformUserId;
+  readonly username?: string;
+}
+
+/** Equal onboarding modes: generate a fresh wallet or import an existing one. */
+export type WalletProvisionMode = "GENERATE" | "IMPORT";
+
+/** Maximum accepted size of a raw `.json` wallet upload, in UTF-8 bytes. */
+export const MAX_IMPORT_BYTES = 4096;
+
+/** Maximum accepted length of a Base58-encoded 64-byte secret key. */
+export const MAX_BASE58_IMPORT_CHARS = 128;
+
+/**
+ * Discriminated import payload. Callers may pass the compact string / byte
+ * forms directly to `parseImportedSecretKey`.
+ */
+export type ImportPayload =
+  | { readonly kind: "base58"; readonly value: string }
+  | { readonly kind: "json-text"; readonly value: string }
+  | { readonly kind: "json-bytes"; readonly value: Uint8Array };
+
+/** Any accepted secret-key import input. */
+export type SecretImportInput = string | Uint8Array | ImportPayload;
+
+/** Machine-readable onboarding failure codes (messages never carry key bytes). */
+export type WalletOnboardingErrorCode =
+  | "WALLET_ALREADY_EXISTS"
+  | "PUBKEY_ALREADY_BOUND"
+  | "INVALID_PRIVATE_KEY"
+  | "INVALID_IDENTITY"
+  | "IDENTITY_CONFLICT"
+  | "CUSTODY_UNAVAILABLE";
+
+/** Typed, secret-safe onboarding error. */
+export class WalletOnboardingError extends Error {
+  /** Machine-readable code (kept as `string` so callers can compare literals). */
+  readonly code: string;
+
+  constructor(code: WalletOnboardingErrorCode, message: string) {
+    super(message);
+    this.name = "WalletOnboardingError";
+    this.code = code;
+  }
+}
+
+const invalidPrivateKey = (): WalletOnboardingError =>
+  new WalletOnboardingError(
+    "INVALID_PRIVATE_KEY",
+    "The supplied private key is not a valid 64-byte Solana secret key",
+  );
+
+const invalidIdentity = (): WalletOnboardingError =>
+  new WalletOnboardingError(
+    "INVALID_IDENTITY",
+    "A valid platform and numeric platform user id are required",
+  );
+
+/** Normalize a platform user id to a positive bigint. */
+export function normalizePlatformUserId(value: unknown): bigint {
+  let normalized: bigint;
+  if (typeof value === "bigint") {
+    normalized = value;
+  } else if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw invalidIdentity();
+    normalized = BigInt(value);
+  } else if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    normalized = BigInt(value.trim());
+  } else {
+    throw invalidIdentity();
+  }
+  if (normalized <= 0n) throw invalidIdentity();
+  return normalized;
+}
+
+function byteArrayFromJson(parsed: unknown): Uint8Array {
+  if (!Array.isArray(parsed) || parsed.length !== 64) {
+    throw invalidPrivateKey();
+  }
+  const out = new Uint8Array(64);
+  for (let i = 0; i < 64; i += 1) {
+    const element = parsed[i];
+    if (
+      typeof element !== "number" ||
+      !Number.isInteger(element) ||
+      element < 0 ||
+      element > 255
+    ) {
+      out.fill(0);
+      throw invalidPrivateKey();
+    }
+    out[i] = element;
+  }
+  return out;
+}
+
+function parseJsonText(text: string): Uint8Array {
+  // Strip a leading UTF-8 BOM if the caller decoded one into the string.
+  const cleaned = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw invalidPrivateKey();
+  }
+  return byteArrayFromJson(parsed);
+}
+
+function parseBase58Import(text: string): Uint8Array {
+  const trimmed = text.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_BASE58_IMPORT_CHARS ||
+    trimmed.startsWith("[")
+  ) {
+    throw invalidPrivateKey();
+  }
+  let decoded: Uint8Array;
+  try {
+    decoded = bs58.decode(trimmed);
+  } catch {
+    throw invalidPrivateKey();
+  }
+  if (decoded.length !== 64) {
+    decoded.fill(0);
+    throw invalidPrivateKey();
+  }
+  return decoded;
+}
+
+function parseJsonBytesImport(payload: Uint8Array): Uint8Array {
+  if (payload.length > MAX_IMPORT_BYTES) {
+    throw invalidPrivateKey();
+  }
+  // Decode a bounded (<=4096 byte) UTF-8 JSON document; BOM handled in text.
+  const text = Buffer.from(payload).toString("utf8");
+  return parseJsonText(text);
+}
+
+/**
+ * Parse a Base58 / JSON-text / JSON-byte-array private-key import into a fresh,
+ * unaliased 64-byte `Uint8Array`. Validates the embedded Ed25519 public half.
+ *
+ * The caller's buffer is never aliased or mutated; the returned copy is owned
+ * by the caller and must be zero-filled after use.
+ */
+export function parseImportedSecretKey(
+  payload: SecretImportInput,
+): Uint8Array {
+  let intermediate: Uint8Array;
+  if (typeof payload === "string") {
+    const trimmed = payload.trim();
+    intermediate = trimmed.startsWith("[")
+      ? parseJsonText(payload)
+      : parseBase58Import(payload);
+  } else if (payload instanceof Uint8Array) {
+    intermediate = parseJsonBytesImport(payload);
+  } else if (payload && typeof payload === "object" && "kind" in payload) {
+    if (payload.kind === "base58") {
+      intermediate = parseBase58Import(payload.value);
+    } else if (payload.kind === "json-text") {
+      intermediate = parseJsonText(payload.value);
+    } else if (payload.kind === "json-bytes") {
+      intermediate = parseJsonBytesImport(payload.value);
+    } else {
+      throw invalidPrivateKey();
+    }
+  } else {
+    throw invalidPrivateKey();
+  }
+
+  // Always hand back an unaliased copy: never `.subarray` / `Buffer.slice`.
+  const owned = Uint8Array.from(intermediate);
+  intermediate.fill(0);
+  try {
+    // Validates length + the embedded public-key half (no skipValidation).
+    derivePubkeyFromSecret(owned);
+  } catch (error) {
+    owned.fill(0);
+    throw error instanceof WalletOnboardingError ? error : invalidPrivateKey();
+  }
+  return owned;
+}
+
+/**
+ * Validate a 64-byte secret key and derive its public key. Never mutates the
+ * caller's buffer; all internal copies are scrubbed in `finally`.
+ */
+export function derivePubkeyFromSecret(secret: Uint8Array): PublicKey {
+  if (!(secret instanceof Uint8Array) || secret.length !== 64) {
+    throw invalidPrivateKey();
+  }
+  // Owned copy so the `finally` scrub cannot zero a caller's buffer, and so a
+  // returned Keypair (if any) never aliases untrusted memory.
+  const owned = Uint8Array.from(secret);
+  let keypair: Keypair | undefined;
+  try {
+    try {
+      keypair = Keypair.fromSecretKey(owned);
+    } catch {
+      throw invalidPrivateKey();
+    }
+    return keypair.publicKey;
+  } finally {
+    owned.fill(0);
+    keypair?.secretKey.fill(0);
+  }
+}
+
+/**
+ * Resolve `WAGENN_MASTER_KEK_HEX` into a 32-byte AES-256-GCM key. This is the
+ * ONLY reader of `config.wagennMasterKekHex`; callers that resolve a KEK they
+ * own must scrub it after use.
+ */
+export function resolveCustodyKek(config: AppConfig): Uint8Array {
+  if (!config.wagennMasterKekHex) {
+    throw new WalletOnboardingError(
+      "CUSTODY_UNAVAILABLE",
+      "Wallet custody is unavailable because no master KEK is configured",
+    );
+  }
+  let parsed: Buffer;
+  try {
+    parsed = parseKekHex(config.wagennMasterKekHex);
+  } catch {
+    throw new WalletOnboardingError(
+      "CUSTODY_UNAVAILABLE",
+      "Wallet custody is unavailable because the master KEK is malformed",
+    );
+  }
+  if (parsed.length !== 32) {
+    parsed.fill(0);
+    throw new WalletOnboardingError(
+      "CUSTODY_UNAVAILABLE",
+      "Wallet custody is unavailable because the master KEK has an invalid length",
+    );
+  }
+  return parsed;
+}
+
+/** Minimal structured logger surface (secret-safe messages only). */
+export interface WalletLogger {
+  trace?: (...args: unknown[]) => void;
+  debug?: (...args: unknown[]) => void;
+  info?: (...args: unknown[]) => void;
+  warn?: (...args: unknown[]) => void;
+  error?: (...args: unknown[]) => void;
+  fatal?: (...args: unknown[]) => void;
+}
+
+export interface ProvisionWalletParams {
+  readonly db: Database;
+  readonly mode: WalletProvisionMode;
+  /** Explicit KEK (tests / callers that already resolved one). */
+  readonly kek?: Uint8Array;
+  /** Alternative to `kek`: resolve the KEK from validated config. */
+  readonly config?: AppConfig;
+  /** Flat identity form. */
+  readonly platform?: Platform;
+  readonly platformUserId?: PlatformUserId;
+  /** Nested identity form (alternative to the flat fields). */
+  readonly identity?: PlatformIdentity;
+  readonly username?: string;
+  readonly importPayload?: SecretImportInput;
+  readonly logger?: WalletLogger;
+}
+
+export interface ProvisionWalletResult {
+  readonly mode: WalletProvisionMode;
+  readonly platform: Platform;
+  readonly publicKey: string;
+  readonly user: User;
+  readonly created: boolean;
+}
+
+function resolveProvisionIdentity(params: ProvisionWalletParams): {
+  platform: Platform;
+  platformUserId: bigint;
+  username: string | null;
+} {
+  const platform = params.platform ?? params.identity?.platform;
+  if (platform !== "TELEGRAM" && platform !== "DISCORD") {
+    throw invalidIdentity();
+  }
+  const rawId = params.platformUserId ?? params.identity?.platformUserId;
+  const platformUserId = normalizePlatformUserId(rawId);
+  const username =
+    params.username ?? params.identity?.username ?? null;
+  return { platform, platformUserId, username };
+}
+
+function mapUniqueViolation(error: unknown): never {
+  if (error instanceof WalletOnboardingError) throw error;
+  const candidate = error as {
+    code?: string;
+    constraint?: string;
+    constraint_name?: string;
+    detail?: string;
+  };
+  if (candidate?.code === "23505") {
+    const tag = `${candidate.constraint_name ?? candidate.constraint ?? ""} ${
+      candidate.detail ?? ""
+    }`;
+    if (/wallet_pubkey/i.test(tag)) {
+      throw new WalletOnboardingError(
+        "PUBKEY_ALREADY_BOUND",
+        "That wallet is already linked to another account",
+      );
+    }
+    throw new WalletOnboardingError(
+      "IDENTITY_CONFLICT",
+      "This platform account is already registered",
+    );
+  }
+  throw error;
+}
+
+/**
+ * Provision a custodial wallet with EQUAL support for Generate and Import.
+ *
+ * - Refuses to overwrite an existing wallet (`WALLET_ALREADY_EXISTS`).
+ * - Refuses to bind a public key already owned by another user
+ *   (`PUBKEY_ALREADY_BOUND`), enforced at both app and DB level.
+ * - Encrypts with AES-256-GCM and scrubs every plaintext buffer in `finally`.
+ */
+export async function provisionWallet(
+  params: ProvisionWalletParams,
+): Promise<ProvisionWalletResult> {
+  const { platform, platformUserId, username } =
+    resolveProvisionIdentity(params);
+
+  let effectiveKek = params.kek;
+  let ownsKek = false;
+  if (!effectiveKek) {
+    if (!params.config) {
+      throw new WalletOnboardingError(
+        "CUSTODY_UNAVAILABLE",
+        "Wallet custody is unavailable because no KEK was supplied",
+      );
+    }
+    effectiveKek = resolveCustodyKek(params.config);
+    ownsKek = true;
+  }
+
+  let owned: Uint8Array | undefined;
+  let generated: Keypair | undefined;
+  const importPayload = params.importPayload;
+  const scrubImport =
+    importPayload instanceof Uint8Array
+      ? importPayload
+      : importPayload && typeof importPayload === "object" && "kind" in importPayload
+        ? importPayload.kind === "json-bytes"
+          ? importPayload.value
+          : undefined
+        : undefined;
+
+  try {
+    let publicKey: PublicKey;
+    if (params.mode === "GENERATE") {
+      generated = Keypair.generate();
+      owned = Uint8Array.from(generated.secretKey);
+      publicKey = generated.publicKey;
+    } else {
+      if (importPayload == null) {
+        throw invalidPrivateKey();
+      }
+      owned = parseImportedSecretKey(importPayload);
+      publicKey = derivePubkeyFromSecret(owned);
+    }
+
+    const envelope = encryptSecretKey(owned, effectiveKek);
+    const publicKeyBase58 = publicKey.toBase58();
+
+    const column =
+      platform === "TELEGRAM" ? users.tgId : users.discordId;
+
+    try {
+      return await params.db.transaction(async (tx) => {
+        const existingRows = await tx
+          .select()
+          .from(users)
+          .where(eq(column, platformUserId))
+          .limit(1);
+        const existing = existingRows[0];
+
+        // Never silently overwrite an existing wallet.
+        if (existing?.walletPubkey) {
+          throw new WalletOnboardingError(
+            "WALLET_ALREADY_EXISTS",
+            "A wallet is already linked to this account",
+          );
+        }
+
+        // App-level duplicate-pubkey guard (DB unique constraint is the backstop).
+        const owners = await tx
+          .select()
+          .from(users)
+          .where(eq(users.walletPubkey, publicKeyBase58))
+          .limit(1);
+        const owner = owners[0];
+        if (owner && owner.id !== existing?.id) {
+          throw new WalletOnboardingError(
+            "PUBKEY_ALREADY_BOUND",
+            "That wallet is already linked to another account",
+          );
+        }
+
+        if (existing) {
+          const updatedRows = await tx
+            .update(users)
+            .set({
+              walletPubkey: publicKeyBase58,
+              encSecretKeyB64: envelope.encSecretKeyB64,
+              encIvB64: envelope.encIvB64,
+              encAuthTagB64: envelope.encAuthTagB64,
+              username: username ?? existing.username,
+              updatedAt: new Date(),
+            })
+            .where(eq(users.id, existing.id))
+            .returning();
+          const updated = updatedRows[0] ?? {
+            ...existing,
+            walletPubkey: publicKeyBase58,
+          };
+          return {
+            mode: params.mode,
+            platform,
+            publicKey: publicKeyBase58,
+            user: updated,
+            created: false,
+          };
+        }
+
+        const insertedRows = await tx
+          .insert(users)
+          .values({
+            tgId: platform === "TELEGRAM" ? platformUserId : null,
+            discordId: platform === "DISCORD" ? platformUserId : null,
+            username,
+            walletPubkey: publicKeyBase58,
+            encSecretKeyB64: envelope.encSecretKeyB64,
+            encIvB64: envelope.encIvB64,
+            encAuthTagB64: envelope.encAuthTagB64,
+            maxTxUsdcE6: SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6,
+            defaultAsset: "USDC",
+          })
+          .returning();
+        const inserted = insertedRows[0];
+        if (!inserted) {
+          throw new WalletOnboardingError(
+            "IDENTITY_CONFLICT",
+            "This platform account is already registered",
+          );
+        }
+        return {
+          mode: params.mode,
+          platform,
+          publicKey: publicKeyBase58,
+          user: inserted,
+          created: true,
+        };
+      });
+    } catch (error) {
+      mapUniqueViolation(error);
+    }
+    // Unreachable (mapUniqueViolation always throws) but keeps the type checker
+    // satisfied without an implicit-any fallthrough.
+    throw invalidPrivateKey();
+  } finally {
+    owned?.fill(0);
+    generated?.secretKey.fill(0);
+    scrubImport?.fill(0);
+    if (ownsKek) effectiveKek.fill(0);
+  }
+}
+
+/** A user row subset sufficient to decrypt a stored wallet envelope. */
+export interface WalletEnvelopeUser {
+  readonly id?: string;
+  readonly encSecretKeyB64: string | null;
+  readonly encIvB64: string | null;
+  readonly encAuthTagB64: string | null;
+}
+
+function envelopeFromUser(user: WalletEnvelopeUser) {
+  if (!user.encSecretKeyB64 || !user.encIvB64 || !user.encAuthTagB64) {
+    throw new WalletOnboardingError(
+      "CUSTODY_UNAVAILABLE",
+      "This account has no encrypted wallet to unlock",
+    );
+  }
+  return {
+    encSecretKeyB64: user.encSecretKeyB64,
+    encIvB64: user.encIvB64,
+    encAuthTagB64: user.encAuthTagB64,
+  };
+}
+
+/** A live Ed25519 keypair with an optional explicit `sign` capability. */
+export type WalletSigningKeypair = Keypair & {
+  sign?(message: Uint8Array): Uint8Array;
+};
+
+/** DER PKCS8 prefix for a raw 32-byte Ed25519 seed. */
+const ED25519_PKCS8_PREFIX = Buffer.from(
+  "302e020100300506032b657004220420",
+  "hex",
+);
+
+/**
+ * Attach a real Ed25519 `sign(message)` method to a web3.js `Keypair` (whose
+ * base type only exposes `publicKey`/`secretKey`). Signing runs through Bun's
+ * native `node:crypto`, so no extra crypto dependency is added.
+ */
+function attachSign(keypair: Keypair): WalletSigningKeypair {
+  const target = keypair as WalletSigningKeypair;
+  if (typeof (target as { sign?: unknown }).sign === "function") {
+    return target;
+  }
+  Object.defineProperty(target, "sign", {
+    enumerable: false,
+    configurable: true,
+    value: (message: Uint8Array): Uint8Array => {
+      const secret = keypair.secretKey;
+      const seed = Buffer.from(secret.subarray(0, 32));
+      let der: Buffer | undefined;
+      try {
+        der = Buffer.concat([ED25519_PKCS8_PREFIX, seed]);
+        const privateKey = createPrivateKey({
+          key: der,
+          format: "der",
+          type: "pkcs8",
+        });
+        return new Uint8Array(ed25519Sign(null, message, privateKey));
+      } finally {
+        seed.fill(0);
+        der?.fill(0);
+        secret.fill(0);
+      }
+    },
+  });
+  return target;
+}
+
+/**
+ * Decrypt a stored wallet, run `fn` with the live signing keypair, and always
+ * scrub the plaintext buffer + keypair afterwards.
+ *
+ * Supports both the in-memory envelope form `(user, kek, fn)` and the lookup
+ * form `(db, config, userId, fn)` used by bot handlers.
+ */
+export function withUserWalletKeypair<T>(
+  user: WalletEnvelopeUser,
+  kek: Uint8Array,
+  fn: (keypair: WalletSigningKeypair) => T | Promise<T>,
+): Promise<T>;
+export function withUserWalletKeypair<T>(
+  db: Database,
+  config: AppConfig,
+  userId: string,
+  fn: (keypair: WalletSigningKeypair) => T | Promise<T>,
+): Promise<T>;
+export async function withUserWalletKeypair<T>(
+  first: WalletEnvelopeUser | Database,
+  second: Uint8Array | AppConfig,
+  third: ((keypair: WalletSigningKeypair) => T | Promise<T>) | string,
+  fourth?: (keypair: WalletSigningKeypair) => T | Promise<T>,
+): Promise<T> {
+  const looksLikeDb =
+    typeof (first as { select?: unknown }).select === "function";
+
+  if (!looksLikeDb) {
+    const user = first as WalletEnvelopeUser;
+    const kek = second as Uint8Array;
+    const fn = third as (keypair: WalletSigningKeypair) => T | Promise<T>;
+    return withDecryptedKeypair(envelopeFromUser(user), kek, (keypair) =>
+      fn(attachSign(keypair)),
+    );
+  }
+
+  const db = first as Database;
+  const config = second as AppConfig;
+  const userId = third as string;
+  const fn = fourth as (keypair: WalletSigningKeypair) => T | Promise<T>;
+  if (typeof fn !== "function") {
+    throw new WalletOnboardingError(
+      "IDENTITY_CONFLICT",
+      "A wallet keypair callback is required",
+    );
+  }
+
+  const rows = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+  const user = rows[0];
+  if (!user) {
+    throw new WalletOnboardingError(
+      "IDENTITY_CONFLICT",
+      "No account is registered for that user id",
+    );
+  }
+  const kek = resolveCustodyKek(config);
+  try {
+    return await withDecryptedKeypair(envelopeFromUser(user), kek, (keypair) =>
+      fn(attachSign(keypair)),
+    );
+  } finally {
+    kek.fill(0);
+  }
+}
+
+/** Look up a user by platform identity (never by raw wallet material). */
+export async function getUserByPlatformIdentity(
+  db: Database,
+  identity: PlatformIdentity,
+): Promise<User | null> {
+  const platform = identity.platform;
+  if (platform !== "TELEGRAM" && platform !== "DISCORD") {
+    throw invalidIdentity();
+  }
+  const platformUserId = normalizePlatformUserId(identity.platformUserId);
+  const column = platform === "TELEGRAM" ? users.tgId : users.discordId;
+  const rows = await db
+    .select()
+    .from(users)
+    .where(eq(column, platformUserId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+/**
+ * Export a user's secret key as Base58 for the private-DM export flow.
+ *
+ * The decrypted buffer is scrubbed in `finally`. Callers must display the
+ * string only in a private DM, schedule deletion, and never log it.
+ */
+export async function exportUserSecretKeyBase58(
+  db: Database,
+  config: AppConfig,
+  userId: string,
+): Promise<string> {
+  return withUserWalletKeypair(db, config, userId, (keypair) =>
+    bs58.encode(keypair.secretKey),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 — user withdrawals (USDC / SOL)
+// ---------------------------------------------------------------------------
+
+/** SPL USDC decimals (mainnet). */
+const USDC_DECIMALS = 6;
+/** System Program / all-zero address (never a valid withdrawal destination). */
+const SYSTEM_PROGRAM_BASE58 = SystemProgram.programId.toBase58();
+
+export interface WithdrawalRequestInput {
+  readonly asset: string;
+  readonly amountRaw: bigint;
+  readonly destination: string;
+  readonly userPubkey: string;
+}
+
+export interface ValidatedWithdrawalRequest {
+  readonly asset: "USDC" | "SOL";
+  readonly amountRaw: bigint;
+  readonly destination: PublicKey;
+  readonly userPubkey: PublicKey;
+}
+
+/**
+ * Validate a withdrawal request strictly and synchronously BEFORE any keypair
+ * or RPC work. Throws a clear, secret-free error on malformed input.
+ */
+export function validateWithdrawalRequest(
+  input: WithdrawalRequestInput,
+): ValidatedWithdrawalRequest {
+  if (input.asset !== "USDC" && input.asset !== "SOL") {
+    throw new Error('Withdrawal asset must be "USDC" or "SOL"');
+  }
+  if (typeof input.amountRaw !== "bigint" || input.amountRaw <= 0n) {
+    throw new Error("Withdrawal amount must be a positive integer");
+  }
+
+  let userPubkey: PublicKey;
+  try {
+    userPubkey = new PublicKey(input.userPubkey);
+  } catch {
+    throw new Error("Your wallet public key is invalid");
+  }
+  if (userPubkey.toBase58() === SYSTEM_PROGRAM_BASE58) {
+    throw new Error("Your wallet is not initialized");
+  }
+
+  const destinationText = input.destination.trim();
+  if (destinationText.length === 0) {
+    throw new Error("A destination address is required");
+  }
+  let destination: PublicKey;
+  try {
+    destination = new PublicKey(destinationText);
+  } catch {
+    throw new Error("Destination is not a valid Solana address");
+  }
+  const destinationBase58 = destination.toBase58();
+  if (destinationBase58 === SYSTEM_PROGRAM_BASE58) {
+    throw new Error("Destination cannot be the System Program / zero address");
+  }
+  if (destinationBase58 === TOKEN_PROGRAM_ID.toBase58()) {
+    throw new Error("Destination cannot be the SPL Token Program");
+  }
+  if (destinationBase58 === ASSOCIATED_TOKEN_PROGRAM_ID.toBase58()) {
+    throw new Error("Destination cannot be the Associated Token Program");
+  }
+  if (destination.equals(userPubkey)) {
+    throw new Error("Destination must differ from your own wallet");
+  }
+
+  return {
+    asset: input.asset,
+    amountRaw: input.amountRaw,
+    destination,
+    userPubkey,
+  };
+}
+
+export interface ExecuteUserWithdrawalParams {
+  readonly connection: Connection;
+  readonly config: AppConfig;
+  readonly db: Database;
+  readonly userId: string;
+  readonly asset: "USDC" | "SOL";
+  readonly amountRaw: bigint;
+  readonly destination: string;
+  /** Lazily resolve live SOL/USD (micro-USD) only when ATA rent is needed. */
+  readonly getSolUsdE6?: () => Promise<bigint>;
+  /** Caller-provided idempotency key (e.g. Telegram update id). */
+  readonly idempotencyKey?: string;
+}
+
+export interface WithdrawalExecutionResult {
+  readonly executed: boolean;
+  readonly simulated: boolean;
+  readonly signature: string | null;
+  readonly reason?: string;
+}
+
+interface UsdcWithdrawalParams {
+  readonly connection: Connection;
+  readonly config: AppConfig;
+  readonly wallet: Keypair;
+  readonly destination: PublicKey;
+  readonly amountRaw: bigint;
+  readonly relayer: Keypair;
+  readonly getSolUsdE6?: () => Promise<bigint>;
+  readonly idempotencyKey: string;
+}
+
+async function executeUsdcWithdrawal(
+  params: UsdcWithdrawalParams,
+): Promise<WithdrawalExecutionResult> {
+  const usdcMint = new PublicKey(MAINNET_USDC_MINT);
+  const userAta = getAssociatedTokenAddressSync(usdcMint, params.wallet.publicKey);
+  const destinationAta = getAssociatedTokenAddressSync(
+    usdcMint,
+    params.destination,
+  );
+
+  let balance = 0n;
+  try {
+    const info = await params.connection.getTokenAccountBalance(userAta);
+    balance = BigInt(info.value.amount);
+  } catch {
+    balance = 0n;
+  }
+  if (balance < params.amountRaw) {
+    return {
+      executed: false,
+      simulated: false,
+      signature: null,
+      reason: "Insufficient USDC balance.",
+    };
+  }
+
+  const instructions: TransactionInstruction[] = [];
+  const destinationInfo = await params.connection.getAccountInfo(destinationAta);
+  if (!destinationInfo) {
+    const solUsdE6 = params.getSolUsdE6 ? await params.getSolUsdE6() : 0n;
+    if (!(solUsdE6 > 0n)) {
+      return {
+        executed: false,
+        simulated: false,
+        signature: null,
+        reason:
+          "A live SOL/USD quote is required to create the destination USDC account.",
+      };
+    }
+    const rentLamports = await getDynamicRentLamports(
+      params.connection,
+      ACCOUNT_SIZES.ATA,
+    );
+    const rentReimbUsdcE6 = calculateRentReimbursementUsdcE6({
+      missing: { ataCount: 1 },
+      rentLamportsBySize: { s165: rentLamports },
+      solUsdE6,
+    });
+    if (balance < params.amountRaw + rentReimbUsdcE6) {
+      return {
+        executed: false,
+        simulated: false,
+        signature: null,
+        reason:
+          "Insufficient USDC balance to cover the amount plus destination account rent.",
+      };
+    }
+    instructions.push(
+      buildIdempotentAtaInstruction({
+        payer: params.relayer.publicKey,
+        owner: params.destination,
+        mint: usdcMint,
+      }),
+    );
+    const relayerAta = getAssociatedTokenAddressSync(
+      usdcMint,
+      params.relayer.publicKey,
+    );
+    instructions.push(
+      createTransferCheckedInstruction(
+        userAta,
+        usdcMint,
+        relayerAta,
+        params.wallet.publicKey,
+        rentReimbUsdcE6,
+        USDC_DECIMALS,
+      ),
+    );
+  }
+
+  instructions.push(
+    createTransferCheckedInstruction(
+      userAta,
+      usdcMint,
+      destinationAta,
+      params.wallet.publicKey,
+      params.amountRaw,
+      USDC_DECIMALS,
+    ),
+  );
+
+  const guarded = await sendGuardedTransaction({
+    connection: params.connection,
+    feePayer: params.relayer.publicKey,
+    signers: [params.relayer, params.wallet],
+    instructions,
+    config: params.config,
+    idempotencyKey: params.idempotencyKey,
+  });
+  if (!guarded.signature) {
+    return {
+      executed: false,
+      simulated: guarded.simulated,
+      signature: null,
+      reason: "Withdrawal was simulated but not broadcast.",
+    };
+  }
+  return { executed: true, simulated: true, signature: guarded.signature };
+}
+
+interface SolWithdrawalParams {
+  readonly connection: Connection;
+  readonly config: AppConfig;
+  readonly wallet: Keypair;
+  readonly destination: PublicKey;
+  readonly amountRaw: bigint;
+  readonly relayer: Keypair;
+  readonly idempotencyKey: string;
+}
+
+async function executeSolWithdrawal(
+  params: SolWithdrawalParams,
+): Promise<WithdrawalExecutionResult> {
+  const balance = BigInt(
+    await params.connection.getBalance(params.wallet.publicKey, "confirmed"),
+  );
+  if (balance < params.amountRaw) {
+    return {
+      executed: false,
+      simulated: false,
+      signature: null,
+      reason: "Insufficient SOL balance.",
+    };
+  }
+  const remaining = balance - params.amountRaw;
+  const rentExemptZero = BigInt(
+    await params.connection.getMinimumBalanceForRentExemption(0),
+  );
+  if (remaining !== 0n && remaining < rentExemptZero) {
+    return {
+      executed: false,
+      simulated: false,
+      signature: null,
+      reason:
+        "Withdrawal would leave the wallet below the rent-exempt minimum.",
+    };
+  }
+  if (params.amountRaw > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return {
+      executed: false,
+      simulated: false,
+      signature: null,
+      reason: "Withdrawal amount is too large.",
+    };
+  }
+
+  const instruction = SystemProgram.transfer({
+    fromPubkey: params.wallet.publicKey,
+    toPubkey: params.destination,
+    lamports: Number(params.amountRaw),
+  });
+  const guarded = await sendGuardedTransaction({
+    connection: params.connection,
+    feePayer: params.relayer.publicKey,
+    signers: [params.relayer, params.wallet],
+    instructions: [instruction],
+    config: params.config,
+    idempotencyKey: params.idempotencyKey,
+  });
+  if (!guarded.signature) {
+    return {
+      executed: false,
+      simulated: guarded.simulated,
+      signature: null,
+      reason: "Withdrawal was simulated but not broadcast.",
+    };
+  }
+  return { executed: true, simulated: true, signature: guarded.signature };
+}
+
+/**
+ * Execute a user self-withdrawal.
+ *
+ * Validates strictly first; returns a disabled result without any keypair/RPC
+ * work while `LIVE_TRADING_ENABLED=false`. When live, decrypts the user keypair
+ * (scrubbed by `withUserWalletKeypair`), loads the relayer (scrubbed in
+ * `finally`), and routes through `sendGuardedTransaction` (whitelist + size +
+ * mandatory simulation).
+ */
+export async function executeUserWithdrawal(
+  params: ExecuteUserWithdrawalParams,
+): Promise<WithdrawalExecutionResult> {
+  const rows = await params.db
+    .select()
+    .from(users)
+    .where(eq(users.id, params.userId))
+    .limit(1);
+  const user = rows[0];
+  if (!user?.walletPubkey) {
+    return {
+      executed: false,
+      simulated: false,
+      signature: null,
+      reason: "No wallet is linked to this account.",
+    };
+  }
+
+  const validated = validateWithdrawalRequest({
+    asset: params.asset,
+    amountRaw: params.amountRaw,
+    destination: params.destination,
+    userPubkey: user.walletPubkey,
+  });
+
+  // Flag gate: strictly no signing/broadcasting while live trading is off.
+  if (!params.config.liveTradingEnabled) {
+    return {
+      executed: false,
+      simulated: false,
+      signature: null,
+      reason: "Withdrawals are disabled while LIVE_TRADING_ENABLED=false.",
+    };
+  }
+
+  const idempotencyKey =
+    params.idempotencyKey ??
+    `withdraw:${validated.asset}:${validated.userPubkey.toBase58()}:${validated.destination.toBase58()}:${validated.amountRaw}`;
+
+  const relayer = loadRelayerKeypair(params.config);
+  try {
+    return await withUserWalletKeypair(
+      params.db,
+      params.config,
+      params.userId,
+      async (wallet) => {
+        if (validated.asset === "USDC") {
+          return executeUsdcWithdrawal({
+            connection: params.connection,
+            config: params.config,
+            wallet,
+            destination: validated.destination,
+            amountRaw: validated.amountRaw,
+            relayer,
+            getSolUsdE6: params.getSolUsdE6,
+            idempotencyKey,
+          });
+        }
+        return executeSolWithdrawal({
+          connection: params.connection,
+          config: params.config,
+          wallet,
+          destination: validated.destination,
+          amountRaw: validated.amountRaw,
+          relayer,
+          idempotencyKey,
+        });
+      },
+    );
+  } finally {
+    relayer.secretKey.fill(0);
+  }
 }
 
 // ---------------------------------------------------------------------------

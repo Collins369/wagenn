@@ -1,0 +1,1763 @@
+/**
+ * Phase 2 — Telegram Bot API 10.3 ephemerals, zero-leak fallback, DM-only key
+ * import/export, logger-spy secret hygiene, and extended blast-radius audits.
+ *
+ * Runtime tests use grammY's `bot.api.config.use(...)` transformer so there are
+ * ZERO live network calls. Static audits read the real source tree.
+ *
+ * Contract under test (`src/bots/telegram.ts`, `src/bots/authorityOps.ts`):
+ *   - ephemeral_message_parameters { receiver_user_id, callback_query_id,
+ *     replace_callback_query_message: false } on drifted/high-impact/first-ATA.
+ *   - deleteEphemeralMessage({ chat_id, receiver_user_id, ephemeral_message_id })
+ *     on BOTH confirm and cancel (never message_id: 0).
+ *   - strict zero-leak fallback (no public group sendMessage).
+ *   - setMyCommands registers /wallet /portfolio /claim with is_ephemeral: true.
+ *   - DM-only key import deletes immediately (even invalid) and refuses groups.
+ *   - key export refuses groups and schedules a 30s deleteMessage.
+ *   - /wager returns a clean operator-disabled reply.
+ *   - Static: no FEE_ROUTER_PRIVATE_KEY / RELAYER_PRIVATE_KEY /
+ *     WAGENN_MASTER_KEK_HEX (or camelCase variants) in src/bots, src/workers,
+ *     src/web; no direct editMessageText in telegram.ts; schema unchanged.
+ *
+ * Strictly $0 / offline.
+ */
+import { beforeEach, describe, expect, test } from "bun:test";
+
+import { Keypair } from "@solana/web3.js";
+import bs58 from "bs58";
+
+import { loadConfig, resolveOperatorUserIds } from "../src/config";
+import {
+  createTelegramBot,
+  isEphemeralUnavailable,
+} from "../src/bots/telegram";
+import { encodeCallbackData } from "../src/bots/cardRenderer";
+import { ConfirmNonceStore } from "../src/bots/confirmNonce";
+import { OperatorDisabledError } from "../src/bots/authorityOps";
+import { clearPoolCache, poolCache, type PoolState } from "../src/core/poolCache";
+
+const ROOT = `${import.meta.dir}/..`;
+const MARKET_PDA = "DozPPyVJ9tsQhR5AfjDnuVtqfPGFsVifQfsNLpHhm3cw";
+
+const MINIMAL_ENV = {
+  DATABASE_URL: "postgresql://user:pass@localhost:5432/wagenn",
+  HELIUS_RPC_URL: "https://mainnet.helius-rpc.com/?api_key=test-key",
+  HELIUS_WS_URL: "wss://mainnet.helius-rpc.com/?api_key=test-key",
+  TG_BOT_TOKEN: "123456:TEST-TOKEN-NOT-REAL",
+  TG_WEBHOOK_SECRET: "test-webhook-secret",
+  PUBLIC_BASE_URL: "https://example.test",
+} as const;
+
+function telegramConfig(overrides: Record<string, string | undefined> = {}) {
+  return loadConfig({ ...MINIMAL_ENV, ...overrides });
+}
+
+function listTs(relDir: string): string[] {
+  const dir = `${ROOT}/${relDir}`;
+  try {
+    return Array.from(new Bun.Glob("**/*.ts").scanSync({ cwd: dir })).map(
+      (file) => `${relDir}/${file}`,
+    );
+  } catch {
+    return [];
+  }
+}
+
+async function readRel(relPath: string): Promise<string> {
+  return Bun.file(`${ROOT}/${relPath}`).text();
+}
+
+// ---------------------------------------------------------------------------
+// isEphemeralUnavailable
+// ---------------------------------------------------------------------------
+
+describe("isEphemeralUnavailable", () => {
+  test("true for too-old / unsupported ephemeral 400s", () => {
+    for (const description of [
+      "Bad Request: message can't be sent because it is too old",
+      "Bad Request: ephemeral messages are not supported in this chat",
+      "Bad Request: ephemeral message not allowed",
+    ]) {
+      expect(
+        isEphemeralUnavailable({ error_code: 400, description }),
+      ).toBe(true);
+    }
+  });
+
+  test("false for ordinary 400s, 403s, and transport errors", () => {
+    expect(
+      isEphemeralUnavailable({
+        error_code: 400,
+        description: "Bad Request: chat not found",
+      }),
+    ).toBe(false);
+    expect(
+      isEphemeralUnavailable({
+        error_code: 403,
+        description: "Forbidden: bot was kicked",
+      }),
+    ).toBe(false);
+    expect(isEphemeralUnavailable(new Error("ECONNRESET"))).toBe(false);
+    expect(isEphemeralUnavailable(undefined)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Static blast-radius audit (CRITICAL)
+// ---------------------------------------------------------------------------
+
+const FORBIDDEN_SECRET_IDENTIFIERS = [
+  "FEE_ROUTER_PRIVATE_KEY",
+  "RELAYER_PRIVATE_KEY",
+  "WAGENN_MASTER_KEK_HEX",
+  "feeRouterPrivateKey",
+  "relayerPrivateKey",
+  "wagennMasterKekHex",
+] as const;
+
+describe("static blast-radius audit", () => {
+  const dirs = ["src/bots", "src/workers", "src/web"];
+
+  test("no private-key / KEK reads outside src/wallet/manager.ts", async () => {
+    const files = dirs.flatMap((dir) => listTs(dir));
+    // The Phase 2 modules may not all exist yet in a partial tree; every file
+    // that DOES exist must still be clean.
+    const offenders: Array<{ file: string; token: string }> = [];
+    for (const file of files) {
+      const text = await readRel(file);
+      for (const token of FORBIDDEN_SECRET_IDENTIFIERS) {
+        if (text.includes(token)) offenders.push({ file, token });
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("only src/wallet/manager.ts (and config) may name the KEK", async () => {
+    const candidateFiles = listTs("src");
+    const offenders: string[] = [];
+    for (const file of candidateFiles) {
+      if (file === "src/wallet/manager.ts") continue;
+      if (file === "src/config.ts") continue;
+      if (file === "src/wallet/crypto.ts") continue;
+      const text = await readRel(file);
+      if (text.includes("WAGENN_MASTER_KEK_HEX")) offenders.push(file);
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("src/bots/telegram.ts never edits cards directly", async () => {
+    const path = "src/bots/telegram.ts";
+    if (!(await Bun.file(`${ROOT}/${path}`).exists())) {
+      // Full-tree assertion turns on once build-worker lands the file.
+      expect(listTs("src/bots").length).toBeGreaterThanOrEqual(0);
+      return;
+    }
+    const text = await readRel(path);
+    expect(text).not.toMatch(/\.editMessageText\s*\(/);
+    expect(text).not.toMatch(/api\.editMessageText/);
+  });
+
+  test("bot.catch logs only redacted structured fields", async () => {
+    const path = "src/bots/telegram.ts";
+    if (!(await Bun.file(`${ROOT}/${path}`).exists())) {
+      expect(listTs("src/bots").length).toBeGreaterThanOrEqual(0);
+      return;
+    }
+    const text = await readRel(path);
+    // The error handler must route through describeTelegramError (which strips
+    // URLs / long key-like tokens) and never log the raw update payload.
+    expect(text).toContain("describeTelegramError");
+    expect(text).not.toMatch(
+      /logger\?\.error\?\.\([\s\S]{0,200}ctx\.(update|message|callbackQuery)/,
+    );
+    expect(text).not.toMatch(
+      /logger\?\.error\?\.\([\s\S]{0,200}JSON\.stringify\(error\)/,
+    );
+  });
+
+  test("src/db/schema.ts has zero Phase 2 schema drift", () => {
+    const proc = Bun.spawnSync(
+      ["git", "-C", ROOT, "diff", "--name-only", "HEAD", "--", "src/db/schema.ts"],
+      { stderr: "pipe", stdout: "pipe" },
+    );
+    // If git is unavailable, do not fabricate a pass.
+    if (proc.exitCode !== 0) {
+      throw new Error(
+        `git diff failed; cannot verify schema drift: ${proc.stderr.toString().slice(0, 200)}`,
+      );
+    }
+    expect(proc.stdout.toString().trim()).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// grammY transformer harness
+// ---------------------------------------------------------------------------
+
+interface ApiCall {
+  method: string;
+  payload: Record<string, unknown>;
+}
+
+interface TelegramHarness {
+  bot: {
+    init: () => Promise<unknown>;
+    handleUpdate: (update: unknown) => Promise<unknown>;
+  };
+  nonceStore: {
+    issue: (binding: Record<string, unknown>, meta?: Record<string, unknown>) => string;
+    attachMeta: (nonce: string, meta: Record<string, unknown>) => boolean;
+  };
+  calls: ApiCall[];
+  setEphemeralFailure: (fail: boolean) => void;
+  setSendMessageFailure: (chatId: number | null) => void;
+  schedule: Array<{ delayMs: number; fn: () => void }>;
+}
+
+function cannedResult(method: string, payload: Record<string, unknown>): unknown {
+  switch (method) {
+    case "getMe":
+      return {
+        id: 123,
+        is_bot: true,
+        first_name: "Wagenn",
+        username: "wagenn_test_bot",
+        can_join_groups: true,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+      };
+    case "sendMessage": {
+      const ephemeral = payload.ephemeral_message_parameters as
+        | Record<string, unknown>
+        | undefined;
+      return {
+        message_id: ephemeral ? 0 : 1_000,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: payload.chat_id, type: "private" },
+        text: payload.text,
+        ...(ephemeral ? { ephemeral_message_id: 55_555 } : {}),
+      };
+    }
+    case "answerCallbackQuery":
+      return true;
+    case "deleteMessage":
+    case "deleteEphemeralMessage":
+    case "setMyCommands":
+    case "editMessageText":
+      return true;
+    case "getFile":
+      return {
+        file_id: "file-1",
+        file_unique_id: "u1",
+        file_size: 300,
+        file_path: "wallet/key.json",
+      };
+    case "getUpdates":
+      return [];
+    default:
+      return true;
+  }
+}
+
+function makeHarness(
+  deps: Record<string, unknown> = {},
+  configOverrides: Record<string, string | undefined> = {},
+): TelegramHarness {
+  const calls: ApiCall[] = [];
+  const schedule: Array<{ delayMs: number; fn: () => void }> = [];
+  let failEphemeral = false;
+  let sendMessageFailureChatId: number | null = null;
+
+  const config = telegramConfig(configOverrides);
+  const created = (createTelegramBot as unknown as (
+    c: unknown,
+    d: unknown,
+  ) => unknown)(config, {
+    mode: "polling",
+    now: () => 1_900_000_000_000,
+    scheduleDelete: (fn: () => void, delayMs: number) => {
+      schedule.push({ delayMs, fn });
+    },
+    ...deps,
+  });
+
+  const botCandidate = created as {
+    bot?: unknown;
+    nonceStore?: TelegramHarness["nonceStore"];
+  } | undefined;
+  const bot = (botCandidate?.bot ?? created) as TelegramHarness["bot"];
+  const nonceStore = botCandidate?.nonceStore;
+  if (!nonceStore) {
+    throw new Error("createTelegramBot did not return a nonceStore");
+  }
+
+  const install = () => {
+    (bot as unknown as { api: { config: { use: (fn: unknown) => void } } })
+      .api.config.use(
+      async (
+        _prev: unknown,
+        method: string,
+        payload: Record<string, unknown>,
+      ) => {
+        calls.push({ method, payload });
+        if (
+          method === "sendMessage" &&
+          sendMessageFailureChatId !== null &&
+          payload.chat_id === sendMessageFailureChatId
+        ) {
+          throw { error_code: 500, description: "send failed" };
+        }
+        if (
+          method === "sendMessage" &&
+          failEphemeral &&
+          payload.ephemeral_message_parameters
+        ) {
+          throw {
+            error_code: 400,
+            description:
+              "Bad Request: message can't be sent because it is too old",
+          };
+        }
+        return { ok: true, result: cannedResult(method, payload) };
+      },
+    );
+  };
+  install();
+
+  const setup = (created as { setup?: () => unknown; registerCommands?: () => unknown })
+    ?.setup;
+  const registerCommands = (
+    created as { registerCommands?: () => unknown }
+  )?.registerCommands;
+  // Deferred command registration (if the factory returns one) runs under the
+  // installed transformer so setMyCommands is captured without network I/O.
+  if (typeof setup === "function") setup.call(created);
+  else if (typeof registerCommands === "function") registerCommands.call(created);
+
+  return {
+    bot,
+    nonceStore,
+    calls,
+    setEphemeralFailure: (fail: boolean) => {
+      failEphemeral = fail;
+    },
+    setSendMessageFailure: (chatId: number | null) => {
+      sendMessageFailureChatId = chatId;
+    },
+    schedule,
+  };
+}
+
+function privateMessageUpdate(text: string, fromId = 700) {
+  return {
+    update_id: 1,
+    message: {
+      message_id: 10,
+      date: 1_900_000_000,
+      chat: { id: fromId, type: "private" },
+      from: { id: fromId, is_bot: false, first_name: "User" },
+      text,
+    },
+  };
+}
+
+function groupMessageUpdate(text: string, chatId = -1_000, fromId = 700) {
+  return {
+    update_id: 2,
+    message: {
+      message_id: 11,
+      date: 1_900_000_000,
+      chat: { id: chatId, type: "supergroup", title: "Test Group" },
+      from: { id: fromId, is_bot: false, first_name: "User" },
+      text,
+    },
+  };
+}
+
+function documentUpdate(fileName: string, fromId = 700) {
+  return {
+    update_id: 5,
+    message: {
+      message_id: 13,
+      date: 1_900_000_000,
+      chat: { id: fromId, type: "private" },
+      from: { id: fromId, is_bot: false, first_name: "User" },
+      document: {
+        file_id: "file-1",
+        file_unique_id: "u1",
+        file_name: fileName,
+        mime_type: "application/json",
+        file_size: 256,
+      },
+    },
+  };
+}
+
+function callbackUpdate(data: string, chatId: number, fromId = 700, isGroup = false) {
+  return {
+    update_id: 3,
+    callback_query: {
+      id: "cb-1",
+      from: { id: fromId, is_bot: false, first_name: "User" },
+      chat_instance: "ci",
+      data,
+      message: {
+        message_id: 12,
+        date: 1_900_000_000,
+        chat: { id: chatId, type: isGroup ? "supergroup" : "private" },
+        text: "card",
+      },
+    },
+  };
+}
+
+/** Advance the bot into the import flow (M1 gate) before sending key material. */
+async function armImport(harness: TelegramHarness, userId = 700): Promise<void> {
+  await harness.bot.handleUpdate(
+    callbackUpdate("w:IMPORT", userId, userId, false),
+  );
+}
+
+/** Minimal Drizzle-like fake for /join card persistence assertions. */
+function makeTelegramDb(selectSequence: unknown[][] = []) {
+  const selects = [...selectSequence];
+  const inserts: Array<Record<string, unknown>> = [];
+  const conflicts: Array<Record<string, unknown>> = [];
+  const db = {
+    insert: () => {
+      const builder: Record<string, unknown> = {};
+      builder.values = (values: Record<string, unknown>) => {
+        inserts.push(values);
+        return builder;
+      };
+      builder.onConflictDoUpdate = (config: Record<string, unknown>) => {
+        conflicts.push(config);
+        return builder;
+      };
+      builder.returning = () => Promise.resolve([]);
+      builder.then = (
+        onFulfilled?: (value: unknown) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve([]).then(onFulfilled, onRejected);
+      return builder;
+    },
+    select: () => {
+      const rows = selects.length > 0 ? selects.shift()! : [];
+      const builder: Record<string, unknown> = {};
+      const chain = () => builder;
+      builder.from = chain;
+      builder.where = chain;
+      builder.limit = chain;
+      builder.orderBy = chain;
+      builder.then = (
+        onFulfilled?: (value: unknown) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve(rows).then(onFulfilled, onRejected);
+      return builder;
+    },
+    update: () => {
+      const builder: Record<string, unknown> = {};
+      builder.set = () => builder;
+      builder.where = () => builder;
+      builder.returning = () => Promise.resolve([]);
+      builder.then = (
+        onFulfilled?: (value: unknown) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve([]).then(onFulfilled, onRejected);
+      return builder;
+    },
+  };
+  return { db, inserts, conflicts };
+}
+
+function marketLookup() {
+  return {
+    marketPda: MARKET_PDA,
+    shortCode: "WGN-AB12",
+    question: "Will SOL close above $200?",
+    poolUsdcE6: 10_000_000n,
+    status: "LIVE",
+  };
+}
+
+beforeEach(() => {
+  clearPoolCache();
+});
+
+/** Issue + register a confirm nonce with ephemeral cleanup metadata. */
+function seedConfirmNonce(
+  harness: TelegramHarness,
+  chatId: number | string = -1_000,
+): string {
+  const nonce = harness.nonceStore.issue({
+    platform: "TELEGRAM",
+    userId: 700n,
+    shortCode: "WGN-AB12",
+    side: "YES",
+    asset: "USDC",
+    amountRaw: 2_000_000n,
+    quoteTs: 1_900_000_000_000,
+  });
+  harness.nonceStore.attachMeta(nonce, {
+    ephemeralMessageId: 55_555,
+    receiverUserId: 700,
+    chatId,
+  });
+  return nonce;
+}
+
+/** Callback update with no `message` (so `ctx.chat` is absent). */
+function callbackWithoutChat(data: string, fromId = 700) {
+  return {
+    update_id: 77,
+    callback_query: {
+      id: "cb-nochat",
+      from: { id: fromId, is_bot: false, first_name: "User" },
+      chat_instance: "ci",
+      data,
+    },
+  };
+}
+
+function quoteState(updatedAtMs = 1_000_000): PoolState {
+  return {
+    marketPda: MARKET_PDA,
+    startTs: 1_700_000_000,
+    endTs: 2_000_000_000,
+    lZero: 1_000_000,
+    reserveYes: 500_000,
+    reserveNo: 500_000,
+    cumYesPerShare: 0,
+    cumNoPerShare: 0,
+    lastAccrualTs: 1_700_000_000,
+    initialPriceBps: 5_000,
+    resolved: false,
+    winningSide: 0,
+    updatedAtMs,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// setMyCommands — is_ephemeral
+// ---------------------------------------------------------------------------
+
+describe("setMyCommands registers ephemeral wallet commands", () => {
+  test("/wallet, /portfolio, /claim are ephemeral", async () => {
+    const harness = makeHarness();
+    await harness.bot.init();
+
+    const call = harness.calls.find((entry) => entry.method === "setMyCommands");
+    expect(call).toBeDefined();
+
+    const commands = call!.payload.commands as Array<Record<string, unknown>>;
+    expect(Array.isArray(commands)).toBe(true);
+
+    const byName = new Map(
+      commands.map((command) => [String(command.command), command]),
+    );
+    for (const name of ["wallet", "portfolio", "claim"]) {
+      expect(byName.has(name)).toBe(true);
+      expect(byName.get(name)!.is_ephemeral).toBe(true);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DM key import — immediate delete on receipt (even invalid) + group refusal
+// ---------------------------------------------------------------------------
+
+describe("DM-only key import", () => {
+  test("invalid DM import is deleted immediately", async () => {
+    const provisioned: unknown[] = [];
+    const harness = makeHarness({
+      provisionWallet: async (params: unknown) => {
+        provisioned.push(params);
+        throw new Error("invalid import");
+      },
+      db: {},
+    });
+
+    await harness.bot.init();
+    await armImport(harness);
+    await harness.bot.handleUpdate(
+      privateMessageUpdate("this-is-not-a-valid-secret-key"),
+    );
+
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteMessage",
+    );
+    expect(deletes.length).toBeGreaterThanOrEqual(1);
+    expect(deletes[0]!.payload.chat_id).toBe(700);
+    expect(deletes[0]!.payload.message_id).toBe(10);
+  });
+
+  test(".json document import is deleted immediately, scrubbed, and never logged", async () => {
+    const kp = Keypair.generate();
+    const jsonText = JSON.stringify(Array.from(kp.secretKey));
+    const jsonBytes = new Uint8Array(Buffer.from(jsonText, "utf8"));
+    let seenDuringCall: Uint8Array | null = null;
+    let consumedRef: Uint8Array | null = null;
+    const captured: string[] = [];
+    const logger = {
+      trace: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      debug: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      info: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      warn: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      error: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      fatal: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+    };
+
+    const harness = makeHarness({
+      db: {},
+      logger,
+      provisionWallet: async (params: unknown) => {
+        const payload = (params as { importPayload: Uint8Array }).importPayload;
+        consumedRef = payload;
+        seenDuringCall = Uint8Array.from(payload);
+        return { publicKey: "x" };
+      },
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(jsonBytes, { status: 200 })) as unknown as typeof fetch;
+    try {
+      await harness.bot.init();
+      await armImport(harness);
+      await harness.bot.handleUpdate(documentUpdate("key.json"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // The .json document message is deleted immediately on receipt.
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteMessage",
+    );
+    expect(deletes.length).toBeGreaterThanOrEqual(1);
+    expect(deletes[0]!.payload.chat_id).toBe(700);
+
+    // The downloaded buffer carried the key material during the call...
+    expect(seenDuringCall).not.toBeNull();
+    expect(Buffer.from(seenDuringCall!).toString("utf8")).toBe(jsonText);
+
+    // ...and was zero-filled in `finally`.
+    expect(consumedRef).not.toBeNull();
+    expect(consumedRef!.every((b) => b === 0)).toBe(true);
+
+    // No raw key / tokenized URL ever reaches the log stream.
+    const logs = captured.join("\n");
+    expect(logs).not.toContain(bs58.encode(kp.secretKey));
+    expect(logs).not.toContain(jsonText);
+    expect(logs).not.toContain("api.telegram.org/bot");
+  });
+
+  test("group-chat key import is refused and never provisioned", async () => {
+    const provisioned: unknown[] = [];
+    const harness = makeHarness({
+      provisionWallet: async (params: unknown) => {
+        provisioned.push(params);
+        return { publicKey: "x" };
+      },
+      db: {},
+    });
+
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("5Kd3... pretend base58 secret ..."),
+    );
+
+    expect(provisioned).toEqual([]);
+    const sent = harness.calls.filter((entry) => entry.method === "sendMessage");
+    // Either a DM-only refusal, or silence. Never an echo of the key.
+    for (const call of sent) {
+      expect(String(call.payload.text ?? "")).not.toContain("5Kd3");
+    }
+  });
+
+  // M1 regression: ordinary DM text must never be treated as key material.
+  test("ordinary DM text without a pending import is not deleted or provisioned", async () => {
+    const provisioned: unknown[] = [];
+    const harness = makeHarness({
+      db: {},
+      provisionWallet: async (params: unknown) => {
+        provisioned.push(params);
+        return { publicKey: "x" };
+      },
+    });
+
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      privateMessageUpdate("hey, just checking in — how does this work?"),
+    );
+
+    expect(provisioned).toEqual([]);
+    expect(
+      harness.calls.filter((entry) => entry.method === "deleteMessage"),
+    ).toEqual([]);
+    expect(
+      harness.calls.filter(
+        (entry) =>
+          entry.method === "sendMessage" &&
+          /import failed/i.test(String(entry.payload.text ?? "")),
+      ),
+    ).toEqual([]);
+  });
+
+  test("ordinary DM document without a pending import is not deleted", async () => {
+    const provisioned: unknown[] = [];
+    const harness = makeHarness({
+      db: {},
+      provisionWallet: async (params: unknown) => {
+        provisioned.push(params);
+        return { publicKey: "x" };
+      },
+    });
+
+    await harness.bot.init();
+    await harness.bot.handleUpdate(documentUpdate("holiday-photo.json"));
+
+    expect(provisioned).toEqual([]);
+    expect(
+      harness.calls.filter((entry) => entry.method === "deleteMessage"),
+    ).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// H1 — /join posts a card with buttons and persists card_message_id
+// ---------------------------------------------------------------------------
+
+describe("H1 — /join card render + card_message_id persistence", () => {
+  test("/join sends a card with reply_markup and stores the message id", async () => {
+    const { db, inserts } = makeTelegramDb();
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+    });
+
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12", -1_000, 700),
+    );
+
+    const cardSends = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.chat_id === -1_000 &&
+        entry.payload.reply_markup != null,
+    );
+    expect(cardSends.length).toBeGreaterThanOrEqual(1);
+
+    const markup = cardSends[0]!.payload.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+    };
+    expect(Array.isArray(markup.inline_keyboard)).toBe(true);
+    const flat = markup.inline_keyboard.flat();
+    expect(flat.some((button) => /YES/i.test(button.text))).toBe(true);
+    expect(flat.some((button) => /Asset/i.test(button.text))).toBe(true);
+
+    const persisted = inserts.find(
+      (values) => values.cardMessageId === "1000",
+    );
+    expect(persisted).toBeDefined();
+    expect(persisted!.isDirty).toBe(false);
+    expect(persisted!.joinTier).toBe("MIRROR");
+  });
+
+  test("/join <code> cohost persists CO_HOST", async () => {
+    const { db, inserts } = makeTelegramDb();
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+    });
+
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12 cohost", -1_000, 700),
+    );
+
+    expect(
+      inserts.some(
+        (values) =>
+          values.cardMessageId === "1000" && values.joinTier === "CO_HOST",
+      ),
+    ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// H3 — SOL quick-bet + Switch SOL/USDC quote toggle
+// ---------------------------------------------------------------------------
+
+describe("H3 — SOL quick-bet and quote asset switch", () => {
+  test("SOL bet keeps asset SOL and confirm offers a t:<nonce> switch", async () => {
+    const harness = makeHarness({
+      db: {},
+      loadMarketByCode: async () => marketLookup(),
+      getSolUsdE6: async () => 200_000_000n,
+    });
+    await harness.bot.init();
+
+    const solBet = encodeCallbackData({
+      type: "bet",
+      shortCode: "WGN-AB12",
+      side: "YES",
+      asset: "SOL",
+      amountUsdcE6: 20_000_000n,
+      amountLamports: 20_000_000n,
+    });
+    await harness.bot.handleUpdate(
+      callbackUpdate(solBet, -1_000, 700, true),
+    );
+
+    const confirm = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null &&
+        String(entry.payload.text ?? "").includes("Confirm wager"),
+    );
+    expect(confirm).toBeDefined();
+    expect(String(confirm!.payload.text)).toContain("0.02 SOL");
+
+    const markup = confirm!.payload.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+    };
+    const switchButton = markup.inline_keyboard
+      .flat()
+      .find((button) => /Switch SOL\/USDC/i.test(button.text));
+    expect(switchButton).toBeDefined();
+    expect(switchButton!.callback_data).toMatch(/^t:/);
+    const nonce = switchButton!.callback_data.slice(2);
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(`t:${nonce}`, -1_000, 700, true),
+    );
+
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteEphemeralMessage",
+    );
+    expect(deletes.length).toBeGreaterThanOrEqual(1);
+    expect(deletes[0]!.payload.ephemeral_message_id).toBe(55_555);
+
+    const confirms = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null &&
+        String(entry.payload.text ?? "").includes("Confirm wager"),
+    );
+    const switched = confirms.at(-1)!;
+    expect(String(switched.payload.text)).toContain("USDC");
+    expect(String(switched.payload.text)).not.toContain("SOL");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// H4 — /wager operator authorization
+// ---------------------------------------------------------------------------
+
+describe("H4 — /wager operator authorization", () => {
+  test("unauthorized user is rejected before authorityOps.createMarket", async () => {
+    let createCalls = 0;
+    const harness = makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async () => {
+          createCalls += 1;
+          return {};
+        },
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate(
+        "/wager PRICE_PYTH SOL ABOVE 200 2026-12-10",
+        -1_000,
+        701,
+      ),
+    );
+
+    expect(createCalls).toBe(0);
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(replies).toMatch(/operator/i);
+  });
+
+  test("authorized operator reaches authorityOps.createMarket", async () => {
+    let createCalls = 0;
+    const harness = makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async () => {
+          createCalls += 1;
+          return {};
+        },
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate(
+        "/wager PRICE_PYTH SOL ABOVE 200 2026-12-10",
+        -1_000,
+        700,
+      ),
+    );
+
+    expect(createCalls).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Key export — group refusal + 30s delete
+// ---------------------------------------------------------------------------
+
+describe("key export", () => {
+  test("export is refused in a group chat", async () => {
+    const harness = makeHarness({ db: {} });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/wallet", -1_000),
+    );
+
+    // No wallet/key text is posted back into the group; the nudge is a DM.
+    const groupSends = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" && entry.payload.chat_id === -1_000,
+    );
+    expect(groupSends).toEqual([]);
+    const dmNudge = harness.calls.filter(
+      (entry) => entry.method === "sendMessage" && entry.payload.chat_id === 700,
+    );
+    expect(dmNudge.length).toBeGreaterThanOrEqual(1);
+    for (const call of dmNudge) {
+      expect(String(call.payload.text ?? "")).toMatch(/private chat/i);
+    }
+  });
+
+  test("private export schedules a 30-second deleteMessage", async () => {
+    const harness = makeHarness({
+      db: {},
+      loadKeyExport: async () => ({
+        // Synthetic, non-real key material used only to exercise cleanup.
+        text: "PRIVATE KEY (synthetic test fixture)",
+      }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/export"));
+
+    // A 30s scheduled delete is always armed for key exports.
+    const armed = harness.schedule.find((entry) => entry.delayMs === 30_000);
+    expect(armed).toBeDefined();
+
+    // Running the scheduled callback deletes the exported message.
+    armed!.fn();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteMessage",
+    );
+    expect(
+      deletes.some((entry) => entry.payload.chat_id === 700),
+    ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Zero-leak ephemeral fallback
+// ---------------------------------------------------------------------------
+
+describe("ephemeral zero-leak fallback", () => {
+  test("failed ephemeral send never falls back to the public group", async () => {
+    const GROUP_ID = -1_000;
+    const harness = makeHarness({ db: {} });
+    harness.setEphemeralFailure(true);
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("b:WGN-AB12:YES:2000000", GROUP_ID, 700, true),
+    );
+
+    const publicSends = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.chat_id === GROUP_ID &&
+        !entry.payload.ephemeral_message_parameters,
+    );
+    expect(publicSends).toEqual([]);
+
+    const alerts = harness.calls.filter(
+      (entry) => entry.method === "answerCallbackQuery",
+    );
+    const privateDm = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" && entry.payload.chat_id === 700,
+    );
+    expect(alerts.length + privateDm.length).toBeGreaterThanOrEqual(1);
+    for (const alert of alerts) {
+      // show_alert is the only acceptable public-surface fallback.
+      if (alert.payload.show_alert !== true) {
+        expect(alert.payload.text ?? "").toBe("");
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// deleteEphemeralMessage on confirm/cancel
+// ---------------------------------------------------------------------------
+
+describe("ephemeral quote parameters", () => {
+  test("confirm-quote send carries Bot API 10.3 ephemeral_message_parameters", async () => {
+    const GROUP_ID = -1_000;
+    const harness = makeHarness({
+      db: {},
+      loadMarketByCode: async () => ({
+        marketPda: MARKET_PDA,
+        shortCode: "WGN-AB12",
+        question: "Q?",
+        poolUsdcE6: 10_000_000n,
+        status: "LIVE",
+      }),
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("b:WGN-AB12:YES:2000000", GROUP_ID, 700, true),
+    );
+
+    const ephemeralSend = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.chat_id === GROUP_ID &&
+        entry.payload.ephemeral_message_parameters,
+    );
+    expect(ephemeralSend).toBeDefined();
+    const params = ephemeralSend!.payload.ephemeral_message_parameters as Record<
+      string,
+      unknown
+    >;
+    expect(params.receiver_user_id).toBe(700);
+    expect(params.callback_query_id).toBe("cb-1");
+    expect(params.replace_callback_query_message).toBe(false);
+  });
+});
+
+describe("deleteEphemeralMessage cleanup", () => {
+  const GROUP_ID = -1_000;
+
+  function seedNonce(harness: TelegramHarness, shortCode = "WGN-AB12"): string {
+    const nonce = harness.nonceStore.issue({
+      platform: "TELEGRAM",
+      userId: 700n,
+      shortCode,
+      side: "YES",
+      asset: "USDC",
+      amountRaw: 2_000_000n,
+      quoteTs: 1_900_000_000_000,
+    });
+    harness.nonceStore.attachMeta(nonce, {
+      ephemeralMessageId: 55_555,
+      receiverUserId: 700,
+      chatId: GROUP_ID,
+    });
+    return nonce;
+  }
+
+  test("confirm deletes via ephemeral_message_id (not message_id: 0)", async () => {
+    const harness = makeHarness({ db: {} });
+    await harness.bot.init();
+    const nonce = seedNonce(harness);
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(`q:${nonce}`, GROUP_ID, 700, true),
+    );
+
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteEphemeralMessage",
+    );
+    expect(deletes.length).toBe(1);
+    const payload = deletes[0]!.payload;
+    expect(payload.ephemeral_message_id).toBe(55_555);
+    expect(payload.ephemeral_message_id).not.toBe(0);
+    expect(payload.receiver_user_id).toBe(700);
+    expect(payload.chat_id).toBe(GROUP_ID);
+  });
+
+  test("cancel deletes via ephemeral_message_id (not message_id: 0)", async () => {
+    const harness = makeHarness({ db: {} });
+    await harness.bot.init();
+    const nonce = seedNonce(harness);
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(`k:${nonce}`, GROUP_ID, 700, true),
+    );
+
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteEphemeralMessage",
+    );
+    expect(deletes.length).toBe(1);
+    const payload = deletes[0]!.payload;
+    expect(payload.ephemeral_message_id).toBe(55_555);
+    expect(payload.receiver_user_id).toBe(700);
+    expect(payload.chat_id).toBe(GROUP_ID);
+
+    // Never call plain deleteMessage with message_id 0 for ephemerals.
+    for (const call of harness.calls.filter(
+      (entry) => entry.method === "deleteMessage",
+    )) {
+      expect(call.payload.message_id).not.toBe(0);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /wager operator-disabled reply
+// ---------------------------------------------------------------------------
+
+describe("/wager authority boundary", () => {
+  test("returns a clean operator-disabled reply when authority ops are off", async () => {
+    const harness = makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async () => {
+          throw new OperatorDisabledError(
+            "AUTHORITY_OPS_ENABLED is false",
+          );
+        },
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/wager PRICE_PYTH SOL ABOVE 200 2026-12-10", -1_000),
+    );
+
+    const replies = harness.calls.filter(
+      (entry) => entry.method === "sendMessage",
+    );
+    expect(replies.length).toBeGreaterThanOrEqual(1);
+    const combined = replies
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(combined.toLowerCase()).toMatch(/disabled|unavailable|not enabled/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Logger-spy secret hygiene
+// ---------------------------------------------------------------------------
+
+describe("logger-spy secret hygiene (telegram)", () => {
+  test("import failure never logs the raw key", async () => {
+    const captured: string[] = [];
+    const logger = {
+      trace: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      debug: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      info: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      warn: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      error: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+      fatal: (...a: unknown[]) => captured.push(a.map(String).join(" ")),
+    };
+    const secretish = "5Kd3Nk9yQ7bP2mX4cV6wZ8aB1dE3fG5hJ7kL9mN0pQ2rS4t";
+    const harness = makeHarness({
+      db: {},
+      logger,
+      provisionWallet: async () => {
+        throw new Error(`boom ${secretish}`);
+      },
+    });
+    await harness.bot.init();
+    await armImport(harness);
+    await harness.bot.handleUpdate(privateMessageUpdate(secretish));
+
+    // The raw key is deleted from chat on receipt.
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteMessage",
+    );
+    expect(deletes.length).toBeGreaterThanOrEqual(1);
+
+    // And it never appears in the log stream.
+    expect(captured.join("\n")).not.toContain(secretish);
+  });
+
+
+});
+
+// ---------------------------------------------------------------------------
+// M5 — /withdraw (DM-only, strict amount parsing, exact minor units)
+// ---------------------------------------------------------------------------
+
+function withdrawUserRow() {
+  return {
+    id: "user-1",
+    tgId: 700n,
+    discordId: null,
+    walletPubkey: Keypair.generate().publicKey.toBase58(),
+    maxTxUsdcE6: 25_000_000n,
+    defaultAsset: "USDC",
+  };
+}
+
+describe("M5 — /withdraw", () => {
+  test("group chat /withdraw is refused with 0 executeWithdrawal calls", async () => {
+    let calls = 0;
+    const harness = makeHarness({
+      db: {},
+      executeWithdrawal: async () => {
+        calls += 1;
+        return { executed: true, signature: "sig123" };
+      },
+    });
+    await harness.bot.init();
+    const destination = Keypair.generate().publicKey.toBase58();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate(`/withdraw USDC 1.50 ${destination}`, -1_000, 700),
+    );
+
+    expect(calls).toBe(0);
+    const dms = harness.calls.filter(
+      (entry) => entry.method === "sendMessage" && entry.payload.chat_id === 700,
+    );
+    expect(dms.length).toBeGreaterThanOrEqual(1);
+    expect(dms.map((entry) => String(entry.payload.text)).join("\n")).toMatch(
+      /private chat/i,
+    );
+  });
+
+  test("DM /withdraw rejects malformed, negative, zero and >6-decimal USDC", async () => {
+    let calls = 0;
+    const harness = makeHarness({
+      db: {},
+      executeWithdrawal: async () => {
+        calls += 1;
+        return { executed: true, signature: "sig123" };
+      },
+    });
+    await harness.bot.init();
+    const destination = Keypair.generate().publicKey.toBase58();
+
+    for (const amount of ["-1", "0", "abc", "1.1234567", ""]) {
+      await harness.bot.handleUpdate(
+        privateMessageUpdate(`/withdraw USDC ${amount} ${destination}`),
+      );
+    }
+    expect(calls).toBe(0);
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(replies).toMatch(/usage|positive|decimals/i);
+  });
+
+  test("valid DM /withdraw USDC 1.50 passes exact 1_500_000n minor units", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const { db } = makeTelegramDb([[withdrawUserRow()]]);
+    const harness = makeHarness({
+      db,
+      executeWithdrawal: async (request: Record<string, unknown>) => {
+        calls.push(request);
+        return { executed: true, signature: "sig123" };
+      },
+    });
+    await harness.bot.init();
+    const destination = Keypair.generate().publicKey.toBase58();
+
+    await harness.bot.handleUpdate(
+      privateMessageUpdate(`/withdraw USDC 1.50 ${destination}`),
+    );
+
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.asset).toBe("USDC");
+    expect(calls[0]!.amountRaw).toBe(1_500_000n);
+    expect(calls[0]!.destination).toBe(destination);
+    expect(calls[0]!.userId).toBe("user-1");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// M5 — Tier 1 Co-Host depositLiquidity
+// ---------------------------------------------------------------------------
+
+describe("M5 — Tier 1 Co-Host depositLiquidity", () => {
+  test("executed deposit persists CO_HOST + admin fee + exact deposit", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const { db, inserts } = makeTelegramDb([
+      [withdrawUserRow()],
+      [],
+      [{ count: 1 }],
+    ]);
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+      depositLiquidity: async (request: Record<string, unknown>) => {
+        calls.push(request);
+        return { executed: true, signature: "sig123" };
+      },
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12 cohost 2", -1_000, 700),
+    );
+
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.amountUsdcE6).toBe(2_000_000n);
+    const persisted = inserts.find(
+      (values) =>
+        values.joinTier === "CO_HOST" &&
+        values.adminFeeUnlocked === true &&
+        values.lpDepositedUsdcE6 === 2_000_000n,
+    );
+    expect(persisted).toBeDefined();
+  });
+
+  test("failed deposit fails closed to MIRROR with no admin unlock/deposit", async () => {
+    const { db, inserts } = makeTelegramDb([
+      [withdrawUserRow()],
+      [],
+      [{ count: 1 }],
+    ]);
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+      depositLiquidity: async () => ({
+        executed: false,
+        reason: "LIVE_TRADING_ENABLED is false",
+      }),
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12 cohost 2", -1_000, 700),
+    );
+
+    const persisted = inserts.find(
+      (values) =>
+        values.joinTier === "MIRROR" &&
+        values.adminFeeUnlocked === false &&
+        values.lpDepositedUsdcE6 === 0n,
+    );
+    expect(persisted).toBeDefined();
+  });
+
+  test("rejects Co-Host amount below $1.00 without depositing", async () => {
+    let calls = 0;
+    const { db } = makeTelegramDb();
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+      depositLiquidity: async () => {
+        calls += 1;
+        return { executed: true, signature: "sig123" };
+      },
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12 cohost 0.5", -1_000, 700),
+    );
+
+    expect(calls).toBe(0);
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(replies).toContain("$1.00");
+  });
+
+  test("rejects Co-Host amount above the $10.00 dev cap without depositing", async () => {
+    let calls = 0;
+    const { db } = makeTelegramDb();
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+      depositLiquidity: async () => {
+        calls += 1;
+        return { executed: true, signature: "sig123" };
+      },
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12 cohost 11", -1_000, 700),
+    );
+
+    expect(calls).toBe(0);
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(replies).toMatch(/dev cap|\$10/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// H4 — ADMIN_TG_USER_IDS parsing + resolveOperatorUserIds + fail-closed /wager
+// ---------------------------------------------------------------------------
+
+describe("H4 — ADMIN_TG_USER_IDS + operator resolution", () => {
+  test("loadConfig parses a comma-separated positive user-id allowlist", () => {
+    const config = telegramConfig({ ADMIN_TG_USER_IDS: "111, 222" });
+    expect(config.adminTgUserIds).toEqual(["111", "222"]);
+  });
+
+  test("loadConfig rejects zero, negative and non-numeric user ids", () => {
+    for (const value of ["0", "-100", "12,abc"]) {
+      expect(() =>
+        loadConfig({ ...MINIMAL_ENV, ADMIN_TG_USER_IDS: value }),
+      ).toThrow();
+    }
+  });
+
+  test("resolveOperatorUserIds: explicit ids win", () => {
+    const resolved = resolveOperatorUserIds({
+      adminTgChatId: "-100123",
+      adminTgUserIds: ["111"],
+    });
+    expect(resolved.operatorUserIds).toEqual(["111"]);
+    expect(resolved.warnings).toEqual([]);
+  });
+
+  test("resolveOperatorUserIds: positive ADMIN_TG_CHAT_ID fallback, 0 warnings", () => {
+    const resolved = resolveOperatorUserIds({
+      adminTgChatId: "700",
+      adminTgUserIds: [],
+    });
+    expect(resolved.operatorUserIds).toEqual(["700"]);
+    expect(resolved.warnings).toEqual([]);
+  });
+
+  test("resolveOperatorUserIds: negative group chat id fails closed with warning", () => {
+    const resolved = resolveOperatorUserIds({
+      adminTgChatId: "-100123",
+      adminTgUserIds: [],
+    });
+    expect(resolved.operatorUserIds).toEqual([]);
+    expect(resolved.warnings.length).toBeGreaterThan(0);
+    expect(resolved.warnings[0]).toMatch(/ADMIN_TG_USER_IDS/i);
+  });
+
+  test("resolveOperatorUserIds: unset returns empty with no warning", () => {
+    const resolved = resolveOperatorUserIds({
+      adminTgChatId: undefined,
+      adminTgUserIds: [],
+    });
+    expect(resolved.operatorUserIds).toEqual([]);
+    expect(resolved.warnings).toEqual([]);
+  });
+
+  test("/wager fails closed with negative ADMIN_TG_CHAT_ID and no user ids", async () => {
+    let calls = 0;
+    const harness = makeHarness(
+      {
+        db: {},
+        authorityOps: {
+          createMarket: async () => {
+            calls += 1;
+            return {};
+          },
+        },
+      },
+      { ADMIN_TG_CHAT_ID: "-1001234567890" },
+    );
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      groupMessageUpdate(
+        "/wager PRICE_PYTH SOL ABOVE 200 2026-12-10",
+        -1_000,
+        700,
+      ),
+    );
+
+    expect(calls).toBe(0);
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(replies).toMatch(/operator/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fix 1 — Confirm fast-fail when live trading is disabled
+// ---------------------------------------------------------------------------
+
+describe("Fix 1 — Confirm fast-fail (live disabled)", () => {
+  test("shows 'Live trading is disabled.', deletes ephemeral, never calls executeWager", async () => {
+    let executeCalls = 0;
+    const harness = makeHarness({
+      db: {},
+      liveTradingEnabled: false,
+      executeWager: async () => {
+        executeCalls += 1;
+        return { ok: true, message: "should not run" };
+      },
+    });
+    await harness.bot.init();
+    const nonce = seedConfirmNonce(harness, -1_000);
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(`q:${nonce}`, -1_000, 700, true),
+    );
+
+    expect(executeCalls).toBe(0);
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteEphemeralMessage",
+    );
+    expect(deletes.length).toBe(1);
+    expect(deletes[0]!.payload.ephemeral_message_id).toBe(55_555);
+
+    const alertTexts = harness.calls
+      .filter((entry) => entry.method === "answerCallbackQuery")
+      .map((entry) => String(entry.payload.text ?? ""));
+    expect(alertTexts).toContain("Live trading is disabled.");
+    expect(alertTexts).not.toContain("Submitting wager...");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fix 1 — Confirm live path: immediate toast, meta.chatId fallback, DM failure
+// ---------------------------------------------------------------------------
+
+describe("Fix 1 — Confirm live path", () => {
+  test("answers Submitting immediately, falls back to meta.chatId, survives DM failure", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const harness = makeHarness({
+      db: {},
+      liveTradingEnabled: true,
+      executeWager: async (request: Record<string, unknown>) => {
+        requests.push(request);
+        return { ok: true, message: "done" };
+      },
+    });
+    await harness.bot.init();
+    harness.setSendMessageFailure(700); // simulate a throwing DM receipt
+    const nonce = seedConfirmNonce(harness, -1_000);
+
+    // No `message` on the callback update => ctx.chat is absent.
+    await harness.bot.handleUpdate(callbackWithoutChat(`q:${nonce}`, 700));
+
+    expect(requests.length).toBe(1);
+    expect(requests[0]!.sourceChatId).toBe("-1000");
+
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteEphemeralMessage",
+    );
+    expect(deletes.length).toBe(1);
+    expect(deletes[0]!.payload.ephemeral_message_id).toBe(55_555);
+
+    const alertTexts = harness.calls
+      .filter((entry) => entry.method === "answerCallbackQuery")
+      .map((entry) => String(entry.payload.text ?? ""));
+    expect(alertTexts).toContain("Submitting wager...");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fix 3 — WS freshness bypasses false stale warning; stale path refreshes
+// ---------------------------------------------------------------------------
+
+describe("Fix 3 — WS freshness-aware quoting", () => {
+  test("isMarketFresh=true on idle market shows real Est. fill (no stale warning)", async () => {
+    poolCache.set(MARKET_PDA, quoteState(1_000_000)); // idle/old cache
+    const harness = makeHarness({
+      db: {},
+      loadMarketByCode: async () => marketLookup(),
+      isMarketFresh: () => true,
+      refreshMarketState: async () => null,
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("b:WGN-AB12:YES:2000000", -1_000, 700, true),
+    );
+
+    const confirm = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null &&
+        String(entry.payload.text ?? "").includes("Confirm wager"),
+    );
+    expect(confirm).toBeDefined();
+    expect(String(confirm!.payload.text)).toContain("Est. fill");
+    expect(String(confirm!.payload.text)).not.toContain("stale");
+  });
+
+  test("isMarketFresh=false refreshes market state on demand before quoting", async () => {
+    poolCache.set(MARKET_PDA, quoteState(1_000_000));
+    let refreshCalls = 0;
+    const harness = makeHarness({
+      db: {},
+      loadMarketByCode: async () => marketLookup(),
+      isMarketFresh: () => false,
+      refreshMarketState: async () => {
+        refreshCalls += 1;
+        return quoteState(Date.now());
+      },
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("b:WGN-AB12:YES:2000000", -1_000, 700, true),
+    );
+
+    expect(refreshCalls).toBe(1);
+    const confirm = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null &&
+        String(entry.payload.text ?? "").includes("Confirm wager"),
+    );
+    expect(confirm).toBeDefined();
+    expect(String(confirm!.payload.text)).toContain("Est. fill");
+  });
+
+  test("discloses new-market ATA rent setup and total USDC in ephemeral quote", async () => {
+    poolCache.set(MARKET_PDA, quoteState(Date.now()));
+    const harness = makeHarness({
+      db: {},
+      loadMarketByCode: async () => marketLookup(),
+      isMarketFresh: () => true,
+      estimateAtaSetup: async () => ({
+        missingAtaCount: 2,
+        rentReimbUsdcE6: 300_000n,
+      }),
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("b:WGN-AB12:YES:1000000", -1_000, 700, true),
+    );
+
+    const confirm = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null &&
+        String(entry.payload.text ?? "").includes("Confirm wager"),
+    );
+    expect(confirm).toBeDefined();
+    expect(String(confirm!.payload.text)).toContain(
+      "New market setup: +$0.30 USDC (2 ATAs) · Total: $1.30 USDC",
+    );
+  });
+
+  test("USDC -> SOL toggle adds +2% buffer so $1.00 clears post-Jupiter floor", async () => {
+    poolCache.set(MARKET_PDA, quoteState(Date.now()));
+    const nonceStore = new ConfirmNonceStore();
+    const harness = makeHarness({
+      db: {},
+      nonceStore,
+      loadMarketByCode: async () => marketLookup(),
+      isMarketFresh: () => true,
+      getSolUsdE6: () => 65_000_000n, // $65.00/SOL
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("b:WGN-AB12:YES:1000000", -1_000, 700, true),
+    );
+    const firstConfirm = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null,
+    );
+    const kb = (
+      firstConfirm!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    const toggleCb = kb
+      .flat()
+      .find((b) => b.callback_data.startsWith("t:"))!.callback_data;
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(toggleCb, -1_000, 700, true),
+    );
+
+    const toggledConfirm = harness.calls
+      .filter(
+        (entry) =>
+          entry.method === "sendMessage" &&
+          entry.payload.ephemeral_message_parameters != null,
+      )
+      .at(-1);
+    const toggledKb = (
+      toggledConfirm!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    const confirmCb = toggledKb
+      .flat()
+      .find((b) => b.callback_data.startsWith("q:"))!.callback_data;
+    const nonce = confirmCb.slice(2);
+    const entry = nonceStore.peek(nonce);
+    expect(entry).toBeDefined();
+    expect(entry!.binding.asset).toBe("SOL");
+    // Exact $1.00 / $65 = 15_384_615 lamports; +3% buffer => 15_846_154 lamports (~$1.03)
+    expect(entry!.binding.amountRaw).toBeGreaterThan(15_800_000n);
+    expect(entry!.binding.amountRaw).toBeLessThanOrEqual(30_000_000n);
+  });
+
+  test("USDC -> SOL toggle includes first-market 2-ATA setup rent ($0.30) + 3% buffer", async () => {
+    poolCache.set(MARKET_PDA, quoteState(Date.now()));
+    const nonceStore = new ConfirmNonceStore();
+    const harness = makeHarness({
+      db: {},
+      nonceStore,
+      loadMarketByCode: async () => marketLookup(),
+      isMarketFresh: () => true,
+      getSolUsdE6: () => 65_000_000n, // $65.00/SOL
+      estimateAtaSetup: async () => ({
+        missingAtaCount: 2,
+        rentReimbUsdcE6: 300_000n, // $0.30 for 2 missing ATAs
+      }),
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("b:WGN-AB12:YES:1000000", -1_000, 700, true),
+    );
+    const firstConfirm = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null,
+    );
+    const kb = (
+      firstConfirm!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    const toggleCb = kb
+      .flat()
+      .find((b) => b.callback_data.startsWith("t:"))!.callback_data;
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(toggleCb, -1_000, 700, true),
+    );
+
+    const toggledConfirm = harness.calls
+      .filter(
+        (entry) =>
+          entry.method === "sendMessage" &&
+          entry.payload.ephemeral_message_parameters != null,
+      )
+      .at(-1);
+    const toggledKb = (
+      toggledConfirm!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    const confirmCb = toggledKb
+      .flat()
+      .find((b) => b.callback_data.startsWith("q:"))!.callback_data;
+    const entry = nonceStore.peek(confirmCb.slice(2));
+    expect(entry).toBeDefined();
+    expect(entry!.binding.asset).toBe("SOL");
+    // ($1.00 + $0.30) * 1.03 / $65 = 20_600_000 lamports
+    expect(entry!.binding.amountRaw).toBeGreaterThanOrEqual(20_600_000n);
+    expect(entry!.binding.amountRaw).toBeLessThanOrEqual(30_000_000n);
+  });
+});

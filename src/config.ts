@@ -234,8 +234,40 @@ export const EnvSchema = z
 
     // Phase 2 optional (Telegram) -------------------------------------------
     TG_BOT_TOKEN: optionalStr(z.string().min(1)),
+    /**
+     * Delivery mode for the Telegram bot. `webhook` (default) requires
+     * `TG_WEBHOOK_SECRET` + `PUBLIC_BASE_URL`; `polling` requires neither and
+     * is used for local VPS testing before the Railway deploy.
+     */
+    TG_MODE: z.preprocess(
+      emptyToUndefined,
+      z.enum(["webhook", "polling"]).default("webhook"),
+    ),
     TG_WEBHOOK_SECRET: optionalStr(z.string().min(1)),
     PUBLIC_BASE_URL: optionalHttpsUrl("PUBLIC_BASE_URL"),
+    /** Optional Telegram chat id for relayer low-balance operator alerts. */
+    ADMIN_TG_CHAT_ID: optionalStr(
+      z
+        .string()
+        .regex(
+          /^-?\d{1,20}$/,
+          "ADMIN_TG_CHAT_ID must be a numeric chat id",
+        ),
+    ),
+    /**
+     * Optional comma-separated list of positive Telegram **user** ids that may
+     * run operator commands (`/wager`). This is the safe way to authorize
+     * operators when `ADMIN_TG_CHAT_ID` holds a negative group id.
+     */
+    ADMIN_TG_USER_IDS: optionalStr(
+      z
+        .string()
+        .trim()
+        .regex(
+          /^[1-9]\d*(?:\s*,\s*[1-9]\d*)*$/,
+          "ADMIN_TG_USER_IDS must be a comma-separated list of positive numeric Telegram user IDs",
+        ),
+    ),
 
     // Phase 3 optional (Pyth resolver + Discord) ----------------------------
     PYTH_RESOLVER_ENABLED: booleanEnv(false),
@@ -313,20 +345,23 @@ export const EnvSchema = z
       });
     }
 
-    // Telegram webhook configuration is all-or-nothing.
-    if (env.TG_BOT_TOKEN) {
+    // Telegram webhook configuration is required only in webhook mode. Polling
+    // mode deliberately needs neither a public HTTPS URL nor a webhook secret.
+    if (env.TG_BOT_TOKEN && env.TG_MODE === "webhook") {
       if (!env.TG_WEBHOOK_SECRET) {
         ctx.addIssue({
           code: "custom",
           path: ["TG_WEBHOOK_SECRET"],
-          message: "TG_WEBHOOK_SECRET is required when TG_BOT_TOKEN is set",
+          message:
+            "TG_WEBHOOK_SECRET is required when TG_BOT_TOKEN is set in webhook mode",
         });
       }
       if (!env.PUBLIC_BASE_URL) {
         ctx.addIssue({
           code: "custom",
           path: ["PUBLIC_BASE_URL"],
-          message: "PUBLIC_BASE_URL is required when TG_BOT_TOKEN is set",
+          message:
+            "PUBLIC_BASE_URL is required when TG_BOT_TOKEN is set in webhook mode",
         });
       }
     }
@@ -367,6 +402,12 @@ export interface AppConfig extends Env {
   readonly feeRouterPrivateKey?: string;
   readonly privateTestMarketPda?: string;
   readonly jupiterApiKey?: string;
+  /** Telegram delivery mode (`webhook` requires secret + public URL). */
+  readonly tgMode: Env["TG_MODE"];
+  /** Optional operator alert chat id for the relayer low-balance loop. */
+  readonly adminTgChatId?: string;
+  /** Parsed `ADMIN_TG_USER_IDS` allowlist (`[]` when unset). */
+  readonly adminTgUserIds: readonly string[];
 }
 
 const hasQueryParam = (rawUrl: string, param: string): boolean => {
@@ -415,7 +456,41 @@ export function loadConfig(source: EnvSource = process.env): AppConfig {
     feeRouterPrivateKey: env.FEE_ROUTER_PRIVATE_KEY,
     privateTestMarketPda: env.PRIVATE_TEST_MARKET_PDA,
     jupiterApiKey: env.JUPITER_API_KEY,
+    tgMode: env.TG_MODE,
+    adminTgChatId: env.ADMIN_TG_CHAT_ID,
+    adminTgUserIds: (env.ADMIN_TG_USER_IDS ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0),
   };
+}
+
+/**
+ * Resolve the operator allowlist for `/wager`.
+ *
+ * `ADMIN_TG_USER_IDS` wins when present. Otherwise a positive numeric
+ * `ADMIN_TG_CHAT_ID` (a Telegram user id) authorizes that user. A negative
+ * group/supergroup chat id is NEVER treated as an operator identity; it fails
+ * closed with a warning until `ADMIN_TG_USER_IDS` is set.
+ */
+export function resolveOperatorUserIds(
+  config: Pick<AppConfig, "adminTgChatId" | "adminTgUserIds">,
+): { operatorUserIds: string[]; warnings: string[] } {
+  if (config.adminTgUserIds.length > 0) {
+    return { operatorUserIds: [...config.adminTgUserIds], warnings: [] };
+  }
+  if (config.adminTgChatId) {
+    if (/^[1-9]\d*$/.test(config.adminTgChatId)) {
+      return { operatorUserIds: [config.adminTgChatId], warnings: [] };
+    }
+    return {
+      operatorUserIds: [],
+      warnings: [
+        "ADMIN_TG_CHAT_ID is a negative group chat ID and ADMIN_TG_USER_IDS is unset; /wager operator authorization is fail-closed. Set ADMIN_TG_USER_IDS to authorize operators.",
+      ],
+    };
+  }
+  return { operatorUserIds: [], warnings: [] };
 }
 
 let cachedConfig: AppConfig | undefined;

@@ -50,6 +50,7 @@ import {
 } from "../db/schema";
 import {
   ACCOUNT_SIZES,
+  assertSeedSpendCap,
   assertSponsoredDirectionAllowed,
   assertWagerSpendCaps,
   buildComputeBudgetInstructions,
@@ -452,6 +453,221 @@ export function buildClaimLpResidualsInstruction(
   return client.ix.claimLpResiduals(params);
 }
 
+export interface ExecuteDepositLiquidityParams {
+  readonly connection: Connection;
+  readonly config: AppConfig;
+  readonly db: Database;
+  readonly user: WagerActor;
+  readonly relayer: Keypair;
+  readonly marketPda: string;
+  readonly amountUsdcE6: bigint;
+  readonly sourceChatId?: string;
+  readonly idempotencyKey: string;
+}
+
+export interface DepositLiquidityExecutionResult {
+  readonly executed: boolean;
+  readonly signature: string | null;
+  readonly reason?: string;
+}
+
+/**
+ * Execute a Tier 1 Co-Host `depositLiquidity`, guarded exactly like the swap
+ * paths (simulation, whitelist, size, idempotency). Returns `executed: false`
+ * with a reason while `LIVE_TRADING_ENABLED` is off — never a false success.
+ */
+export async function executeDepositLiquidity(
+  params: ExecuteDepositLiquidityParams,
+): Promise<DepositLiquidityExecutionResult> {
+  if (!params.config.liveTradingEnabled) {
+    return {
+      executed: false,
+      signature: null,
+      reason: "LIVE_TRADING_ENABLED is false",
+    };
+  }
+  if (params.amountUsdcE6 < SAFETY_LIMITS.MIN_WAGER_USDC_E6) {
+    return {
+      executed: false,
+      signature: null,
+      reason: "Deposit amount is below the $1.00 floor",
+    };
+  }
+  try {
+    assertSeedSpendCap({
+      config: params.config,
+      seedUsdcE6: params.amountUsdcE6,
+    });
+  } catch (error) {
+    return {
+      executed: false,
+      signature: null,
+      reason:
+        error instanceof Error ? error.message : "Deposit exceeds safety caps",
+    };
+  }
+
+  const client = createPmammClient(params.connection);
+  const marketKey = new PublicKey(params.marketPda);
+  const market = await client.fetchMarket(marketKey);
+  if (!market) {
+    return { executed: false, signature: null, reason: "Market not found" };
+  }
+
+  const instruction = await buildDepositLiquidityInstruction(client, {
+    signer: params.user.wallet.publicKey,
+    market: marketKey,
+    amount: params.amountUsdcE6,
+  });
+
+  const guarded = await sendGuardedTransaction({
+    connection: params.connection,
+    feePayer: params.relayer.publicKey,
+    signers: [params.relayer, params.user.wallet],
+    instructions: [instruction],
+    config: params.config,
+    idempotencyKey: params.idempotencyKey,
+  });
+  if (!guarded.signature) {
+    return {
+      executed: false,
+      signature: null,
+      reason: "Deposit was simulated but not broadcast",
+    };
+  }
+
+  // F4: a successful LP deposit is the ONLY swap-adjacent path that increases
+  // pool depth. Record/update lp_positions and bump markets.pool_usdc_e6.
+  let sharesRaw = 0n;
+  try {
+    const lp = await client.fetchLpPosition(
+      marketKey,
+      params.user.wallet.publicKey,
+    );
+    if (lp?.shares) {
+      sharesRaw = i80f48SharesToScaledBigInt(BigInt(lp.shares.toString()));
+    }
+  } catch {
+    // Shares are advisory; contribution accounting still proceeds.
+  }
+
+  try {
+    await params.db.transaction(async (tx) => {
+      const marketRows = await tx
+        .select()
+        .from(markets)
+        .where(eq(markets.marketPda, params.marketPda))
+        .limit(1);
+      const marketRow = marketRows[0];
+      if (marketRow) {
+        await tx
+          .update(markets)
+          .set({
+            poolUsdcE6: marketRow.poolUsdcE6 + params.amountUsdcE6,
+            updatedAt: new Date(),
+          })
+          .where(eq(markets.marketPda, params.marketPda));
+      }
+
+      const existing = await tx
+        .select()
+        .from(lpPositions)
+        .where(
+          and(
+            eq(lpPositions.marketPda, params.marketPda),
+            eq(lpPositions.userId, params.user.userId),
+          ),
+        )
+        .limit(1);
+      const position = existing[0];
+      if (position) {
+        await tx
+          .update(lpPositions)
+          .set({
+            lpSharesRaw:
+              sharesRaw > 0n ? sharesRaw : position.lpSharesRaw,
+            usdcContributedE6:
+              position.usdcContributedE6 + params.amountUsdcE6,
+            withdrawn: false,
+            updatedAt: new Date(),
+          })
+          .where(eq(lpPositions.id, position.id));
+      } else {
+        await tx.insert(lpPositions).values({
+          marketPda: params.marketPda,
+          userId: params.user.userId,
+          sourceChatId: params.sourceChatId ?? null,
+          lpSharesRaw: sharesRaw,
+          usdcContributedE6: params.amountUsdcE6,
+          withdrawn: false,
+        });
+      }
+    });
+  } catch {
+    // The on-chain deposit already succeeded; ledger reconciliation is
+    // best-effort here so we never report a false failure.
+  }
+
+  return { executed: true, signature: guarded.signature };
+}
+
+/**
+ * Mark an LP position withdrawn and decrement `markets.pool_usdc_e6` by the
+ * position's contribution (clamped at zero). Keeps active pool depth accurate
+ * when the last LP exits.
+ */
+export async function markLpPositionWithdrawn(
+  db: Database,
+  params: { marketPda: string; userId: string },
+): Promise<{ withdrawn: boolean; poolUsdcE6: bigint }> {
+  return db.transaction(async (tx) => {
+    const positions = await tx
+      .select()
+      .from(lpPositions)
+      .where(
+        and(
+          eq(lpPositions.marketPda, params.marketPda),
+          eq(lpPositions.userId, params.userId),
+        ),
+      )
+      .limit(1);
+    const position = positions[0];
+    if (!position || position.withdrawn) {
+      const marketRows = await tx
+        .select()
+        .from(markets)
+        .where(eq(markets.marketPda, params.marketPda))
+        .limit(1);
+      return {
+        withdrawn: position?.withdrawn ?? false,
+        poolUsdcE6: marketRows[0]?.poolUsdcE6 ?? 0n,
+      };
+    }
+
+    await tx
+      .update(lpPositions)
+      .set({ withdrawn: true, updatedAt: new Date() })
+      .where(eq(lpPositions.id, position.id));
+
+    const marketRows = await tx
+      .select()
+      .from(markets)
+      .where(eq(markets.marketPda, params.marketPda))
+      .limit(1);
+    const marketRow = marketRows[0];
+    let nextPool = 0n;
+    if (marketRow) {
+      nextPool = marketRow.poolUsdcE6 - position.usdcContributedE6;
+      if (nextPool < 0n) nextPool = 0n;
+      await tx
+        .update(markets)
+        .set({ poolUsdcE6: nextPool, updatedAt: new Date() })
+        .where(eq(markets.marketPda, params.marketPda));
+    }
+    return { withdrawn: true, poolUsdcE6: nextPool };
+  });
+}
+
 export function buildWithdrawLiquidityInstruction(
   client: PmAmmClient,
   params: { signer: PublicKey; market: PublicKey; sharesToBurn: bigint },
@@ -725,7 +941,7 @@ async function persistTradeWithFees(
     await tx
       .update(markets)
       .set({
-        poolUsdcE6: marketRow.poolUsdcE6 + params.usdcAmountE6,
+        // F4: swaps increment VOLUME only; pool depth is LP liquidity.
         volumeUsdcE6: marketRow.volumeUsdcE6 + params.usdcAmountE6,
         yesPriceBps: params.quote.priceAfterBps,
         uniqueTraders,
@@ -879,6 +1095,46 @@ export interface SolWagerExecutionResult {
   readonly driftBps: number;
 }
 
+export interface PreTx1SolFloorResult {
+  readonly requiredUsdcE6: bigint;
+  readonly minOutAfterSlippageUsdcE6: bigint;
+}
+
+/**
+ * Pre-Tx 1 guard for SOL wagers: verifies BOTH Jupiter's quoted output AND the
+ * slippage-adjusted minimum output minus dynamic ATA rent clear the $1.00 USDC
+ * pm-AMM floor BEFORE signing or broadcasting Tx 1, preventing stranded USDC.
+ */
+export function assertPreTx1SolWagerFloor(params: {
+  readonly quotedOutUsdcE6: bigint;
+  readonly slippageBps: number;
+  readonly rentReimbUsdcE6: bigint;
+  readonly minWagerUsdcE6?: bigint;
+}): PreTx1SolFloorResult {
+  const minWagerUsdcE6 = params.minWagerUsdcE6 ?? SAFETY_LIMITS.MIN_WAGER_USDC_E6;
+  const requiredUsdcE6 = minWagerUsdcE6 + params.rentReimbUsdcE6;
+  const clampedSlippage = Math.max(0, Math.min(10_000, Math.floor(params.slippageBps)));
+  const minOutAfterSlippageUsdcE6 =
+    (params.quotedOutUsdcE6 * BigInt(10_000 - clampedSlippage)) / 10_000n;
+
+  if (
+    params.quotedOutUsdcE6 < requiredUsdcE6 ||
+    minOutAfterSlippageUsdcE6 < requiredUsdcE6
+  ) {
+    const qStr = (Number(params.quotedOutUsdcE6) / 1_000_000).toFixed(2);
+    const minStr = (Number(minOutAfterSlippageUsdcE6) / 1_000_000).toFixed(2);
+    const reqStr = (Number(requiredUsdcE6) / 1_000_000).toFixed(2);
+    const rentNote =
+      params.rentReimbUsdcE6 > 0n
+        ? ` ($1.00 wager + $${(Number(params.rentReimbUsdcE6) / 1_000_000).toFixed(2)} new-market ATA setup)`
+        : "";
+    throw new Error(
+      `PRE_TX1_FLOOR: SOL wager quote ($${qStr}, min $${minStr} after slippage) is below the $${reqStr} minimum${rentNote}. Use a slightly larger SOL amount.`,
+    );
+  }
+  return { requiredUsdcE6, minOutAfterSlippageUsdcE6 };
+}
+
 /**
  * Execute a SOL wager as two idempotent transactions:
  *   Tx1 Jupiter SOL→USDC (journaled as `pending:<uuid>`),
@@ -918,13 +1174,32 @@ export async function executeSolWager(
   });
   const build = sized.build;
 
+  const quotedOutUsdcE6 = BigInt(build.outAmount);
+
   // Enforce the SOL floor + per-user / DEV_SAFETY_CAPS before Tx 1.
   assertWagerSpendCaps({
     config: params.config,
     userMaxTxUsdcE6: params.user.userMaxTxUsdcE6,
     inputAsset: "SOL",
     amountRaw: params.amountLamports,
-    usdcEquivalentE6: BigInt(build.outAmount),
+    usdcEquivalentE6: quotedOutUsdcE6,
+  });
+
+  // Pre-Tx 1 floor guard: check missing ATAs + dynamic rent BEFORE signing Tx 1
+  // so a user's SOL is never swapped into stranded sub-floor USDC on mainnet.
+  const [preTx1AtaState, preTx1Rent165] = await Promise.all([
+    detectOutcomeAtas(params.connection, params.user.wallet.publicKey, market),
+    getDynamicRentLamports(params.connection, ACCOUNT_SIZES.ATA),
+  ]);
+  const preTx1RentReimbUsdcE6 = calculateRentReimbursementUsdcE6({
+    missing: { ataCount: preTx1AtaState.missingAtaCount },
+    rentLamportsBySize: { s165: preTx1Rent165 },
+    solUsdE6: params.solUsdE6,
+  });
+  assertPreTx1SolWagerFloor({
+    quotedOutUsdcE6,
+    slippageBps: params.slippageBps,
+    rentReimbUsdcE6: preTx1RentReimbUsdcE6,
   });
 
   // F6: capture the pre-Tx1 USDC balance immediately before sending, so Tx 2
@@ -1165,7 +1440,7 @@ async function finalizePendingSolWager(
       await tx
         .update(markets)
         .set({
-          poolUsdcE6: marketRow.poolUsdcE6 + params.quote.amountInRaw,
+          // F4: SOL swaps increment VOLUME only; pool depth is LP liquidity.
           volumeUsdcE6: marketRow.volumeUsdcE6 + params.quote.amountInRaw,
           yesPriceBps: params.quote.priceAfterBps,
           uniqueTraders,

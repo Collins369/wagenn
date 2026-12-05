@@ -1,48 +1,464 @@
+/// <reference types="node" />
 /**
- * Wagenn runtime entry point (Phase 0: minimal bootable server).
+ * Wagenn Phase 2 single-process Bun boot.
  *
- * Boots Hono `/health`, verifies Solana Mainnet-Beta genesis, then serves.
- * Phase 1+ workers (bots, Helius listener, card broadcaster, Pyth resolver)
- * are intentionally NOT started here yet.
+ * Sequence:
+ *   getConfig → assertMainnetGenesis → (live) recover pending SOL wagers →
+ *   hydrate poolCache → Helius listener → card broadcaster → relayer alert loop
+ *   → Telegram bot (webhook or polling) → Hono HTTP → graceful shutdown.
+ *
+ * Strictly `$0` unless `LIVE_TRADING_ENABLED=true` and an operator explicitly
+ * funds/authorizes live paths.
  */
-import { Connection } from "@solana/web3.js";
-import { Hono } from "hono";
-import { assertMainnetGenesis, getConfig } from "./config";
+import { getAssociatedTokenAddressSync } from "@solana/spl-token";
+import { Connection, PublicKey } from "@solana/web3.js";
+import { eq } from "drizzle-orm";
+import { webhookCallback } from "grammy";
+
+import {
+  MAINNET_SOL_MINT,
+  MAINNET_USDC_MINT,
+  assertMainnetGenesis,
+  getConfig,
+  resolveOperatorUserIds,
+  type AppConfig,
+} from "./config";
+import { closeDb, getDb } from "./db";
+import { users } from "./db/schema";
+import {
+  createPmammClient,
+  executeDepositLiquidity,
+  executeSolWager,
+  executeUsdcWager,
+  generateMarketId,
+  recoverPendingSolWagers,
+} from "./core/pmamm";
+import { assertExpirySanity } from "./core/canonical";
+import { fetchJupiterBuild } from "./core/jupiter";
+import {
+  getPoolCacheStatus,
+  ingestMarketAccount,
+} from "./core/poolCache";
+import {
+  ACCOUNT_SIZES,
+  calculateRentReimbursementUsdcE6,
+  checkRelayerBalance,
+  executeUserWithdrawal,
+  getDynamicRentLamports,
+  getUserByPlatformIdentity,
+  loadRelayerKeypair,
+  resolveCustodyKek,
+  withUserWalletKeypair,
+} from "./wallet/manager";
+import {
+  HeliusMarketListener,
+  createPostgresMarketStateStore,
+  decodeMarketAccountData,
+  listenerWsUrl,
+  type ListenerLogger,
+} from "./workers/heliusListener";
+import {
+  CardBroadcaster,
+  createPostgresSyndicationRepository,
+  createTelegramCardAdapter,
+  type BroadcastTarget,
+  type TelegramCardApi,
+} from "./workers/cardBroadcaster";
+import {
+  createTelegramBot,
+  type TelegramWagerRequest,
+} from "./bots/telegram";
+import {
+  createMarketWithAuthority,
+  OperatorDisabledError,
+} from "./bots/authorityOps";
+import {
+  renderCard,
+  type CardStatus,
+  type MarketCardModel,
+} from "./bots/cardRenderer";
+import {
+  createApp,
+  createMetricsSnapshotLoader,
+  type HealthSnapshot,
+} from "./web/server";
 
 const SERVICE_NAME = "wagenn";
 const SERVICE_VERSION = "0.0.0";
 
-const app = new Hono();
+function formatLogMeta(meta: unknown): string {
+  if (meta === undefined || meta === null) return "";
+  try {
+    return ` ${JSON.stringify(meta)}`;
+  } catch {
+    return "";
+  }
+}
 
-let verifiedGenesisHash: string | null = null;
+const consoleLogger: ListenerLogger = {
+  info: (message, meta) =>
+    console.log(`[${SERVICE_NAME}] ${String(message)}${formatLogMeta(meta)}`),
+  warn: (message, meta) =>
+    console.warn(`[${SERVICE_NAME}] ${String(message)}${formatLogMeta(meta)}`),
+  error: (message, meta) =>
+    console.error(`[${SERVICE_NAME}] ${String(message)}${formatLogMeta(meta)}`),
+  debug: () => undefined,
+};
 
-app.get("/health", (c) => {
-  const config = getConfig();
-  return c.json({
-    status: "ok",
-    service: SERVICE_NAME,
-    version: SERVICE_VERSION,
-    phase: 0,
-    chain: "mainnet-beta",
-    genesisVerified: verifiedGenesisHash !== null,
-    genesisHash: verifiedGenesisHash,
-    devSafetyCaps: config.devSafetyCaps,
-    liveTradingEnabled: config.liveTradingEnabled,
-    timestamp: new Date().toISOString(),
+function safeMessage(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
+/** Valid pubkey used only as a Jupiter quote `taker` (never signs/broadcasts). */
+const QUOTE_TAKER = new PublicKey("11111111111111111111111111111111");
+
+async function deriveSolUsdE6(
+  config: AppConfig,
+  taker: PublicKey = QUOTE_TAKER,
+): Promise<bigint> {
+  const build = await fetchJupiterBuild({
+    inputMint: MAINNET_SOL_MINT,
+    outputMint: MAINNET_USDC_MINT,
+    amountRaw: 20_000_000n,
+    slippageBps: 1_000,
+    takerPubkey: taker.toBase58(),
+    apiKey: config.jupiterApiKey,
+    maxBytes: 1_200,
   });
-});
+  const inAmount = BigInt(build.inAmount);
+  const outAmount = BigInt(build.outAmount);
+  if (inAmount <= 0n || outAmount <= 0n) {
+    throw new Error("jupiter_sol_quote_unavailable");
+  }
+  return (outAmount * 1_000_000_000n) / inAmount;
+}
 
-app.notFound((c) => c.json({ error: "not_found" }, 404));
+/** H1: full card payload (text + inline buttons) for broadcaster edits. */
+function renderTargetCard(
+  target: BroadcastTarget,
+): { text: string; buttons: ReturnType<typeof renderCard>["buttons"] } {
+  const model: MarketCardModel = {
+    shortCode: target.shortCode ?? "WGN-????",
+    question: target.question ?? "",
+    status: (target.status ?? "LIVE") as CardStatus,
+    yesPriceBps: target.liveBps ?? target.lastRenderedBps ?? 5_000,
+    poolUsdcE6: target.poolUsdcE6 ?? 0n,
+    volumeUsdcE6: target.volumeUsdcE6 ?? 0n,
+    uniqueTraders: target.uniqueTraders ?? 0,
+    chatCount: target.chatCount ?? 0,
+    expiryTs: target.expiryTs ?? BigInt(Math.floor(Date.now() / 1000)),
+    resolver: target.resolver ?? ({ kind: "AUTO" } as const),
+    devSafetyCaps: target.devSafetyCaps,
+    presetAsset: target.presetAsset ?? "USDC",
+    asset: target.asset ?? "USDC",
+    winningSide: target.winningSide ?? null,
+  };
+  const rendered = renderCard(model, target.platform);
+  return { text: rendered.text, buttons: rendered.buttons };
+}
+
+interface ParsedWagerArgs {
+  readonly marketId: number;
+  readonly endTs: bigint;
+  readonly name: string;
+  readonly initialPriceBps: number;
+}
+
+/** Parse `/wager PRICE_PYTH <asset> <op> <strike> <YYYY-MM-DD>`. */
+function parseWagerArgs(raw: string): ParsedWagerArgs {
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 5) throw new Error("invalid_wager_args");
+  const expiry = tokens[4] ?? "";
+  const parsed = Date.parse(`${expiry}T23:59:59Z`);
+  if (!Number.isFinite(parsed)) throw new Error("invalid_wager_expiry");
+  const endTs = BigInt(Math.floor(parsed / 1000));
+  assertExpirySanity(endTs);
+  return {
+    marketId: generateMarketId(),
+    endTs,
+    name: raw.trim().slice(0, 32) || "Wagenn market",
+    initialPriceBps: 5_000,
+  };
+}
+
+/** H2: flag-gated authority operations for the Telegram `/wager` flow. */
+function createTelegramAuthorityOps(params: {
+  config: AppConfig;
+  connection: Connection;
+}) {
+  return {
+    createMarket: async (input: unknown) => {
+      if (!params.config.authorityOpsEnabled) {
+        throw new OperatorDisabledError(
+          "AUTHORITY_OPS_ENABLED is false",
+        );
+      }
+      const raw = (input as { raw?: unknown })?.raw;
+      const parsed = parseWagerArgs(typeof raw === "string" ? raw : "");
+      return createMarketWithAuthority({
+        connection: params.connection,
+        config: params.config,
+        marketId: parsed.marketId,
+        endTs: parsed.endTs,
+        name: parsed.name,
+        initialPriceBps: parsed.initialPriceBps,
+        idempotencyKey: `tg:wager:${Bun.randomUUIDv7()}`,
+      });
+    },
+  };
+}
+
+/** H2: flag-gated USDC/SOL wager execution for the Telegram confirm flow. */
+function createTelegramWagerExecutor(params: {
+  config: AppConfig;
+  connection: Connection;
+  db: ReturnType<typeof getDb>;
+  client: ReturnType<typeof createPmammClient>;
+}) {
+  return async (
+    request: TelegramWagerRequest,
+  ): Promise<{ ok: boolean; message?: string }> => {
+    if (!params.config.liveTradingEnabled) {
+      return { ok: false, message: "Live trading is disabled." };
+    }
+    const marketPda = request.marketPda;
+    if (!marketPda) {
+      return { ok: false, message: "Market is unavailable." };
+    }
+
+    let user;
+    try {
+      user = await getUserByPlatformIdentity(params.db, {
+        platform: "TELEGRAM",
+        platformUserId: BigInt(request.userId),
+      });
+    } catch {
+      return { ok: false, message: "Wallet lookup failed." };
+    }
+    if (!user) {
+      return { ok: false, message: "Open /wallet in DM first." };
+    }
+
+    const market = await params.client.fetchMarket(new PublicKey(marketPda));
+    if (!market) {
+      return { ok: false, message: "Market not found." };
+    }
+
+    let relayer;
+    try {
+      relayer = loadRelayerKeypair(params.config);
+    } catch {
+      return { ok: false, message: "Relayer is unavailable." };
+    }
+
+    try {
+      const result = await withUserWalletKeypair(
+        params.db,
+        params.config,
+        user.id,
+        async (wallet) => {
+          // Live SOL/USD is required for dynamic rent reimbursement on both legs.
+          const solUsdE6 = await deriveSolUsdE6(params.config);
+          const idempotencyKey = `tg:${request.userId}:${Bun.randomUUIDv7()}`;
+          const common = {
+            connection: params.connection,
+            config: params.config,
+            db: params.db,
+            user: {
+              userId: user.id,
+              wallet,
+              userMaxTxUsdcE6: user.maxTxUsdcE6,
+            },
+            relayer,
+            marketPda,
+            slippageBps: 200,
+            solUsdE6,
+            sourcePlatform: "TELEGRAM" as const,
+            sourceChatId: request.sourceChatId,
+            idempotencyKey,
+            direction:
+              request.side === "YES"
+                ? ("usdcToYes" as const)
+                : ("usdcToNo" as const),
+          };
+          if (request.asset === "USDC") {
+            const usdcAta = getAssociatedTokenAddressSync(
+              new PublicKey(MAINNET_USDC_MINT),
+              wallet.publicKey,
+            );
+            const yesAta = getAssociatedTokenAddressSync(
+              market.yesMint,
+              wallet.publicKey,
+            );
+            const noAta = getAssociatedTokenAddressSync(
+              market.noMint,
+              wallet.publicKey,
+            );
+            const [usdcBalRes, yesInfo, noInfo, ataRentLamports] =
+              await Promise.all([
+                params.connection
+                  .getTokenAccountBalance(usdcAta)
+                  .catch(() => null),
+                params.connection.getAccountInfo(yesAta),
+                params.connection.getAccountInfo(noAta),
+                getDynamicRentLamports(params.connection, ACCOUNT_SIZES.ATA),
+              ]);
+            const missingAtaCount = ((yesInfo === null ? 1 : 0) +
+              (noInfo === null ? 1 : 0)) as 0 | 1 | 2;
+            const rentReimbUsdcE6 =
+              missingAtaCount > 0
+                ? calculateRentReimbursementUsdcE6({
+                    missing: { ataCount: missingAtaCount },
+                    rentLamportsBySize: { s165: ataRentLamports },
+                    solUsdE6,
+                  })
+                : 0n;
+            const requiredUsdcE6 = request.amountRaw + rentReimbUsdcE6;
+            const availableUsdcE6 = usdcBalRes?.value?.amount
+              ? BigInt(usdcBalRes.value.amount)
+              : 0n;
+            if (availableUsdcE6 < requiredUsdcE6) {
+              const reqStr = (Number(requiredUsdcE6) / 1_000_000).toFixed(2);
+              const wagerStr = (Number(request.amountRaw) / 1_000_000).toFixed(2);
+              const rentStr = (Number(rentReimbUsdcE6) / 1_000_000).toFixed(2);
+              const balStr = (Number(availableUsdcE6) / 1_000_000).toFixed(2);
+              throw new Error(
+                rentReimbUsdcE6 > 0n
+                  ? `INSUFFICIENT_USDC: Insufficient USDC — need $${reqStr} ($${wagerStr} wager + $${rentStr} ${missingAtaCount}-ATA setup), balance is $${balStr}.`
+                  : `INSUFFICIENT_USDC: Insufficient USDC — need $${reqStr}, balance is $${balStr}.`,
+              );
+            }
+            return executeUsdcWager({
+              ...common,
+              amountUsdcE6: request.amountRaw,
+            });
+          }
+          const solBalance = BigInt(
+            await params.connection.getBalance(wallet.publicKey),
+          );
+          if (solBalance < request.amountRaw) {
+            const reqSol = (Number(request.amountRaw) / 1_000_000_000).toFixed(3);
+            const balSol = (Number(solBalance) / 1_000_000_000).toFixed(3);
+            throw new Error(
+              `INSUFFICIENT_SOL: Insufficient SOL — need ${reqSol} SOL, balance is ${balSol} SOL.`,
+            );
+          }
+          return executeSolWager({
+            ...common,
+            amountLamports: request.amountRaw,
+          });
+        },
+      );
+      return {
+        ok: true,
+        message: result.pmAmmTxSig
+          ? `Wager submitted: ${result.pmAmmTxSig.slice(0, 8)}…`
+          : "Wager simulated.",
+      };
+    } catch (error) {
+      const rawMsg = error instanceof Error ? error.message : String(error);
+      const safeReason = rawMsg.slice(0, 220).replace(/[1-9A-HJ-NP-Za-km-z]{64,}/g, "[REDACTED]");
+      consoleLogger.warn?.("wager: execution failed", {
+        asset: request.asset,
+        side: request.side,
+        marketPda,
+        reason: safeReason,
+      });
+      if (
+        rawMsg.startsWith("INSUFFICIENT_USDC:") ||
+        rawMsg.startsWith("INSUFFICIENT_SOL:") ||
+        rawMsg.startsWith("PRE_TX1_FLOOR:")
+      ) {
+        return {
+          ok: false,
+          message: rawMsg.replace(/^(INSUFFICIENT_(USDC|SOL)|PRE_TX1_FLOOR):\s*/, ""),
+        };
+      }
+      if (rawMsg.includes("below the $1.00 wager floor")) {
+        return {
+          ok: false,
+          message: "Swap output landed just below the $1.00 USDC minimum floor — your USDC is safe in your wallet. Try a slightly larger SOL amount.",
+        };
+      }
+      return { ok: false, message: "Wager failed. Please try again." };
+    } finally {
+      relayer.secretKey.fill(0);
+    }
+  };
+}
+
+async function hydratePoolCache(
+  store: ReturnType<typeof createPostgresMarketStateStore>,
+  onHydrated?: (marketPda: string) => void,
+): Promise<number> {
+  let hydrated = 0;
+  for (const marketPda of await store.listActiveMarketPdas()) {
+    try {
+      const data = await store.loadAccountData(marketPda);
+      if (!data) continue;
+      const account = decodeMarketAccountData(data);
+      ingestMarketAccount(marketPda, account);
+      onHydrated?.(marketPda);
+      hydrated += 1;
+    } catch {
+      consoleLogger.warn?.(`poolCache hydration skipped for ${marketPda}`);
+    }
+  }
+  return hydrated;
+}
+
+function startRelayerAlertLoop(params: {
+  config: ReturnType<typeof getConfig>;
+  connection: Connection;
+  bot: { api: TelegramBotApi } | null;
+}): ReturnType<typeof setInterval> | undefined {
+  const { config, connection, bot } = params;
+  if (!bot || !config.adminTgChatId) {
+    return undefined;
+  }
+  let relayerPubkey;
+  try {
+    const keypair = loadRelayerKeypair(config);
+    relayerPubkey = keypair.publicKey;
+    keypair.secretKey.fill(0);
+  } catch {
+    return undefined;
+  }
+
+  const tick = (): void => {
+    void checkRelayerBalance(connection, relayerPubkey, async ({ lamports }) => {
+      const sol = Number(lamports) / 1_000_000_000;
+      try {
+        await bot.api.sendMessage(
+          config.adminTgChatId as string,
+          `⚠️ Relayer balance low: ${sol.toFixed(3)} SOL (below 0.25 SOL). Please top up.`,
+        );
+      } catch {
+        // Alerts are best-effort.
+      }
+    }).catch(() => undefined);
+  };
+  tick();
+  const timer = setInterval(tick, 60_000);
+  (timer as { unref?: () => void }).unref?.();
+  return timer;
+}
+
+// Minimal structural type for the Telegram API methods used by the alert loop.
+interface TelegramBotApi {
+  sendMessage(chatId: string | number, text: string): Promise<unknown>;
+}
 
 export interface StartedServer {
   readonly server: ReturnType<typeof Bun.serve>;
   readonly genesisHash: string;
   readonly port: number;
+  readonly shutdown: () => Promise<void>;
 }
 
 /**
- * Validate config, assert Mainnet-Beta, and start the HTTP server.
- * Throws (and callers should exit non-zero) on any genesis mismatch.
+ * Validate config, assert Mainnet-Beta, and boot the Phase 2 single process.
+ * Throws (callers should exit non-zero) on any genesis/config mismatch.
  */
 export async function start(): Promise<StartedServer> {
   const config = getConfig();
@@ -51,21 +467,319 @@ export async function start(): Promise<StartedServer> {
     commitment: "confirmed",
     wsEndpoint: config.heliusWsUrl,
   });
-
   const genesisHash = await assertMainnetGenesis(connection);
-  verifiedGenesisHash = genesisHash;
+  const db = getDb();
+
+  // H4 hardening: resolve operators up front and surface any fail-closed warning.
+  const operatorResolution = resolveOperatorUserIds(config);
+  for (const warning of operatorResolution.warnings) {
+    console.warn(`[${SERVICE_NAME}] ${warning}`);
+  }
+
+  // 1) Recover pending SOL wagers ONLY when live trading is explicitly enabled.
+  if (config.liveTradingEnabled) {
+    try {
+      const relayer = loadRelayerKeypair(config);
+      const kek = resolveCustodyKek(config);
+      try {
+        const result = await recoverPendingSolWagers({
+          connection,
+          config,
+          db,
+          relayer,
+          kek,
+        });
+        console.log(
+          `[${SERVICE_NAME}] pending SOL wagers: ${result.recovered} recovered, ${result.failed} failed, ${result.pending} pending`,
+        );
+      } finally {
+        kek.fill(0);
+        relayer.secretKey.fill(0);
+      }
+    } catch (error) {
+      console.warn(
+        `[${SERVICE_NAME}] pending-wager recovery skipped (${safeMessage(error)})`,
+      );
+    }
+  }
+
+  // 2) Helius listener + startup poolCache hydration. Hydrated markets are
+  // marked synced so WS freshness can be trusted immediately.
+  const store = createPostgresMarketStateStore(db, connection);
+  const listener = new HeliusMarketListener({
+    wsUrl: listenerWsUrl(config),
+    store,
+    logger: consoleLogger,
+  });
+  const hydrated = await hydratePoolCache(store, (marketPda) =>
+    listener.markMarketHydrated(marketPda),
+  );
+  console.log(`[${SERVICE_NAME}] poolCache hydrated with ${hydrated} market(s)`);
+  await listener.start();
+
+  // 3) Telegram bot after the listener so freshness/refresh can be wired in.
+  const client = createPmammClient(connection);
+  const telegram = config.TG_BOT_TOKEN
+    ? createTelegramBot(config, {
+        db,
+        logger: consoleLogger,
+        operatorUserIds: operatorResolution.operatorUserIds,
+        authorityOps: createTelegramAuthorityOps({ config, connection }),
+        executeWager: createTelegramWagerExecutor({
+          config,
+          connection,
+          db,
+          client,
+        }),
+        estimateAtaSetup: async (tgUserId, marketPda) => {
+          const user = await getUserByPlatformIdentity(db, {
+            platform: "TELEGRAM",
+            platformUserId: BigInt(tgUserId),
+          });
+          if (!user?.walletPubkey) {
+            return { missingAtaCount: 0, rentReimbUsdcE6: 0n };
+          }
+          const market = await client.fetchMarket(new PublicKey(marketPda));
+          if (!market) {
+            return { missingAtaCount: 0, rentReimbUsdcE6: 0n };
+          }
+          const userPk = new PublicKey(user.walletPubkey);
+          const yesAta = getAssociatedTokenAddressSync(market.yesMint, userPk);
+          const noAta = getAssociatedTokenAddressSync(market.noMint, userPk);
+          const [yesInfo, noInfo] = await Promise.all([
+            connection.getAccountInfo(yesAta),
+            connection.getAccountInfo(noAta),
+          ]);
+          const missingAtaCount = ((yesInfo === null ? 1 : 0) +
+            (noInfo === null ? 1 : 0)) as 0 | 1 | 2;
+          if (missingAtaCount === 0) {
+            return { missingAtaCount: 0, rentReimbUsdcE6: 0n };
+          }
+          const [ataRentLamports, solUsdE6] = await Promise.all([
+            getDynamicRentLamports(connection, ACCOUNT_SIZES.ATA),
+            deriveSolUsdE6(config),
+          ]);
+          const rentReimbUsdcE6 = calculateRentReimbursementUsdcE6({
+            missing: { ataCount: missingAtaCount },
+            rentLamportsBySize: { s165: ataRentLamports },
+            solUsdE6,
+          });
+          return { missingAtaCount, rentReimbUsdcE6 };
+        },
+        executeWithdrawal: (request) =>
+          executeUserWithdrawal({
+            connection,
+            config,
+            db,
+            userId: request.userId,
+            asset: request.asset,
+            amountRaw: request.amountRaw,
+            destination: request.destination,
+            getSolUsdE6: () => deriveSolUsdE6(config),
+            idempotencyKey: request.idempotencyKey,
+          }),
+        depositLiquidity: async (request) => {
+          if (!config.liveTradingEnabled) {
+            return {
+              executed: false,
+              signature: null,
+              reason: "LIVE_TRADING_ENABLED is false",
+            };
+          }
+          let user;
+          try {
+            const rows = await db
+              .select()
+              .from(users)
+              .where(eq(users.id, request.userId))
+              .limit(1);
+            user = rows[0] ?? null;
+          } catch {
+            user = null;
+          }
+          if (!user) {
+            return {
+              executed: false,
+              signature: null,
+              reason: "No wallet linked to this account",
+            };
+          }
+          let relayer;
+          try {
+            relayer = loadRelayerKeypair(config);
+          } catch {
+            return {
+              executed: false,
+              signature: null,
+              reason: "Relayer is unavailable",
+            };
+          }
+          try {
+            return await withUserWalletKeypair(
+              db,
+              config,
+              user.id,
+              async (wallet) =>
+                executeDepositLiquidity({
+                  connection,
+                  config,
+                  db,
+                  user: {
+                    userId: user.id,
+                    wallet,
+                    userMaxTxUsdcE6: user.maxTxUsdcE6,
+                  },
+                  relayer,
+                  marketPda: request.marketPda,
+                  amountUsdcE6: request.amountUsdcE6,
+                  sourceChatId: request.chatId,
+                  idempotencyKey:
+                    request.idempotencyKey ??
+                    `tg:cohost:${request.userId}:${Bun.randomUUIDv7()}`,
+                }),
+            );
+          } finally {
+            relayer.secretKey.fill(0);
+          }
+        },
+        getSolUsdE6: () => deriveSolUsdE6(config),
+        liveTradingEnabled: config.liveTradingEnabled,
+        isMarketFresh: (marketPda) => listener.isMarketFresh(marketPda),
+        refreshMarketState: async (marketPda) => {
+          try {
+            const info = await connection.getAccountInfo(
+              new PublicKey(marketPda),
+              "confirmed",
+            );
+            if (!info?.data) return null;
+            const account = decodeMarketAccountData(Uint8Array.from(info.data));
+            return ingestMarketAccount(marketPda, account);
+          } catch {
+            return null;
+          }
+        },
+      })
+    : null;
+
+  // 4) 3-tier card broadcaster (sole owner of card edits).
+  const repository = createPostgresSyndicationRepository(db, {
+    devSafetyCaps: config.devSafetyCaps,
+  });
+  const adapters = telegram
+    ? [createTelegramCardAdapter(telegram.bot.api as unknown as TelegramCardApi)]
+    : [];
+  const broadcaster = new CardBroadcaster({
+    loadTargets: () => repository.listDirty(),
+    renderCard: renderTargetCard,
+    editCard: async (target, text, buttons) => {
+      const adapter = adapters.find(
+        (candidate) => candidate.platform === target.platform,
+      );
+      if (!adapter) throw new Error("no_card_adapter");
+      await adapter.editCard(target, text, buttons);
+    },
+    markRendered: (target) => repository.markFlushed(target),
+    markGone: (target) => repository.clearCardMessage(target),
+    markDirty: (target) => repository.markDirty(target),
+    logger: consoleLogger,
+  });
+  broadcaster.start();
+
+  // 6) Relayer < 0.25 SOL operator alert loop (only when configured).
+  const alertTimer = startRelayerAlertLoop({
+    config,
+    connection,
+    bot: telegram
+      ? {
+          api: telegram.bot.api as unknown as TelegramBotApi,
+        }
+      : null,
+  });
+
+  // 7) Hono HTTP surface.
+  const webhook =
+    telegram && config.tgMode === "webhook"
+      ? (webhookCallback(telegram.bot, "std/http", {
+          secretToken: config.TG_WEBHOOK_SECRET,
+          onTimeout: "return",
+          timeoutMilliseconds: 10_000,
+        }) as (request: Request) => Promise<Response>)
+      : undefined;
+
+  const app = createApp({
+    config,
+    db,
+    webhook,
+    loadMetrics: createMetricsSnapshotLoader(db),
+    loadHealth: (): HealthSnapshot => ({
+      status: "ok",
+      phase: 2,
+      chain: "mainnet-beta",
+      genesisVerified: true,
+      ws: listener.getStatus(),
+      poolCache: getPoolCacheStatus(),
+      devSafetyCaps: config.devSafetyCaps,
+      liveTradingEnabled: config.liveTradingEnabled,
+      authorityOpsEnabled: config.authorityOpsEnabled,
+    }),
+  });
 
   const server = Bun.serve({
     port: config.port,
     fetch: (request) => app.fetch(request),
   });
 
-  // Never log RPC URLs / API keys.
+  // 8) Polling mode (local VPS) starts the bot long-poll loop.
+  if (telegram && config.tgMode === "polling") {
+    void telegram.bot
+      .start({ onStart: () => console.log(`[${SERVICE_NAME}] telegram polling started`) })
+      .catch((error) => {
+        console.error(
+          `[${SERVICE_NAME}] telegram polling stopped (${safeMessage(error)})`,
+        );
+      });
+  }
+
+  // 9) Graceful shutdown.
+  let shuttingDown = false;
+  const shutdown = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (alertTimer) clearInterval(alertTimer);
+    broadcaster.stop();
+    await listener.stop();
+    if (telegram) {
+      try {
+        await telegram.bot.stop();
+      } catch {
+        // Not running / already stopped.
+      }
+    }
+    try {
+      server.stop();
+    } catch {
+      // Already stopped.
+    }
+    await closeDb();
+  };
+
+  const onSignal = (): void => {
+    void shutdown().finally(() => process.exit(0));
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  // Never log RPC URLs / API keys / tokens.
   console.log(
-    `[${SERVICE_NAME}] Mainnet-Beta genesis verified (${genesisHash}); listening on :${server.port}`,
+    `[${SERVICE_NAME}] v${SERVICE_VERSION} Phase 2 boot complete; Mainnet-Beta genesis verified; listening on :${server.port ?? config.port}`,
   );
 
-  return { server, genesisHash, port: server.port ?? config.port };
+  return {
+    server,
+    genesisHash,
+    port: server.port ?? config.port,
+    shutdown,
+  };
 }
 
 if (import.meta.main) {

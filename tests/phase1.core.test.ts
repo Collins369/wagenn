@@ -46,7 +46,13 @@ import {
   sendGuardedTransaction,
 } from "../src/wallet/manager";
 import { compileJupiterVersionedTx } from "../src/core/jupiter";
-import { i80f48SharesToScaledBigInt, planPmammSwap, recoverPendingSolWagers } from "../src/core/pmamm";
+import {
+  assertPreTx1SolWagerFloor,
+  i80f48SharesToScaledBigInt,
+  markLpPositionWithdrawn,
+  planPmammSwap,
+  recoverPendingSolWagers,
+} from "../src/core/pmamm";
 import type { Database } from "../src/db";
 import { trades, users } from "../src/db/schema";
 import {
@@ -528,10 +534,9 @@ describe("F18 — SOL wager finalize recomputes distinct traders", () => {
     // ...and written into the markets update (F18 regression guard).
     expect(fn).toContain("uniqueTraders,");
     expect(fn).toContain(".update(markets)");
-    // No regression: pool/volume still updated on the SOL path.
-    expect(fn).toContain(
-      "poolUsdcE6: marketRow.poolUsdcE6 + params.quote.amountInRaw",
-    );
+    // Fix 4: SOL swaps increment VOLUME only; pool depth is LP liquidity.
+    // finalizePendingSolWager must NOT increment poolUsdcE6.
+    expect(fn).not.toContain("poolUsdcE6:");
     expect(fn).toContain(
       "volumeUsdcE6: marketRow.volumeUsdcE6 + params.quote.amountInRaw",
     );
@@ -551,8 +556,123 @@ describe("F18 — SOL wager finalize recomputes distinct traders", () => {
 });
 
 // ---------------------------------------------------------------------------
-// F12 — i80f48 LP shares must downscale to a Postgres int8-safe value
+// Fix 4 — markLpPositionWithdrawn decrements pool depth, clamped >= 0
 // ---------------------------------------------------------------------------
+
+describe("Fix 4 — markLpPositionWithdrawn pool depth clamping", () => {
+  function makeLpWithdrawDb(
+    position: { id: string; withdrawn: boolean; usdcContributedE6: bigint },
+    marketPool: bigint,
+  ) {
+    const updates: Array<Record<string, unknown>> = [];
+    const selectQueue: unknown[][] = [[position], [{ poolUsdcE6: marketPool }]];
+    const db: Record<string, unknown> = {
+      transaction: async (fn: (tx: unknown) => unknown) => fn(db),
+      select: () => {
+        const rows = selectQueue.shift() ?? [];
+        const builder: Record<string, unknown> = {};
+        const chain = () => builder;
+        builder.from = chain;
+        builder.where = chain;
+        builder.limit = chain;
+        builder.then = (
+          onFulfilled?: (value: unknown) => unknown,
+          onRejected?: (reason: unknown) => unknown,
+        ) => Promise.resolve(rows).then(onFulfilled, onRejected);
+        return builder;
+      },
+      update: () => {
+        const builder: Record<string, unknown> = {};
+        builder.set = (values: Record<string, unknown>) => {
+          updates.push(values);
+          return builder;
+        };
+        builder.where = () => builder;
+        builder.then = (
+          onFulfilled?: (value: unknown) => unknown,
+          onRejected?: (reason: unknown) => unknown,
+        ) => Promise.resolve([]).then(onFulfilled, onRejected);
+        return builder;
+      },
+    };
+    return { db: db as never, updates };
+  }
+
+  test("decrements poolUsdcE6 by the LP contribution", async () => {
+    const { db, updates } = makeLpWithdrawDb(
+      { id: "lp-1", withdrawn: false, usdcContributedE6: 2_000_000n },
+      5_000_000n,
+    );
+    const result = await markLpPositionWithdrawn(db, {
+      marketPda: "market-1",
+      userId: "user-1",
+    });
+    expect(result.withdrawn).toBe(true);
+    expect(result.poolUsdcE6).toBe(3_000_000n);
+    expect(
+      updates.some((values) => values.poolUsdcE6 === 3_000_000n),
+    ).toBe(true);
+  });
+
+  test("clamps poolUsdcE6 at 0n when the contribution exceeds the pool", async () => {
+    const { db, updates } = makeLpWithdrawDb(
+      { id: "lp-2", withdrawn: false, usdcContributedE6: 3_000_000n },
+      1_000_000n,
+    );
+    const result = await markLpPositionWithdrawn(db, {
+      marketPda: "market-1",
+      userId: "user-1",
+    });
+    expect(result.withdrawn).toBe(true);
+    expect(result.poolUsdcE6).toBe(0n);
+    expect(updates.some((values) => values.poolUsdcE6 === 0n)).toBe(true);
+  });
+});
+
+describe("Pre-Tx 1 Jupiter floor guard (assertPreTx1SolWagerFloor)", () => {
+  test("rejects quoted output below $1.00 floor before Tx 1", () => {
+    expect(() =>
+      assertPreTx1SolWagerFloor({
+        quotedOutUsdcE6: 999_973n,
+        slippageBps: 200,
+        rentReimbUsdcE6: 0n,
+      }),
+    ).toThrow(/PRE_TX1_FLOOR:/);
+  });
+
+  test("rejects slippage-adjusted minimum output below $1.00 floor", () => {
+    // $1.01 quote with 200 bps slippage => $0.9898 min < $1.00 floor
+    expect(() =>
+      assertPreTx1SolWagerFloor({
+        quotedOutUsdcE6: 1_010_000n,
+        slippageBps: 200,
+        rentReimbUsdcE6: 0n,
+      }),
+    ).toThrow(/PRE_TX1_FLOOR:/);
+  });
+
+  test("factors missing-ATA setup rent into required floor ($1.00 + $0.30)", () => {
+    // $1.25 quote fails when $0.30 2-ATA rent is required ($1.30 floor)
+    expect(() =>
+      assertPreTx1SolWagerFloor({
+        quotedOutUsdcE6: 1_250_000n,
+        slippageBps: 200,
+        rentReimbUsdcE6: 300_000n,
+      }),
+    ).toThrow(/new-market ATA setup/);
+
+    // $1.35 quote with 200 bps slippage => $1.323 min >= $1.30 required => passes
+    const res = assertPreTx1SolWagerFloor({
+      quotedOutUsdcE6: 1_350_000n,
+      slippageBps: 200,
+      rentReimbUsdcE6: 300_000n,
+    });
+    expect(res.requiredUsdcE6).toBe(1_300_000n);
+    expect(res.minOutAfterSlippageUsdcE6).toBe(1_323_000n);
+  });
+});
+
+
 
 describe("F12 — i80f48 LP share downscale", () => {
   test("5,000,000 shares (raw 5e6×2^48) fit Postgres int8 after scaling", () => {
