@@ -120,6 +120,13 @@ export interface AuthorityTransactionParams {
   readonly signers: Keypair[];
   /** Caller-declared maximum SOL this authority op may spend (rent + fees). */
   readonly maxSolSpendLamports: bigint;
+  /**
+   * Optional pre-approved ceiling for THIS authority op's declared budget.
+   * Defaults to the `DEV_SAFETY_CAPS` wager cap (unchanged for existing
+   * callers). Market creation opts into its measured, higher budget here; this
+   * never relaxes wager/seed caps or any other send guard.
+   */
+  readonly maxAuthoritySolLamports?: bigint;
   readonly idempotencyKey: string;
   readonly alts?: AddressLookupTableAccount[];
   readonly dryRunOnly?: boolean;
@@ -161,9 +168,11 @@ export async function sendAuthorityTransaction(
   if (params.maxSolSpendLamports <= 0n) {
     throw new Error("Authority SOL spend budget must be positive");
   }
-  if (params.maxSolSpendLamports > DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9) {
+  const authorityCeiling =
+    params.maxAuthoritySolLamports ?? DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9;
+  if (params.maxSolSpendLamports > authorityCeiling) {
     throw new Error(
-      `Authority SOL spend budget exceeds the dev cap (${DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9}n lamports)`,
+      `Authority SOL spend budget exceeds the dev cap (${authorityCeiling}n lamports)`,
     );
   }
 

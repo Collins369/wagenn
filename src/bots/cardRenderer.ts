@@ -363,14 +363,19 @@ function statusBadge(model: MarketCardModel): string {
     case "LIVE":
       return `LIVE (${formatUsdc(model.poolUsdcE6)} Pool)`;
     case "LOCKED":
-      return "LOCKED";
+      return "🔒 LOCKED";
     case "RESOLVED":
       return model.winningSide
-        ? `RESOLVED (${model.winningSide} wins)`
-        : "RESOLVED";
+        ? `✅ RESOLVED · Winner: ${model.winningSide}`
+        : "✅ RESOLVED";
     case "REFUNDED":
-      return "REFUNDED";
+      return "💸 REFUNDED";
   }
+}
+
+/** Terminal states never show the "Place your wagers" prompt. */
+function isTerminalStatus(status: CardStatus): boolean {
+  return status === "RESOLVED" || status === "REFUNDED" || status === "LOCKED";
 }
 
 /** USDC quick-bet preset labels, clamped to `DEV_SAFETY_CAPS` / thin pools. */
@@ -409,10 +414,12 @@ function renderMarketBody(model: MarketCardModel): string {
       : "unclaimed";
   const odds = formatOddsBarLines(model.yesPriceBps, 12).split("\n");
   const hot = isHotMarket(model) ? " 🔥 HOT" : "";
+  const terminal = isTerminalStatus(model.status);
   return [
     "Powered by Wagenn Markets",
     `Creator: ${escapeHtml(creator)}`,
     `Co-host: ${escapeHtml(cohost)}`,
+    statusBadge(model),
     "",
     `${escapeHtml(model.question)}${hot}`,
     odds[0] ?? "",
@@ -424,7 +431,7 @@ function renderMarketBody(model: MarketCardModel): string {
     `Traders: ${model.uniqueTraders}`,
     "",
     `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
-    "Place your wagers",
+    ...(terminal ? [] : ["Place your wagers"]),
   ].join("\n");
 }
 
@@ -791,7 +798,10 @@ function betCallback(
  * Mobile-safe layout: at most 2 buttons per row, every label <= 14 chars.
  */
 export function buildCardButtons(model: MarketCardModel): CardButton[][] {
-  const specs = quickBetSpecs(model);
+  // No quick-bet YES/NO buttons once the market is terminal (RESOLVED,
+  // REFUNDED, LOCKED); Portfolio/Refresh/Co-Host remain as applicable.
+  const bettingOpen = !isTerminalStatus(model.status);
+  const specs = bettingOpen ? quickBetSpecs(model) : [];
   const spec = specs[0];
   const rows: CardButton[][] = [];
 
@@ -891,10 +901,12 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
       : "unclaimed";
   const odds = formatOddsBarLines(model.yesPriceBps, 12).split("\n");
   const hot = isHotMarket(model) ? " 🔥 HOT" : "";
+  const terminal = isTerminalStatus(model.status);
   return [
     "Powered by Wagenn Markets",
     `Creator: ${escapeMarkdown(creator)}`,
     `Co-host: ${escapeMarkdown(cohost)}`,
+    statusBadge(model),
     "",
     `${escapeMarkdown(model.question)}${hot}`,
     odds[0] ?? "",
@@ -906,7 +918,7 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
     `Traders: ${model.uniqueTraders}`,
     "",
     `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
-    "Place your wagers",
+    ...(terminal ? [] : ["Place your wagers"]),
   ].join("\n");
 }
 

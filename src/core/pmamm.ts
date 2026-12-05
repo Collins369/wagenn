@@ -949,6 +949,14 @@ async function persistTradeWithFees(
       })
       .where(eq(markets.marketPda, params.marketPda));
 
+    // A trade is global pool activity: refresh last_activity_at for EVERY
+    // syndication of this market (TG + Discord) so trade-driven reprices reach
+    // the HOT (≤5s) tier cross-platform. Not conditional on is_dirty.
+    await tx
+      .update(groupSyndications)
+      .set({ isDirty: true, lastActivityAt: new Date() })
+      .where(eq(groupSyndications.marketPda, params.marketPda));
+
     return { tradeId: tradeRow.id, split };
   });
 }
@@ -1448,6 +1456,13 @@ async function finalizePendingSolWager(
         })
         .where(eq(markets.marketPda, params.marketPda));
     }
+
+    // Trade = global pool activity: refresh last_activity_at for every
+    // syndication so both TG and Discord reprice within the HOT 5s tier.
+    await tx
+      .update(groupSyndications)
+      .set({ isDirty: true, lastActivityAt: new Date() })
+      .where(eq(groupSyndications.marketPda, params.marketPda));
   });
 }
 

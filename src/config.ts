@@ -56,6 +56,19 @@ export const DEV_SAFETY_CAPS = Object.freeze({
   MAX_SEED_USDC_E6: 10_000_000n,
 } as const);
 
+/**
+ * Measured SOL budget for creating a market via `initializeMarket`.
+ *
+ * A Mainnet-Beta canary measured the `initializeMarket` transaction consuming
+ * ~33,995,320 lamports (≈0.034 SOL, including the Metaplex metadata account
+ * rent). This budget adds ~6M lamports of headroom (40,000,000n total) so the
+ * declared pre-flight spend is a truthful cap for market creation.
+ *
+ * This is an AUTHORITY-OP budget only; it never relaxes the wager/seed caps in
+ * `DEV_SAFETY_CAPS` or the relayer spend guards.
+ */
+export const MARKET_CREATION_MAX_SOL_LAMPORTS = 40_000_000n;
+
 /** Non-negotiable limits enforced regardless of `DEV_SAFETY_CAPS`. */
 export const SAFETY_LIMITS = Object.freeze({
   /** $1.00 USDC minimum wager floor (micro-USDC). */

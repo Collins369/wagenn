@@ -187,9 +187,14 @@ export function createPostgresMarketStateStore(
         .where(eq(markets.marketPda, marketPda));
     },
     async markSyndicationsDirty(marketPda: string) {
+      // Shared pm-AMM pool ⇒ any trade/account change is global activity for
+      // EVERY syndication (TG + Discord) of this market. Refreshing
+      // last_activity_at here promotes each chat to the HOT (≤5s) tier so
+      // trade-driven reprices sync cross-platform; it is intentional that the
+      // update is NOT conditional on is_dirty and always resets activity.
       await db
         .update(groupSyndications)
-        .set({ isDirty: true })
+        .set({ isDirty: true, lastActivityAt: new Date() })
         .where(eq(groupSyndications.marketPda, marketPda));
     },
   };
@@ -715,7 +720,7 @@ export class HeliusMarketListener {
           .where(eq(markets.marketPda, marketPda));
         await this.db
           .update(groupSyndications)
-          .set({ isDirty: true })
+          .set({ isDirty: true, lastActivityAt: new Date() })
           .where(eq(groupSyndications.marketPda, marketPda));
       }
     } catch {

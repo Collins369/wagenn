@@ -1,12 +1,12 @@
-# Wagenn — Phase 3 Stage A (Pyth Auto-Resolver & Cross-Platform Discord Sync) Audit Report
+# Wagenn — Phase 3 (Pyth Auto-Resolver & Cross-Platform Discord Sync) Audit Report
 
 **Project:** Wagenn (Mainnet-First v2.2)  
-**Phase:** 3 — Pyth Auto-Resolver & Cross-Platform Discord Sync (Stage A — Offline & `$0` Read-Only Gate)  
-**Date:** 2026-12-05  
+**Phase:** 3 — Pyth Auto-Resolver & Cross-Platform Discord Sync (Stage A Offline/`$0` Gate + Stage B Live Gate 3)  
+**Date:** 2026-12-05 (Stage A) · 2026-12-06 (Stage B live)  
 **Orchestrator:** Neon  
-**Mainnet Spend:** **`$0.00`** (`LIVE_TRADING_ENABLED=false`, `AUTHORITY_OPS_ENABLED=false`, `PYTH_RESOLVER_ENABLED=false`; zero transactions signed/broadcast; zero live Pyth/Discord calls)  
-**Canonical Sources:** `docs/wagenn_blueprint.md` (v2.2), `docs/TASK.md` (§9), `docs/wagenn_build_memory.md`  
-**Phase 3 Overall Status:** **`PARTIAL`** — **Stage A = `PASS` (HARD PAUSE Enforced)** · **Stage B (`P3-T3`) = `BLOCKED`** pending Phase 3 `.env` credentials (`PYTH_API_KEY`, `DISCORD_BOT_TOKEN`, `DISCORD_APP_ID`, `DISCORD_GUILD_ID`) & explicit user authorization.
+**Mainnet Spend:** Stage A **`$0.00`**; Stage B micro-stake **≈ `$3.91` total project consumed** (market rent `33,995,320` lamports + two `$1.00 USDC` wagers + ~65k lamports tx fees; internal relocations `$1.35 USDC` + `0.031 SOL` remain in project wallets)  
+**Canonical Sources:** `docs/wagenn_blueprint.md` (v2.2 + user-authored v2.3 Phase 6 spec), `docs/TASK.md` (§9), `docs/wagenn_build_memory.md`  
+**Phase 3 Overall Status:** **`PASS`** — **Stage A = `PASS`** (hard pause enforced) · **Stage B (`P3-T3`) = `PASS`** (bounded live Gate 3, after two remediation cycles).
 
 ---
 
@@ -31,11 +31,14 @@ Phase 3 Stage A delivered and independently verified the full offline/`$0`-spend
 | `P3-A1`–`P3-A4` | `arch-worker` (read-only) | Grounded `@pythnetwork/hermes-client@3.1.0` `accessToken` Bearer auth & `{ parsed: true }`, `discord.js@14.28.1` `showModal()` timing & `Guilds`-only intent, `Routes` from `discord-api-types/v10`, `30046`/`20022` broadcaster guards, `ABOVE`/`BELOW` DB enum (`F1`), `cardCreatedAtMs` gap (`F2`), and Stage A verifier contract. |
 | `P3-B1`–`P3-B5` + Remediation | `build-worker` | Implemented Phase 3 across 10 `src/`+`.env.example` files and closed all independent review defects (`H1`, `M1`, `M2`, `M3`, `L1`, `L2`). |
 | `P3-T1`–`P3-T2` + Final Re-Verify | `test-worker` | Authored 100 Phase 3 tests across 4 files + `scripts/verify-phase3.ts` (`18/18 PASS`), caught `H1`/`M1`/`M2`/`M3`/`L1`/`L2` with failing regression probes, and independently re-verified all 500/500 tests green after remediation. |
+| `P3-T3` Stage B live canary | `test-worker` | `$0` smoke PASS (Pyth SOL/BTC live, Discord ready + commands, `/health` phase 3); first live canary proved market `WGN-5J88`, `$1.00` wager, live Pyth auto-resolution (`NO` @ $55.9802 < $56), on-chain resolve + key-free proof — but produced 2 live acceptance failures (`D1`, `D2`). |
+| Live-defect remediation | `build-worker` | `D1`: WS/trade paths refresh `last_activity_at` for all market syndications. `D2`: `statusBadge()` + winner rendered in TG & Discord bodies; terminal statuses hide wager prompt/bet buttons. `D3`: measured `MARKET_CREATION_MAX_SOL_LAMPORTS = 40_000_000n`. |
+| Stage B re-check | `test-worker` | Natural (non-forced) sync **TG 66 ms / Discord 552 ms**; resolved card live re-render **TG 1284 ms / Discord 2047 ms** with `✅ RESOLVED · Winner: NO`; fee ledger conserved, 0 pending, secrets clean. **Gate 3 PASS.** |
 
 **Exact Files Modified / Created:**
-- **Modified:** `.env.example`, `src/config.ts`, `src/bots/authorityOps.ts`, `src/bots/cardRenderer.ts`, `src/bots/telegram.ts`, `src/workers/cardBroadcaster.ts`, `src/web/server.ts`, `src/index.ts`, `docs/TASK.md`, `docs/wagenn_build_memory.md`.
-- **Created:** `src/workers/pythResolver.ts`, `src/bots/discord.ts`, `tests/phase3.pyth.test.ts`, `tests/phase3.discord.test.ts`, `tests/phase3.broadcaster.test.ts`, `tests/phase3.resolve.test.ts`, `scripts/verify-phase3.ts`, `docs/reports/phase_3_report.md`.
-- **Untouched (Proven):** `src/db/schema.ts`, `package.json`, `.env`, `docs/wagenn_blueprint.md`, existing `tests/phase{0,1,2}.*`, `scripts/verify-phase{0,2}.ts`.
+- **Modified:** `.env.example`, `src/config.ts`, `src/bots/authorityOps.ts`, `src/bots/cardRenderer.ts`, `src/bots/telegram.ts`, `src/workers/cardBroadcaster.ts`, `src/workers/heliusListener.ts`, `src/core/pmamm.ts`, `src/wallet/authoritySigner.ts`, `src/web/server.ts`, `src/index.ts`, `docs/TASK.md`, `docs/wagenn_build_memory.md`.
+- **Created:** `src/workers/pythResolver.ts`, `src/bots/discord.ts`, `tests/phase3.pyth.test.ts`, `tests/phase3.discord.test.ts`, `tests/phase3.broadcaster.test.ts`, `tests/phase3.resolve.test.ts`, `tests/phase3.remediation.test.ts`, `scripts/verify-phase3.ts`, `docs/reports/phase_3_report.md`.
+- **Untouched (Proven):** `src/db/schema.ts`, `package.json`, `.env`; `docs/wagenn_blueprint.md` carries a **user-authored v2.3 Phase 6 X-spec change** (preserved, out of phase scope).
 
 ---
 
@@ -58,8 +61,11 @@ Phase 3 Stage A delivered and independently verified the full offline/`$0`-spend
 | **M3** | MEDIUM | Discord `/wager` was a stub. Fixed: wired operator allowlist (`adminDiscordUserIds`) + `AUTHORITY_OPS_ENABLED` + `deps.createMarket` via `authorityOps`. | **`CLOSED`** |
 | **L1** | LOW | `/health.discordReady` checked `discord != null` instead of gateway readiness. Fixed: `discord?.client.isReady() ?? false`. | **`CLOSED`** |
 | **L2** | LOW | Discord `/wallet` replied without `deferReply` first. Fixed: `await deferEphemeral(interaction)` before DB lookup. | **`CLOSED`** |
-| **L3** | LOW | Telegram `/resolve` standalone fallback omits `connection` (runtime `index.ts` supplies `connection`; zero Stage A/B impact). | **`OPEN` (Non-Gating)** |
-| **L4** | LOW | Discord card edit sends both `content` and `embeds` (minor visual duplication; `/join` uses `content: ""`). | **`OPEN` (Non-Gating, Advisory)** |
+| **L3** | LOW | Telegram `/resolve` standalone fallback omitted `connection`. Fixed: `TelegramBotDeps` `connection`/`pmammClient` passed into the fallback; wired in `src/index.ts`. | **`CLOSED`** |
+| **L4** | LOW | Discord card edit sent both `content` and `embeds` (duplicate body). Fixed: `content: ""` with embed as single source of truth. | **`CLOSED`** |
+| **D1** | HIGH (live) | Trade/WS paths never refreshed `group_syndications.last_activity_at`, so cards stayed IDLE (60s / ≥500 bps); a 468-bps wager did not reprice within 5s. Fixed: `markSyndicationsDirty` + `persistTradeWithFees` + `finalizePendingSolWager` refresh `last_activity_at` for ALL syndications of the market. | **`CLOSED`** (live TG 66 ms / Discord 552 ms) |
+| **D2** | HIGH (live) | `statusBadge()` was dead code — resolved cards showed no `RESOLVED`/winner and still said "Place your wagers". Fixed: badge + winner rendered in TG & Discord bodies; terminal statuses hide prompt and YES/NO bets. | **`CLOSED`** (live TG 1284 ms / Discord 2047 ms) |
+| **D3** | MEDIUM | `createMarketWithAuthority` declared a 0.03 SOL cap while `initializeMarket` actually consumes `33,995,320` lamports (~0.034 SOL incl. Metaplex metadata). Fixed: `MARKET_CREATION_MAX_SOL_LAMPORTS = 40_000_000n` (opt-in for `initializeMarket`; wager/seed guards unchanged). | **`CLOSED`** |
 
 ---
 
@@ -68,10 +74,11 @@ Phase 3 Stage A delivered and independently verified the full offline/`$0`-spend
 | Command | Tier | Exit | Observed Output |
 |---|---|---:|---|
 | `bun run typecheck` | Static TS (`tsc --noEmit`) | `0` | Zero errors |
-| `bun test` | Unit + Integration + Adversarial + Logger-Spy (13 files) | `0` | **500 pass / 0 fail**, 2,258 `expect()` calls (400 pre-existing Phase 0/1/2/2.5 + 100 Phase 3: `pyth` 35, `broadcaster` 25, `discord` 28, `resolve` 12) |
+| `bun test` | Unit + Integration + Adversarial + Logger-Spy (14 files) | `0` | **514 pass / 0 fail**, 2,339 `expect()` calls (500 Phase 0–3 + 14 remediation regression tests) |
 | `LIVE_TRADING_ENABLED=false AUTHORITY_OPS_ENABLED=false PYTH_RESOLVER_ENABLED=false bun run scripts/verify-phase3.ts --stage-a` | Stage A Static/Runtime Verifier (`$0` spend) | `0` | **18 PASS / 0 FAIL / 0 SKIP** |
-| `git diff --exit-code src/db/schema.ts` | Schema Immutability | `0` | Zero diff |
-| Blast-radius & Secret/PII scan (`src/bots/*`, `src/workers/*`, `src/web/*`, `src/index.ts`, `/health`, `/api/metrics`) | Security Hygiene | Clean | **0 hits**; `.env` ignored & untracked; `piiKeys=[]`, `secretLeak=false` |
+| `bun run scripts/verify-phase3.ts --stage-a` (no overrides; at-rest flags from `.env`) | At-Rest Safety Flags | `0` | `LIVE_TRADING_ENABLED=false`, `AUTHORITY_OPS_ENABLED=false`, `PYTH_RESOLVER_ENABLED=false`, `DEV_SAFETY_CAPS=true` |
+| `git diff --exit-code src/db/schema.ts` / `package.json` | Immutability | `0` | Zero diff |
+| Blast-radius & Secret/PII scan (`src/bots/*`, `src/workers/*`, `src/web/*`, `src/index.ts`, live logs, Discord embeds, DB proof URLs) | Security Hygiene | Clean | **0 hits**; `.env` ignored & untracked; `apiKeyLeak=false`; only public tx signatures matched base58 patterns |
 
 ---
 
@@ -84,15 +91,52 @@ Phase 3 Stage A delivered and independently verified the full offline/`$0`-spend
 | **`build-worker`** — `ses_db8bedbc9ffe90xnRpPRXIqTMx` (docs §9 update) | `rabbit_hole_protocol` | none | none | **none** |
 | **`build-worker`** — `ses_db8b6d8f9ffeAWgQfyQFba89Z9` (`P3-B1`–`B5` + remediation) | `rabbit_hole_protocol`, `vertical_slice_builder`, `provider_integration_builder`, `secure_implementation_engineer`, `concurrency_state_engineer`, `api_contract_engineer` | none | none | **none** |
 | **`test-worker`** — `ses_db8ad44cfffexEN1n6dnfj9R5s` (`P3-T1`–`T2` + final re-verify) | `rabbit_hole_protocol`, `unit_test_engineer`, `integration_test_engineer`, `adversarial_test_engineer`, `security_validation_engineer`, `quality_gate_engineer`, `code_review_engineer`, `outcome_verification_engineer`, `reconciliation_engineer` | none | none | **none** |
+| **`test-worker`** — same session (Stage B: smoke, live canary, re-check, remediation tests) | `live_test_engineer`, `end_to_end_test_engineer` (additional, loaded via `skill` tool on the live rounds) | none | none | **none** |
+| **`build-worker`** — same session (L3/L4 + live-defect remediation) | Existing six build skills re-applied; no new loads required | none | none | **none** |
 
 **Skill Audit Verdict: ZERO `SKILL_DRIFT`** (100% of invoked skills loaded via the OpenCode `skill` tool).
 
 ---
 
-## 6. Residual Notes & Next Gate Prerequisites (Stage B — Live Gate 3)
+## 6. Residual Notes, Caveats & Next Gate (Phase 4)
 
-- **Evidence Tier Caveat:** Stage A is strictly offline/static/unit/integration (`$0` spend). Real Discord Gateway/Modal API rendering, live Pyth Hermes v2 HTTP responses, live Railway Postgres writes, and on-chain `resolveMarket` broadcasts remain **unverified until Stage B (`P3-T3`)**.
-- **Optional Pre-Stage-B Polish:** Close `L4` (`content: ""` on Discord embed edits so the card body doesn't render twice) and `L3` (pass `deps.connection` in standalone Telegram `/resolve` fallback).
-- **Stage B (`P3-T3`) Prerequisites (Hard Pause Active):**
-  1. Add `PYTH_API_KEY`, `DISCORD_BOT_TOKEN`, `DISCORD_APP_ID`, `DISCORD_GUILD_ID` (and optional `ADMIN_DISCORD_USER_IDS`) to `.env`.
-  2. Explicit user authorization for Stage B micro-stake live execution (`DEV_SAFETY_CAPS=true`): Discord Co-Host Fade / wager on reusable `DozPPy...` repricing the Telegram card in `≤ 5s`, plus ONE short-expiry micro-stake `PRICE_PYTH` market auto-resolved by `pythResolver.ts`.
+- **Gate 3 closed (`PASS`, bounded):** Both prior live acceptance failures were remediated and re-proven live. `L3`/`L4` are `CLOSED`; `D1`/`D2`/`D3` are `CLOSED` with live or unit-verified regression evidence.
+- **Disclosed live caveats (not failures):**
+  - The resolved-card terminal flush was exercised by a test-setup `is_dirty=true` on the already-resolved `WGN-5J88` cards (proves renderer + terminal flush end-to-end); the fresh on-chain auto-resolution itself was proven in the prior canary (`36GQ1Vu…`).
+  - Bounded to one short-expiry `PRICE_PYTH` market, two `$1.00` wagers, and one Discord guild/channel; no claim of universal behavior beyond this evidence.
+  - `sendAuthorityTransaction` still validates the *declared* creation budget, not post-settlement actual spend (now truthful at 40M lamports vs measured 33,995,320).
+  - A `<100 bps` HOT move still does not flush (existing delta gate); intentional.
+- **Phase 4 prerequisites:** lift `DEV_SAFETY_CAPS=false` for public launch, provision Railway production deploy (App Sleeping OFF), run live traction push, and confirm relayer velocity caps/`0.25 SOL` alert + unaudited beta notices.
+
+---
+
+## 7. Stage B — Live Gate 3 Evidence (2026-12-06)
+
+### 7.1 Live Connectivity Smoke (`$0`)
+- Authenticated Pyth Hermes v2: SOL/USD **$56.0488**, BTC/USD **$42,851.78** (valid parsed feeds, integer `expo=-8`); key-free proof URLs; sentinel redaction proven.
+- Engine `/health`: `phase:3`, `genesisVerified:true`, `discordReady:true`, `pythResolverEnabled:true`, `liveTradingEnabled:false`, `devSafetyCaps:true`; Discord identity `wagenn_bot#3486`; guild commands `[join, portfolio, resolve, wager, wallet]`; clean SIGTERM; log secret scan **CLEAN**.
+
+### 7.2 First Live Canary (functional chain proven; 2 acceptance failures)
+| Item | Evidence |
+|---|---|
+| Market creation | `WGN-5J88` / `59bXQFZWagBZkczFnHfCX1VwuJiSxKhevEyKPGT3CZiq`, tx `22jttPRu1h6r2Cju2nVos8UoCUTwf8bXf2EigAffPxQXbpggVo2E16R1NZCchuqq1QKnZkPYCaoZZSrGTCPjsbi1`, rent `33,995,320` lamports |
+| Wager | `BUY_YES` $1.00, tx `52JDoAcH51fktnG7nyCUMUg4uK5LAcUoerrRCdb6Hri4M4N1zixgC3AnNrMhhcZGBdzbpm8Vp1kEmN68QNiFr2E9`, fee ledger conserved (4 buckets = 10,000), 0 pending |
+| Pyth auto-resolution | Engine loop resolved `NO`; Pyth at expiry `publish_time=1796513400`, price `5,598,018,558` (`$55.9802`) < strike `$56.00`; on-chain `winningSide=2` (NO); tx `36GQ1VuDeJRFiNKRFQHZfK7SWefoqXqoxp4NvSmHhoFvk3ADxEnheJNA1ZmbL2VeW78gFcXBhYxT3u6TZDn43UW7`; key-free Solscan proof; DB `RESOLVED` |
+| **D1 (FAIL)** | Natural state was IDLE; wager moved 468 bps (<500); no `last_activity_at` refresh existed → no ≤5s reprice. Forced-HOT measurement was TG −12 ms / Discord +404 ms. |
+| **D2 (FAIL)** | Discord embed after resolution showed no `RESOLVED`/winner and still said "Place your wagers" — `statusBadge()` dead code. |
+
+### 7.3 Remediation (build-worker) & Independent Verification (test-worker)
+- `D1`: `markSyndicationsDirty` (store + inline fallback) and both pmamm trade-persistence transactions set `last_activity_at = now` for **all** syndications of the market.
+- `D2`: `statusBadge()` rendered in Telegram + Discord bodies (`✅ RESOLVED · Winner: YES|NO`); terminal statuses suppress the wager prompt and YES/NO buttons; Portfolio/Refresh retained.
+- `D3`: `MARKET_CREATION_MAX_SOL_LAMPORTS = 40_000_000n` (measured 33,995,320 + margin), opt-in for `initializeMarket`; wager/seed guards unchanged.
+- Regression tests: `tests/phase3.remediation.test.ts` **14 tests / 77 expects**; full suite **514 pass / 0 fail / 2,339 expects / 14 files**; verifier **18/18 PASS**; schema/`package.json` unchanged; blast-radius & secret scans clean.
+
+### 7.4 Live Re-Check (PASS)
+| Check | Evidence |
+|---|---|
+| Funding | `$1.00 USDC` relayer→user3f73 tx `4VTpJ1tmGxAqieWsytDVuVKLWrjAyLooUKgZTTNZ22x4y7A2gevpU1EH3aSEKnu7iA5HaDCEzQyaE1Uts4976dTk` (relayer 3.466414→2.466414; user 0.050489→1.050489) |
+| Resolved-card render | Only `is_dirty=true` set (no activity touch); running broadcaster re-rendered: Discord embed `1578914302662807553` contains `✅ RESOLVED · Winner: NO`, no "Place your wagers", no YES/NO bet buttons, single embed `content=""`; latencies **TG 1284 ms / Discord 2047 ms**; no engine errors |
+| Natural ≤5s sync | Pre-wager activity naturally stale (TG 21.2 min / Discord 14.4 min); wager tx `3PiTaaY7CJEJbS3ViKXgPRGHDZyE4H4oHqnQ44JxnyfUXYZ5mtvVqiyqzuRUQ2YtVHWxPR3H9nBqZnanJWgEa8kt` ($1.00 `BUY_YES`, fill 7488 bps); system refreshed `last_activity_at` + `is_dirty`; **TG 66 ms / Discord 552 ms** (both ≤5000 ms, no manual forcing); odds match `last_rendered_bps=7541`; single card; fee ledger conserved; 0 pending |
+| Security | Secret/PII scan `anySecretLeak=false`, `apiKeyLeak=false`; proof URL key-free; SIGTERM; port free; `.env` untouched |
+
+**Total project consumed spend ≈ `$3.91`** (market rent `$1.91` + two `$1.00` wagers + ~65k lamports fees), within the authorized `$5.00` cap. **Gate 3 Stage B Verdict: `PASS` (bounded).**

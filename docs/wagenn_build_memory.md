@@ -306,3 +306,33 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - **Phase 3 Overall Status:** **`PARTIAL`** — **Stage A = `PASS` (Hard Pause Enforced)**; **Stage B (`P3-T3`) = `BLOCKED`** pending `PYTH_API_KEY`, `DISCORD_BOT_TOKEN`, `DISCORD_APP_ID`, `DISCORD_GUILD_ID` in `.env` and explicit user authorization.
 - **Persisted Report:** `docs/reports/phase_3_report.md` (zero `SKILL_DRIFT`; 100% skills loaded via `skill` tool).
 - **Smallest Next Action:** User reviews `docs/reports/phase_3_report.md` (optionally deciding on `L4` `content: ""`), provisions Phase 3 `.env` credentials (`PYTH_API_KEY`, `DISCORD_BOT_TOKEN`, `DISCORD_APP_ID`, `DISCORD_GUILD_ID`), and grants explicit Stage B authorization for live TG ↔ Discord sync + short-expiry `PRICE_PYTH` auto-resolution.
+
+---
+
+## [2026-12-06] Phase 3 Stage B (Gate 3) — Live Cross-Platform TG ↔ Discord Sync & Pyth Hermes Auto-Resolution (`PASS`)
+
+### 1. Objective & Scope
+- **Sources of Truth:** `docs/wagenn_blueprint.md`, `docs/TASK.md` §9, `docs/reports/phase_3_report.md`.
+- **Authorized:** explicit Stage B micro-stake under `DEV_SAFETY_CAPS=true`; total consumed spend cap ≈ `$5.00`.
+- **Environment:** live credentials loaded in `.env` (never read/printed; boolean presence checks only); all live flags passed via ephemeral process-env overrides; `.env` untouched and safe at rest.
+- **Baseline:** `HEAD 32f1e0d` (Phase 3 Stage A + L3/L4 polish committed), 500/500 tests green, verifier 18/18.
+
+### 2. Live Evidence (Mainnet-Beta)
+- **`$0` smoke:** authenticated Pyth SOL $56.0488 / BTC $42,851.78; key-free proof URLs; Discord `wagenn_bot#3486` ready; guild commands `[join, portfolio, resolve, wager, wallet]`; `/health` phase 3 + `discordReady` + `pythResolverEnabled`; clean shutdown; log scan clean.
+- **First canary (proved chain; 2 failures):** market `WGN-5J88` (`59bXQFZWagBZkczFnHfCX1VwuJiSxKhevEyKPGT3CZiq`) created for `33,995,320` lamports (tx `22jttPRu…`); `$1.00` wager (`52JDoAcH…`); engine resolver auto-resolved `NO` (Pyth $55.9802 < $56; tx `36GQ1VuD…`) with on-chain `winningSide=2` and key-free proof; fee ledger conserved. Failures: `D1` (no `last_activity_at` refresh → IDLE, 468 bps < 500, no ≤5s reprice) and `D2` (`statusBadge()` dead code → no RESOLVED/winner on cards).
+- **Remediation (`build-worker`):** `D1` refresh `last_activity_at` for all market syndications on WS/trade persistence; `D2` render `statusBadge()` + winner in TG/Discord bodies, hide wager prompt/bet buttons on terminal statuses; `D3` `MARKET_CREATION_MAX_SOL_LAMPORTS = 40_000_000n` (measured 33,995,320) opt-in for `initializeMarket`. `tests/phase3.remediation.test.ts` added 14 tests.
+- **Re-check PASS:** `$1.00` funding (tx `4VTpJ1tm…`) + `$1.00` wager (`3PiTaaY7…`); natural non-forced sync **TG 66 ms / Discord 552 ms** (≤5000); resolved cards re-render **TG 1284 ms / Discord 2047 ms** with `✅ RESOLVED · Winner: NO`; single embed/no duplicate; fee ledger conserved; 0 pending; `anySecretLeak=false`.
+- **Spend:** market rent ≈ `$1.91` + two `$1.00` wagers + ~65k lamports fees ≈ **`$3.91`** (≤ `$5.00`); internal relocations `$1.35 USDC` + `0.031 SOL` remain in project wallets.
+
+### 3. Verification (Final Tree)
+- `bun run typecheck` → exit `0`
+- `bun test` → **514 pass / 0 fail**, 2,339 assertions, 14 files
+- `bun run scripts/verify-phase3.ts --stage-a` (no overrides; at-rest flags) → **18 PASS / 0 FAIL / 0 SKIP**, `LIVE_TRADING_ENABLED=false`, `AUTHORITY_OPS_ENABLED=false`, `PYTH_RESOLVER_ENABLED=false`, `DEV_SAFETY_CAPS=true`
+- `git diff --exit-code src/db/schema.ts` / `package.json` → exit `0`
+- Blast-radius & secret/PII scans → **0 hits**; `.env` ignored & untracked
+
+### 4. Status, Residuals & Next Action
+- **Phase 3 / Gate 3:** **`PASS`** (bounded to the live scenario; live-evidence caveats recorded in `docs/reports/phase_3_report.md` §6–§7).
+- **Closed findings:** `L3`, `L4`, `D1`, `D2`, `D3` all `CLOSED`. No open in-scope Stage B defect remains.
+- **Non-gating notes:** post-settlement actual-spend enforcement still relies on the truthful declared budget (40M lamports); `<100 bps` HOT moves still do not flush (existing delta gate).
+- **Smallest Next Action:** begin **Phase 4** — Railway Hobby production deploy (App Sleeping OFF), `DEV_SAFETY_CAPS=false` public launch flip, and live mainnet traction push; no git push performed yet.

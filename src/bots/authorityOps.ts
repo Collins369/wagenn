@@ -11,7 +11,11 @@ import { PublicKey, type Connection } from "@solana/web3.js";
 import type { PmAmmClient } from "@pm-amm/sdk";
 import { eq } from "drizzle-orm";
 
-import { DEV_SAFETY_CAPS, type AppConfig } from "../config";
+import {
+  DEV_SAFETY_CAPS,
+  MARKET_CREATION_MAX_SOL_LAMPORTS,
+  type AppConfig,
+} from "../config";
 import type { Database } from "../db";
 import { groupSyndications, markets } from "../db/schema";
 import {
@@ -79,8 +83,15 @@ export async function createMarketWithAuthority(
       instructions: [instruction],
       feePayer: keypair.publicKey,
       signers: [keypair],
+      // Truthful, measured market-creation budget (actual ~33,995,320 lamports
+      // incl. Metaplex metadata; 40M adds ~6M headroom). This is an authority-op
+      // budget and never relaxes the wager/seed caps.
       maxSolSpendLamports:
-        params.maxSolSpendLamports ?? DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9,
+        params.maxSolSpendLamports ?? MARKET_CREATION_MAX_SOL_LAMPORTS,
+      // Permit the measured market-creation ceiling for THIS op only; the
+      // default `sendAuthorityTransaction` ceiling (dev wager cap) is unchanged
+      // for every other caller.
+      maxAuthoritySolLamports: MARKET_CREATION_MAX_SOL_LAMPORTS,
       idempotencyKey: params.idempotencyKey,
       dryRunOnly: params.dryRunOnly,
     });
