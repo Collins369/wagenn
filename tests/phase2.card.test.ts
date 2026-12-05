@@ -19,12 +19,21 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  HOT_MARKET_THRESHOLDS,
   MAX_CALLBACK_DATA_BYTES,
+  buildCardButtons,
   decodeCallbackData,
   encodeCallbackData,
+  formatCompactUsd,
+  formatEndsCountdown,
   formatOddsBar,
+  formatOddsBarLines,
+  formatPortfolioText,
+  isHotMarket,
   renderCardForPlatform,
   renderMarketCard,
+  resolveCreatorName,
+  type ButtonStyle,
 } from "../src/bots/cardRenderer";
 import { ConfirmNonceStore } from "../src/bots/confirmNonce";
 
@@ -55,8 +64,12 @@ interface CardModel {
   resolver: CardResolver;
   devSafetyCaps?: boolean;
   presetAsset?: "USDC" | "SOL";
+  asset?: "USDC" | "SOL";
   winningSide?: "YES" | "NO" | null;
   nowSecs?: bigint;
+  creatorName?: string | null;
+  cohostName?: string | null;
+  isCohosted?: boolean;
 }
 
 const NOW = 1_900_000_000n;
@@ -82,71 +95,104 @@ function model(overrides: Partial<CardModel> = {}): CardModel {
 }
 
 // ---------------------------------------------------------------------------
-// Status badges
+// Group Market Card layout (P2.5-B4)
 // ---------------------------------------------------------------------------
 
-describe("renderMarketCard — six honest status badges", () => {
-  const statuses: CardStatus[] = [
-    "FUNDING",
-    "THIN",
-    "LIVE",
-    "LOCKED",
-    "RESOLVED",
-    "REFUNDED",
-  ];
-
-  for (const status of statuses) {
-    test(`renders the ${status} badge`, () => {
-      const text = renderMarketCard(
-        model({
-          status,
-          winningSide: status === "RESOLVED" ? "YES" : null,
-          poolUsdcE6:
-            status === "FUNDING"
-              ? 0n
-              : status === "THIN"
-                ? 1_000_000n
-                : 50_000_000n,
-        }),
-      );
-      expect(typeof text).toBe("string");
-      expect(text).toContain(status);
-    });
-  }
-
-  test("renders a distinct badge for each status", () => {
-    const rendered = statuses.map((status) =>
-      renderMarketCard(
-        model({
-          status,
-          winningSide: status === "RESOLVED" ? "YES" : null,
-        }),
-      ),
-    );
-    // Every rendered card differs from every other one.
-    for (let i = 0; i < rendered.length; i += 1) {
-      for (let j = i + 1; j < rendered.length; j += 1) {
-        expect(rendered[i]).not.toBe(rendered[j]);
-      }
-    }
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Resolver identity + platform parity
-// ---------------------------------------------------------------------------
-
-describe("resolver identity", () => {
-  test("Auto: Pyth for an auto-resolved market", () => {
-    const text = renderMarketCard(model({ resolver: { kind: "AUTO" } }));
-    expect(text).toContain("Auto: Pyth");
-  });
-
-  test("Admin: @handle for a social/admin-resolved market", () => {
+describe("Group Market Card layout", () => {
+  test("renders the exact new header/body layout (no Beta caution)", () => {
     const text = renderMarketCard(
-      model({ resolver: { kind: "ADMIN", handle: "alice" } }),
+      model({
+        creatorName: "@alice",
+        cohostName: null,
+        isCohosted: false,
+        volumeUsdcE6: 2_200_000n,
+        poolUsdcE6: 1_200_000_000n,
+        chatCount: 4,
+        uniqueTraders: 12,
+        yesPriceBps: 6_200,
+      }),
     );
-    expect(text).toContain("Admin: @alice");
+    expect(text).toContain("Powered by Wagenn Markets");
+    expect(text).toContain("Creator: @alice");
+    expect(text).toContain("Co-host: unclaimed");
+    expect(text).toContain("Volume: $2.20");
+    expect(text).toContain("Live Pool: $1.2K");
+    expect(text).toContain("Mirrors: 4");
+    expect(text).toContain("Traders: 12");
+    expect(text).toMatch(/Ends: \d+d \d+h \d+m/);
+    expect(text).toContain("Place your wagers");
+    expect(text).not.toMatch(/unaudited|Beta caution|Beta/i);
+  });
+
+  test("claimed Co-host renders its name", () => {
+    const text = renderMarketCard(
+      model({
+        isCohosted: true,
+        cohostName: "@bob",
+      }),
+    );
+    expect(text).toContain("Co-host: @bob");
+    expect(text).not.toContain("Co-host: unclaimed");
+  });
+
+  test("HTML-escapes creator, co-host and question", () => {
+    const text = renderMarketCard(
+      model({
+        creatorName: "<b>alice</b>",
+        cohostName: "<script>bob</script>",
+        isCohosted: true,
+        question: "Will <img src=x> resolve?",
+      }),
+    );
+    expect(text).toContain("&lt;b&gt;alice&lt;/b&gt;");
+    expect(text).toContain("&lt;script&gt;bob&lt;/script&gt;");
+    expect(text).toContain("Will &lt;img src=x&gt; resolve?");
+    expect(text).not.toContain("<b>alice</b>");
+    expect(text).not.toContain("<script>bob</script>");
+  });
+
+  test("🔥 HOT appears only at/above HOT_MARKET_THRESHOLDS", () => {
+    const hot = model({
+      volumeUsdcE6: HOT_MARKET_THRESHOLDS.MIN_VOLUME_USDC_E6,
+      uniqueTraders: HOT_MARKET_THRESHOLDS.MIN_TRADERS,
+      chatCount: HOT_MARKET_THRESHOLDS.MIN_MIRRORS,
+    });
+    expect(isHotMarket(hot)).toBe(true);
+    expect(renderMarketCard(hot)).toContain("🔥 HOT");
+    const notHot = model({
+      volumeUsdcE6: HOT_MARKET_THRESHOLDS.MIN_VOLUME_USDC_E6 - 1n,
+      uniqueTraders: HOT_MARKET_THRESHOLDS.MIN_TRADERS,
+      chatCount: HOT_MARKET_THRESHOLDS.MIN_MIRRORS,
+    });
+    expect(isHotMarket(notHot)).toBe(false);
+    expect(renderMarketCard(notHot)).not.toContain("🔥 HOT");
+  });
+
+  test("2-line 12-block odds bar", () => {
+    const text = renderMarketCard(model({ yesPriceBps: 6_200 }));
+    expect(text).toContain("🟢 YES 62%");
+    expect(text).toContain("🔴 NO 38%");
+    expect(text).toContain("███████░░░░░");
+  });
+
+  test("compact $K/$M Volume and Live Pool formatting", () => {
+    expect(formatCompactUsd(2_200_000n)).toBe("$2.20");
+    expect(formatCompactUsd(1_200_000_000n)).toBe("$1.2K");
+    expect(formatCompactUsd(3_400_000_000_000n)).toBe("$3.4M");
+    const text = renderMarketCard(
+      model({
+        volumeUsdcE6: 3_400_000_000_000n,
+        poolUsdcE6: 1_200_000_000n,
+      }),
+    );
+    expect(text).toContain("Volume: $3.4M");
+    expect(text).toContain("Live Pool: $1.2K");
+  });
+
+  test("Dd Hh Mm Ends countdown formatting", () => {
+    const now = 1_900_000_000n;
+    expect(formatEndsCountdown(now + 1_165_320n, now)).toBe("13d 11h 42m");
+    expect(formatEndsCountdown(now - 1n, now)).toBe("Ended");
   });
 });
 
@@ -158,10 +204,11 @@ describe("platform-agnostic rendering", () => {
 
     expect(typeof tg).toBe("string");
     expect(typeof dc).toBe("string");
+    expect(tg).toBe(dc);
     for (const text of [tg, dc]) {
+      expect(text).toContain("Powered by Wagenn Markets");
+      expect(text).toContain("Place your wagers");
       expect(text).toContain(base.question);
-      expect(text).toContain(base.status);
-      expect(text).toContain(base.shortCode);
     }
   });
 
@@ -237,56 +284,53 @@ describe("formatOddsBar", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Quick-bet preset clamping under DEV_SAFETY_CAPS
+// Quick-bet preset clamping (buttons, not body text)
 // ---------------------------------------------------------------------------
 
 describe("quick-bet preset clamping", () => {
-  test("USDC presets never exceed $2.00 under dev caps", () => {
-    const text = renderMarketCard(
+  test("USDC dev-capped deep pool shows $1 YES/NO only", () => {
+    const rows = buildCardButtons(
       model({
         devSafetyCaps: true,
         presetAsset: "USDC",
-        poolUsdcE6: 1_000_000_000n, // deep pool: only the cap can clamp
-        volumeUsdcE6: 0n,
+        asset: "USDC",
+        poolUsdcE6: 1_000_000_000n,
       }),
     );
-
-    // $1 and $2 are allowed; $5/$10/$25/$50 are not.
-    expect(text).toContain("$1");
-    expect(text).toContain("$2");
-    for (const forbidden of ["$5", "$10", "$25", "$50"]) {
-      expect(text).not.toContain(forbidden);
-    }
+    expect(rows[0]!.map((button) => button.text)).toEqual([
+      "🟢 YES $1",
+      "🔴 NO $1",
+    ]);
   });
 
-  test("SOL presets never exceed 0.03 SOL under dev caps", () => {
-    const text = renderMarketCard(
+  test("SOL dev-capped deep pool shows 0.01 SOL YES/NO only", () => {
+    const rows = buildCardButtons(
       model({
         devSafetyCaps: true,
         presetAsset: "SOL",
+        asset: "SOL",
         poolUsdcE6: 1_000_000_000n,
-        volumeUsdcE6: 0n,
       }),
     );
-    expect(text).not.toMatch(/0\.0[4-9]\s*SOL/);
-    expect(text).not.toMatch(/0\.[1-9]\d*\s*SOL/);
-    expect(text).not.toMatch(/\b[1-9]\d*\s*SOL/);
+    expect(rows[0]!.map((button) => button.text)).toEqual([
+      "🟢 YES 0.01",
+      "🔴 NO 0.01",
+    ]);
   });
 
-  test("thin pools hide presets larger than 25% of the book", () => {
-    const text = renderMarketCard(
+  test("thin pool hides presets larger than 25% of the book", () => {
+    const rows = buildCardButtons(
       model({
         devSafetyCaps: false,
         presetAsset: "USDC",
+        asset: "USDC",
         poolUsdcE6: 4_000_000n, // 25% = $1.00
-        volumeUsdcE6: 0n,
       }),
     );
-    // Only the $1 floor survives.
-    expect(text).toContain("$1");
-    for (const forbidden of ["$2", "$5", "$10", "$25", "$50"]) {
-      expect(text).not.toContain(forbidden);
-    }
+    expect(rows[0]!.map((button) => button.text)).toEqual([
+      "🟢 YES $1",
+      "🔴 NO $1",
+    ]);
   });
 });
 
@@ -554,5 +598,160 @@ describe("ConfirmNonceStore — release and capacity", () => {
       store.issue(binding({ userId: BigInt(i + 1) }));
     }
     expect(store.size).toBeLessThanOrEqual(5);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2.5 — mobile-safe odds lines + button row/label/style contract
+// ---------------------------------------------------------------------------
+
+describe("formatOddsBarLines", () => {
+  test("renders exactly 2 lines: percentages then a compact 12-block bar", () => {
+    const lines = formatOddsBarLines(6_200, 12).split("\n");
+    expect(lines.length).toBe(2);
+    expect(lines[0]).toContain("YES 62%");
+    expect(lines[0]).toContain("NO 38%");
+    expect(lines[1]!.length).toBe(12);
+    expect(lines[1]).toMatch(/^[█░]{12}$/);
+  });
+
+  test("formatOddsBar remains backwards-compatible with the line-2 bar", () => {
+    const bar = formatOddsBarLines(6_200, 12).split("\n")[1]!;
+    expect(bar).toBe(formatOddsBar(6_200, 12));
+  });
+});
+
+describe("formatPortfolioText", () => {
+  test("Line 1 renders live USDC+SOL and USD total; positions follow", () => {
+    const text = formatPortfolioText({
+      balances: { usdcE6: 2_500_000n, lamports: 30_000_000n },
+      solUsdE6: 200_000_000n,
+      openPositions: [
+        { shortCode: "WGN-AB12", side: "YES", shares: 1_500_000n, status: "LIVE" },
+      ],
+      closedPositions: [
+        { shortCode: "WGN-OLD1", side: "NO", shares: 2_000_000n, status: "RESOLVED" },
+      ],
+    });
+    const lines = text.split("\n");
+    expect(lines[0]).toBe("💼 Assets: $2.50 USDC · 0.03 SOL (~$8.50 total)");
+    expect(text).toContain("<b>Open (1):</b>");
+    expect(text).toContain("• WGN-AB12 YES 1.5 · LIVE");
+    expect(text).toContain("<b>Closed (1):</b>");
+    expect(text).toContain("• WGN-OLD1 NO 2 · RESOLVED");
+  });
+
+  test("0-open / 0-closed formatting", () => {
+    const text = formatPortfolioText({
+      balances: { usdcE6: 0n, lamports: 0n },
+      openPositions: [],
+      closedPositions: [],
+    });
+    expect(text).toContain("💼 Assets: $0.00 USDC · 0 SOL");
+    expect(text).toContain("<b>Open (0):</b> None");
+    expect(text).toContain("<b>Closed (0):</b> None");
+  });
+
+  test("missing balances are honest, and short codes are HTML-escaped", () => {
+    const noBalances = formatPortfolioText({ balances: null });
+    expect(noBalances).toContain("💼 Assets: Balance unavailable");
+    const escaped = formatPortfolioText({
+      balances: { usdcE6: 0n, lamports: 0n },
+      openPositions: [{ shortCode: "<img src=x>" }],
+    });
+    expect(escaped).toContain("&lt;img src=x&gt;");
+    expect(escaped).not.toContain("<img src=x>");
+  });
+});
+
+describe("buildCardButtons — exact refined rows/labels/styles", () => {
+  const VALID_STYLES: ButtonStyle[] = ["primary", "success", "danger"];
+
+  test("Row 1 YES/NO, Row 2 Portfolio/Refresh, Row 3 Co-Host; no Asset", () => {
+    const rows = buildCardButtons(model({ asset: "USDC" }));
+    expect(rows.map((row) => row.map((button) => button.text))).toEqual([
+      ["🟢 YES $1", "🔴 NO $1"],
+      ["📊 Portfolio", "🔄 Refresh"],
+      ["🔗 Co-Host"],
+    ]);
+    expect(rows.flat().some((button) => /Asset/i.test(button.text))).toBe(false);
+    for (const row of rows) {
+      expect(row.length).toBeLessThanOrEqual(2);
+      for (const button of row) {
+        expect(Array.from(button.text).length).toBeLessThanOrEqual(14);
+        if (button.style !== undefined) {
+          expect(VALID_STYLES).toContain(button.style);
+        }
+      }
+    }
+    expect(rows.flat().some((button) => button.style === "success")).toBe(true);
+    expect(rows.flat().some((button) => button.style === "danger")).toBe(true);
+    expect(rows.flat().some((button) => button.style === "primary")).toBe(true);
+  });
+
+  test("hides the Co-Host button completely when isCohosted", () => {
+    const rows = buildCardButtons(model({ isCohosted: true }));
+    expect(rows.length).toBe(2);
+    expect(rows.flat().some((button) => /Co-Host/i.test(button.text))).toBe(
+      false,
+    );
+  });
+
+  for (const asset of ["USDC", "SOL"] as const) {
+    test(`${asset}: <=2/row, labels <=14, valid styles`, () => {
+      const buttons = buildCardButtons(model({ asset }));
+      for (const row of buttons) {
+        expect(row.length).toBeLessThanOrEqual(2);
+        for (const button of row) {
+          expect(Array.from(button.text).length).toBeLessThanOrEqual(14);
+          if (button.style !== undefined) {
+            expect(VALID_STYLES).toContain(button.style);
+          }
+        }
+      }
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P2.5-B5 — creator handle resolution (Telegram vs protocol/CLI)
+// ---------------------------------------------------------------------------
+
+describe("resolveCreatorName", () => {
+  test("renders Telegram @username only when tg_id is present", () => {
+    expect(resolveCreatorName({ tgId: 123n, username: "alice" })).toBe("@alice");
+    expect(resolveCreatorName({ tgId: "123", username: "@alice" })).toBe(
+      "@alice",
+    );
+  });
+
+  test("defaults to Wagenn for protocol/CLI-created markets", () => {
+    for (const tgId of [null, undefined, ""]) {
+      expect(resolveCreatorName({ tgId, username: "alice" })).toBe("Wagenn");
+    }
+    for (const username of [
+      "canary-relayer-lp",
+      "canary",
+      "DozPPyVJ9tsQhR5AfjDnuVtqfPGFsVifQfsNLpHhm3cw",
+      "",
+      "   ",
+      null,
+      undefined,
+    ]) {
+      expect(resolveCreatorName({ tgId: 123n, username })).toBe("Wagenn");
+    }
+  });
+
+  test("renderMarketCard shows the resolved creator handle", () => {
+    const creatorName = resolveCreatorName({ tgId: 123n, username: "alice" });
+    const text = renderMarketCard(model({ creatorName }));
+    expect(text).toContain("Creator: @alice");
+    const fallback = resolveCreatorName({
+      tgId: null,
+      username: "canary-relayer-lp",
+    });
+    expect(renderMarketCard(model({ creatorName: fallback }))).toContain(
+      "Creator: Wagenn",
+    );
   });
 });

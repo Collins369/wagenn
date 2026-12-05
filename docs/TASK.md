@@ -53,6 +53,7 @@ Distilled from **Section 7** of `docs/wagenn_blueprint.md` (Core + Mainnet-First
 | **Phase 0** | Day 1 AM (Fri Dec 4) | Mainnet-first infra, RPC/WS read-only grounding, `@pm-amm/sdk` + Jupiter/Pyth interface verification, Bun + Zod/`DEV_SAFETY_CAPS` + 6-table Drizzle Postgres push (`$0` spend) | `PASS` |
 | **Phase 1** | Day 1 PM (Fri Dec 4) | Core mainnet Solana engine (`pmamm`, direct live Jupiter 0-bps, `poolCache`), DM wallet crypto, relayer/priority-fee/rent guardrails, `simulateTransaction()` gate & `bun run e2e:canary` (`$1–$2` micro-stake) | `PASS` |
 | **Phase 2** | Day 2 (Sat Dec 5) | Telegram Bot API 10.3 ephemerals, DM wallet UX, Helius WS + 3-tier `cardBroadcaster`, Hono `/webhook/tg` & `/metrics` verified on the single `$5` private mainnet test market | `PASS` |
+| **Phase 2.5** | Pre-Phase 3 (Neon-directed, `$0` spend) | Telegram UX Polish — Pattern C Hybrid DM Reply/Inline UX (5 states + safe wallet delete + button styles/`copy_text`) & mobile-safe Group/Ephemeral card layout fixes | `IN PROGRESS (REFINEMENT)` |
 | **Phase 3** | Day 2 Night – Day 3 AM (Sat–Sun) | Pyth Hermes v2 auto-resolver + `discord.js@14.28.1` (`ModalBuilder`-only `MessageFlags.Ephemeral` key import; never DM chat key collection) cross-platform sync repricing TG & Discord cards in ≤5s on shared mainnet `market_pda` | `QUEUED` |
 | **Phase 4** | Day 3 PM – Day 4 AM (Sun–Mon) | Lift `DEV_SAFETY_CAPS=false`, deploy to Railway Hobby (App Sleeping OFF), and run live mainnet traction push (5–6 syndicated markets + Solscan proofs on `/metrics`) | `QUEUED` |
 | **Phase 5** | Day 4 (Mon Dec 7 – Tue Dec 8, 4 PM ET) | 90s launch video, public repo + technical write-up, and hackathon submission ≥3h before deadline | `QUEUED` |
@@ -373,7 +374,53 @@ Phase 0 cannot be marked `PASS` until **every check below** passes with real, ob
 
 ---
 
-## 8. Grounded Findings & Decisions Log (Updated by Neon)
+## 8. Phase 2.5 — Telegram UX Polish (Pre-Phase 3, `$0` Spend)
+
+### 8.1 Scope & Guardrails
+- **Strictly `$0.00` mainnet spend** — no live Solana broadcast, no funded keys required; `LIVE_TRADING_ENABLED=false` and `AUTHORITY_OPS_ENABLED=false` for the entire phase.
+- **Zero schema drift:** `src/db/schema.ts` MUST NOT change (`users_wallet_pubkey_unique` already live in Postgres); wallet deletion must respect live FK constraints.
+- **Zero regression:** preserve all pre-existing Phase 0/1/2 tests and add Phase 2.5 suites (final: **400 pass / 0 fail**, 1,923 assertions).
+- Scope is Telegram UX only: no new on-chain capabilities, no provider changes, no metrics contract changes.
+
+### 8.2 Task IDs
+
+- [x] **`P2.5-A1`** (`arch-worker`, read-only, `$0`) Verify `grammy@1.48.0` / `@grammyjs/types@5.2.0` typings for `KeyboardButton.style`, `InlineKeyboardButton.style` (`"primary" | "success" | "danger"`), and `InlineKeyboardButton.copy_text`; ground the **safe wallet-deletion** path against `src/db/schema.ts` and live Postgres FK constraints (trades/fee_ledger `RESTRICT`, lp_positions/group_syndications `SET NULL`/`CASCADE`, `users.wallet_pubkey` unique). Deliver exact, version-pinned contracts to `build-worker`.
+
+- [x] **`P2.5-B1`** (`build-worker`) Telegram DM UX — Pattern C Hybrid (single `reply_markup`-per-message rule):
+  - State 1 `NO_WALLET`: 2-button persistent tray (`Generate New` / `Import Existing`).
+  - State 2 `IMPORT_PROMPT`: `← Cancel` button, immediate `deleteMessage` on key receipt, zero raw-payload logging.
+  - State 3 `WALLET_HOME`: 3×2 persistent tray + status banner + inline Wallet Card with `copy_text` deposit address.
+  - State 4 `EXPORT_CONFIRM`: warning card + `<tg-spoiler>` key + 30s auto-delete + `Delete Now` button.
+  - State 5 `DELETE_CONFIRM`: live USDC+SOL balance warning + safe wallet removal returning to `NO_WALLET`.
+  - Live DB state guard on every tap; grounded `style` colors (`primary`/`success`/`danger`).
+
+- [x] **`P2.5-B2`** (`build-worker`) Group & Ephemeral Card Overflow Fixes:
+  - 2-row Ephemeral Quote Card: `[✅ Confirm][❌ Cancel]` + `[🔁 Switch to SOL/USDC]`.
+  - 2-line Odds Bar with 12 blocks (mobile-safe width).
+  - Group Card: max 2 buttons/row, labels ≤14 chars; drop redundant `/join` mirror chatter.
+
+- [x] **`P2.5-T1`** (`test-worker`) Unit/snapshot tests covering all 5 DM states, stale-state guards, delete with/without trade history, zero-leak logger spy, and card button row/label bounds; run the full `$0` sweep (`bun run typecheck`, `bun test`, `bun run scripts/verify-phase2.ts --stage-a`, schema diff, blast-radius + secret/PII scan); update `docs/TASK.md`, `docs/wagenn_build_memory.md`, and persist `docs/reports/phase_2_5_report.md`.
+
+- [x] **`P2.5-B3`** (`build-worker`) DM Refinements — `<tg-spoiler>`-only Export Private Key (no `<code>`) with Row 1 `[ 📋 Copy Private Key ]` (`copy_text`) + `[ 🗑 Delete Now ]` (`style: "danger"`) + 30s auto-delete; shared Portfolio formatter (Line 1 live USDC+SOL + USD total; Line 2+ Open & Closed positions) reused by DM & Group ephemeral Portfolio.
+
+- [x] **`P2.5-B4`** (`build-worker`) Group Market Card Redesign & Actions — exact new card layout (no Beta caution, Creator, Co-host or `"unclaimed"`, `🔥 HOT` threshold constant, 2-line 12-block odds bar, compact `$K/$M` Volume & Live Pool, Mirrors count, Traders, `Dd Hh Mm` Ends, `"Place your wagers"`); remove `Asset: USDC` button; dynamic buttons (Row 1 `[🟢 YES $1][🔴 NO $1]`, Row 2 `[📊 Portfolio][🔄 Refresh]`, Row 3 `[🔗 Co-Host]` ONLY when not already `CO_HOST`); Bot API 10.3 ephemeral Group `📊 Portfolio` with zero-leak fallback; immediate live `🔄 Refresh` via broadcaster adapter (~3s per-chat debounce, ignores `400 message is not modified`).
+- [x] **`P2.5-B5`** (`build-worker`) Polish patch — `resolveCreatorName` (`@username` only with `tg_id`, else `Wagenn`), ephemeral group Portfolio Cancel (`x:ed:<nonce>` single-user delete), relayer alerts internal-only (no Telegram DM), remove `Beta · PREDICT`/`unaudited` strings, and best-effort group card `pinChatMessage(..., { disable_notification: true })` that never blocks syndication on missing `can_pin_messages`.
+
+- [x] **`P2.5-T2`** (`test-worker`) Phase 2.5 refinement tests, full `$0` sweep (`typecheck`, `bun test`, `verify-phase2 --stage-a`, schema diff, blast-radius/secret-PII scan), and updates to `docs/TASK.md`, `docs/wagenn_build_memory.md`, `docs/reports/phase_2_5_report.md`.
+- [x] **`P2.5-T3`** (`test-worker`) Polish-patch unit tests (creator resolution, ephemeral Portfolio Cancel, relayer-internal/beta-free assertions, pin best-effort), full `$0` sweep, and `docs/TASK.md` + `docs/reports/phase_2_5_report.md` updates.
+
+### 8.3 Gate 2.5 Exit Checklist
+- [x] **Strict `$0` spend** (`LIVE_TRADING_ENABLED=false`, `AUTHORITY_OPS_ENABLED=false`); zero live Solana broadcast.
+- [x] **`bun run typecheck`** → exit `0`.
+- [x] **Zero regression:** all pre-existing Phase 0/1/2 tests pass + new Phase 2.5 tests pass (**400 pass / 0 fail**, 1,923 assertions).
+- [x] **`bun run scripts/verify-phase2.ts --stage-a`** → **13/13 PASS** (`$0`).
+- [x] **Zero schema drift:** `git diff --exit-code src/db/schema.ts` → exit `0`.
+- [x] **Clean blast-radius / secret scan** (no forbidden secret identifiers in `src/bots/*`, `src/workers/*`, `src/web/*`, `src/index.ts`).
+- [x] **Persisted report:** `docs/reports/phase_2_5_report.md` written; `docs/wagenn_build_memory.md` updated.
+
+---
+
+## 9. Grounded Findings & Decisions Log (Updated by Neon)
 
 - **2026-12-04 (v2.2 Pivot):** Pivoted to **Mainnet-First** (skipping devnet completely) across a 4-day sprint (Fri Dec 4 – Tue Dec 8, 4:00 PM ET). Updated `docs/wagenn_blueprint.md` to v2.2 with 7 new Mainnet-First Safety Guardrails, removed devnet mock-USDC bridge and `e2e-devnet.ts`, replaced with `e2e-mainnet-canary.ts` (`bun run e2e:canary`), and repopulated `docs/TASK.md`.
 - **2026-12-04 (`arch-worker` Grounding):**

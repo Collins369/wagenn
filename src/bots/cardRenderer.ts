@@ -44,12 +44,61 @@ export interface MarketCardModel {
   readonly asset?: "USDC" | "SOL";
   readonly winningSide?: "YES" | "NO" | null;
   readonly nowSecs?: bigint;
+  /** Market creator display name (`@username` or fallback `"Wagenn"`). */
+  readonly creatorName?: string | null;
+  /** Current group's co-host display name, or `null` for `"unclaimed"`. */
+  readonly cohostName?: string | null;
+  /** True when this group's `join_tier === "CO_HOST"` (hides Co-Host button). */
+  readonly isCohosted?: boolean;
 }
 
-/** One inline keyboard button. */
+/**
+ * Resolve a Telegram creator/co-host display handle from a user row.
+ * Requires a real Telegram identity (tg_id) and a valid username; rejects
+ * blank, raw-pubkey-like, and `canary*` (CLI/protocol) usernames.
+ */
+export function resolveUsernameHandle(
+  username?: string | null,
+): string | null {
+  const raw = username?.trim();
+  if (!raw) return null;
+  const handle = raw.replace(/^@+/, "");
+  if (handle.length === 0 || handle.length > 32) return null;
+  // Raw Solana pubkeys (base58, 32–44 chars) must never appear as a name.
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(handle)) return null;
+  if (/^canary/i.test(handle)) return null;
+  return `@${handle}`;
+}
+
+export function resolveTelegramDisplayName(input: {
+  readonly username?: string | null;
+  readonly tgId?: bigint | number | string | null;
+}): string | null {
+  if (input.tgId === null || input.tgId === undefined || input.tgId === "") {
+    return null;
+  }
+  return resolveUsernameHandle(input.username);
+}
+
+/** `Creator:` value — a Telegram handle, otherwise always `"Wagenn"`. */
+export function resolveCreatorName(input: {
+  readonly username?: string | null;
+  readonly tgId?: bigint | number | string | null;
+}): string {
+  return resolveTelegramDisplayName(input) ?? "Wagenn";
+}
+
+/** Telegram Bot API button style (Bot API 10.x). */
+export type ButtonStyle = "primary" | "success" | "danger";
+
+/** One inline keyboard button (callback or copy_text). */
 export interface CardButton {
   readonly text: string;
-  readonly callbackData: string;
+  /** Callback payload; omitted for `copy_text` buttons. */
+  readonly callbackData?: string;
+  readonly style?: ButtonStyle;
+  /** When present, the button copies this text instead of firing a callback. */
+  readonly copyText?: { readonly text: string };
 }
 
 /** Rendered card: Telegram-HTML (or Discord-markdown) text + button grid. */
@@ -107,20 +156,167 @@ export function formatOddsBar(yesPriceBps: number, cells = 20): string {
   return "█".repeat(filled) + "░".repeat(width - filled);
 }
 
-function formatPercent(bps: number): string {
-  return `${Math.min(100, Math.max(0, Math.round(clampBps(bps) / 100)))}%`;
+/**
+ * Mobile-safe 2-line odds display: a single percentage line plus a compact
+ * 12-block bar. `formatOddsBar` itself is unchanged for callers/tests.
+ */
+export function formatOddsBarLines(
+  yesPriceBps: number,
+  cells = 12,
+): string {
+  const bps = clampBps(yesPriceBps);
+  const yesPct = Math.round(bps / 100);
+  const noPct = 100 - yesPct;
+  return [
+    `🟢 YES ${yesPct}%  ·  🔴 NO ${noPct}%`,
+    formatOddsBar(bps, cells),
+  ].join("\n");
 }
 
-function formatCountdown(expiryTs: bigint, nowSecs: bigint): string {
+/**
+ * Thresholds for the group card's `🔥 HOT` marker.
+ */
+export const HOT_MARKET_THRESHOLDS = Object.freeze({
+  MIN_VOLUME_USDC_E6: 100_000_000n, // $100
+  MIN_TRADERS: 10,
+  MIN_MIRRORS: 3,
+});
+
+export function isHotMarket(
+  model: Pick<MarketCardModel, "volumeUsdcE6" | "uniqueTraders" | "chatCount">,
+): boolean {
+  return (
+    model.volumeUsdcE6 >= HOT_MARKET_THRESHOLDS.MIN_VOLUME_USDC_E6 &&
+    model.uniqueTraders >= HOT_MARKET_THRESHOLDS.MIN_TRADERS &&
+    model.chatCount >= HOT_MARKET_THRESHOLDS.MIN_MIRRORS
+  );
+}
+
+/** Compact volume/pool display: `$2.20`, `$1.2K`, `$3.4M`. */
+export function formatCompactUsd(usdcE6: bigint): string {
+  const negative = usdcE6 < 0n;
+  const abs = negative ? -usdcE6 : usdcE6;
+  const sign = negative ? "-" : "";
+  if (abs >= 1_000_000_000_000n) {
+    return `${sign}$${(Number(abs) / 1_000_000_000_000).toFixed(1)}M`;
+  }
+  if (abs >= 1_000_000_000n) {
+    return `${sign}$${(Number(abs) / 1_000_000_000).toFixed(1)}K`;
+  }
+  return `${sign}$${(Number(abs) / 1_000_000).toFixed(2)}`;
+}
+
+/** Countdown like `13d 11h 42m` (or `Ended`). */
+export function formatEndsCountdown(
+  expiryTs: bigint,
+  nowSecs = BigInt(Math.floor(Date.now() / 1000)),
+): string {
   const diff = expiryTs - nowSecs;
-  if (diff <= 0n) return "Locked";
-  const totalMinutes = Number(diff / 60n);
-  const days = Math.floor(totalMinutes / (60 * 24));
-  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
-  const minutes = totalMinutes % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  return `${minutes}m`;
+  if (diff <= 0n) return "Ended";
+  const totalMinutes = diff / 60n;
+  const days = totalMinutes / (60n * 24n);
+  const hours = (totalMinutes % (60n * 24n)) / 60n;
+  const minutes = totalMinutes % 60n;
+  return `${days}d ${hours}h ${minutes}m`;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Portfolio formatter (DM + Group ephemeral)
+// ---------------------------------------------------------------------------
+
+export interface PortfolioBalanceSnapshot {
+  readonly usdcE6: bigint;
+  readonly lamports: bigint;
+}
+
+export interface PortfolioPositionLine {
+  readonly shortCode: string;
+  readonly side?: "YES" | "NO" | null;
+  /** Raw outcome-token base units (6 decimals). */
+  readonly shares?: bigint | null;
+  readonly status?: string | null;
+}
+
+export interface PortfolioTextInput {
+  readonly balances?: PortfolioBalanceSnapshot | null;
+  readonly solUsdE6?: bigint | null;
+  readonly openPositions?: readonly PortfolioPositionLine[];
+  readonly closedPositions?: readonly PortfolioPositionLine[];
+}
+
+function formatUsd2(e6: bigint): string {
+  const negative = e6 < 0n;
+  const abs = negative ? -e6 : e6;
+  const whole = abs / 1_000_000n;
+  const cents = (abs % 1_000_000n) / 10_000n;
+  return `${negative ? "-" : ""}$${whole}.${cents.toString().padStart(2, "0")}`;
+}
+
+function formatSolAmount(lamports: bigint): string {
+  const negative = lamports < 0n;
+  const abs = negative ? -lamports : lamports;
+  const whole = abs / 1_000_000_000n;
+  const fraction = (abs % 1_000_000_000n)
+    .toString()
+    .padStart(9, "0")
+    .replace(/0+$/, "");
+  return `${negative ? "-" : ""}${whole}${
+    fraction.length > 0 ? `.${fraction}` : ""
+  }`;
+}
+
+function formatShareAmount(shares: bigint): string {
+  const whole = shares / 1_000_000n;
+  const fraction = (shares % 1_000_000n)
+    .toString()
+    .padStart(6, "0")
+    .replace(/0+$/, "");
+  return `${whole}${fraction.length > 0 ? `.${fraction}` : ""}`;
+}
+
+function formatPortfolioAssets(input: PortfolioTextInput): string {
+  if (!input.balances) return "💼 Assets: Balance unavailable";
+  const { usdcE6, lamports } = input.balances;
+  let line = `💼 Assets: ${formatUsd2(usdcE6)} USDC · ${formatSolAmount(
+    lamports,
+  )} SOL`;
+  if (input.solUsdE6 != null && input.solUsdE6 > 0n) {
+    const totalE6 =
+      usdcE6 + (lamports * input.solUsdE6) / 1_000_000_000n;
+    line += ` (~${formatUsd2(totalE6)} total)`;
+  }
+  return line;
+}
+
+function formatPortfolioPosition(line: PortfolioPositionLine): string {
+  const side = line.side ? ` ${line.side}` : "";
+  const shares =
+    line.shares != null ? ` ${formatShareAmount(line.shares)}` : "";
+  const status = line.status ? ` · ${line.status}` : "";
+  return `• ${escapeHtml(line.shortCode)}${side}${shares}${status}`;
+}
+
+function formatPortfolioGroup(
+  label: string,
+  positions: readonly PortfolioPositionLine[],
+): string {
+  if (positions.length === 0) return `<b>${label} (0):</b> None`;
+  return [
+    `<b>${label} (${positions.length}):</b>`,
+    ...positions.map(formatPortfolioPosition),
+  ].join("\n");
+}
+
+/**
+ * Pure, HTML-escaped portfolio text shared by DM `/portfolio` and Group
+ * ephemeral `📊 Portfolio`.
+ */
+export function formatPortfolioText(input: PortfolioTextInput): string {
+  return [
+    formatPortfolioAssets(input),
+    formatPortfolioGroup("Open", input.openPositions ?? []),
+    formatPortfolioGroup("Closed", input.closedPositions ?? []),
+  ].join("\n");
 }
 
 /** Resolver identity string (`Auto: Pyth` / `Admin: @handle`). */
@@ -178,22 +374,30 @@ function presetLabels(model: MarketCardModel): string[] {
 
 function renderMarketBody(model: MarketCardModel): string {
   const nowSecs = model.nowSecs ?? BigInt(Math.floor(Date.now() / 1000));
-  const yesPct = formatPercent(model.yesPriceBps);
-  const noPct = formatPercent(10_000 - clampBps(model.yesPriceBps));
-  const bar = formatOddsBar(model.yesPriceBps, 20);
-  const presets = presetLabels(model)
-    .map((label) => `[ ${label} ]`)
-    .join(" ");
-  const lines = [
-    `⚡ WAGENN · ${statusBadge(model)} · ${model.shortCode}`,
-    `${formatResolverIdentity(model)}`,
-    `YES ${yesPct} [${bar}] ${noPct} NO`,
-    `Vol: ${formatUsdc(model.volumeUsdcE6)} | Chats: ${model.chatCount} | Traders: ${model.uniqueTraders} | Ends: ${formatCountdown(model.expiryTs, nowSecs)}`,
-  ];
-  if (presets.length > 0) {
-    lines.push(`Quick bet: ${presets}`);
-  }
-  return lines.join("\n");
+  const creator = model.creatorName?.trim() || "Wagenn";
+  const cohost =
+    model.isCohosted && model.cohostName?.trim()
+      ? model.cohostName.trim()
+      : "unclaimed";
+  const odds = formatOddsBarLines(model.yesPriceBps, 12).split("\n");
+  const hot = isHotMarket(model) ? " 🔥 HOT" : "";
+  return [
+    "Powered by Wagenn Markets",
+    `Creator: ${escapeHtml(creator)}`,
+    `Co-host: ${escapeHtml(cohost)}`,
+    "",
+    `${escapeHtml(model.question)}${hot}`,
+    odds[0] ?? "",
+    odds[1] ?? "",
+    "",
+    `Volume: ${formatCompactUsd(model.volumeUsdcE6)}`,
+    `Live Pool: ${formatCompactUsd(model.poolUsdcE6)}`,
+    `Mirrors: ${model.chatCount}`,
+    `Traders: ${model.uniqueTraders}`,
+    "",
+    `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
+    "Place your wagers",
+  ].join("\n");
 }
 
 /**
@@ -205,25 +409,11 @@ export function renderMarketCard(model: MarketCardModel): string {
   return renderMarketBody(model);
 }
 
-function renderCardText(
-  platform: CardPlatform,
-  model: MarketCardModel,
-): string {
-  const disclosure =
-    "Beta · PREDICT pm-AMM is currently unaudited · Micro-stakes ($1–$25) recommended";
-  const body = renderMarketBody(model);
-  if (platform === "TELEGRAM") {
-    return [
-      `"<b>${escapeHtml(model.question)}</b>"`,
-      body,
-      `<i>${escapeHtml(disclosure)}</i>`,
-    ].join("\n\n");
-  }
-  return [`"**${model.question}**"`, body, `_${disclosure}_`].join("\n\n");
-}
-
-/** Render the full card for a platform. Accepts `(platform, model)` or the
- * legacy `(model, platform)` argument order. */
+/**
+ * Render the full group market card. The body is already the exact,
+ * platform-agnostic layout (question included), with no Beta caution.
+ * Accepts `(platform, model)` or the legacy `(model, platform)` order.
+ */
 export function renderCardForPlatform(
   platform: CardPlatform,
   model: MarketCardModel,
@@ -236,9 +426,8 @@ export function renderCardForPlatform(
   first: CardPlatform | MarketCardModel,
   second: CardPlatform | MarketCardModel,
 ): string {
-  const platform = typeof first === "string" ? first : (second as CardPlatform);
   const model = typeof first === "string" ? (second as MarketCardModel) : first;
-  return renderCardText(platform, model);
+  return renderMarketBody(model);
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +459,7 @@ export type CallbackPayload =
       readonly shortCode: string;
       readonly action: "CASHOUT" | "CLAIM";
     }
+  | { readonly type: "portfolio"; readonly shortCode: string }
   | { readonly type: "confirm"; readonly nonce: string }
   | { readonly type: "refresh"; readonly shortCode: string }
   | { readonly type: "cancel"; readonly nonce?: string }
@@ -364,6 +554,9 @@ export function encodeCallbackData(payload: CallbackPayload): string {
     case "position":
       encoded = `p:${payload.shortCode}:${payload.action}`;
       break;
+    case "portfolio":
+      encoded = `p:${payload.shortCode}`;
+      break;
     case "confirm":
       encoded = `q:${payload.nonce}`;
       break;
@@ -446,6 +639,11 @@ export function decodeCallbackData(value: unknown): CallbackPayload | null {
       return { type: "asset", shortCode, asset };
     }
     case "p": {
+      if (parts.length === 2) {
+        const shortCode = parts[1] ?? "";
+        if (!isShortCode(shortCode)) return null;
+        return { type: "portfolio", shortCode };
+      }
       if (parts.length !== 3) return null;
       const shortCode = parts[1] ?? "";
       const action = parts[2] ?? "";
@@ -559,47 +757,40 @@ function betCallback(
   );
 }
 
-/** Build the inline keyboard grid for a market card. */
+/**
+ * Build the inline keyboard grid for a market card.
+ *
+ * Mobile-safe layout: at most 2 buttons per row, every label <= 14 chars.
+ */
 export function buildCardButtons(model: MarketCardModel): CardButton[][] {
   const specs = quickBetSpecs(model);
-
-  const yesButtons = specs.map((spec) => ({
-    text: `🟢 YES ${spec.label}`,
-    callbackData: betCallback(model, spec, "YES"),
-  }));
-  const noButtons = specs.map((spec) => ({
-    text: `🔴 NO ${spec.label}`,
-    callbackData: betCallback(model, spec, "NO"),
-  }));
-
-  const asset = model.asset ?? model.presetAsset ?? "USDC";
+  const spec = specs[0];
   const rows: CardButton[][] = [];
-  if (yesButtons.length > 0 || noButtons.length > 0) {
-    rows.push([...yesButtons, ...noButtons]);
+
+  if (spec) {
+    const shortLabel =
+      spec.asset === "SOL"
+        ? (Number(spec.amount) / 1_000_000_000).toFixed(2)
+        : spec.label;
+    rows.push([
+      {
+        text: `🟢 YES ${shortLabel}`,
+        style: "success",
+        callbackData: betCallback(model, spec, "YES"),
+      },
+      {
+        text: `🔴 NO ${shortLabel}`,
+        style: "danger",
+        callbackData: betCallback(model, spec, "NO"),
+      },
+    ]);
   }
+
   rows.push([
     {
-      text: `🪙 Asset: ${asset}`,
+      text: "📊 Portfolio",
       callbackData: encodeCallbackData({
-        type: "asset",
-        shortCode: model.shortCode,
-        asset: asset === "USDC" ? "SOL" : "USDC",
-      }),
-    },
-    {
-      text: "📊 Position / Cash Out",
-      callbackData: encodeCallbackData({
-        type: "position",
-        shortCode: model.shortCode,
-        action: "CASHOUT",
-      }),
-    },
-  ]);
-  rows.push([
-    {
-      text: `🔗 Co-Host / Share (${model.shortCode})`,
-      callbackData: encodeCallbackData({
-        type: "cohost",
+        type: "portfolio",
         shortCode: model.shortCode,
       }),
     },
@@ -611,6 +802,19 @@ export function buildCardButtons(model: MarketCardModel): CardButton[][] {
       }),
     },
   ]);
+  // Hide the Co-Host button once this group is already a Co-Host.
+  if (!model.isCohosted) {
+    rows.push([
+      {
+        text: "🔗 Co-Host",
+        style: "primary",
+        callbackData: encodeCallbackData({
+          type: "cohost",
+          shortCode: model.shortCode,
+        }),
+      },
+    ]);
+  }
   return rows;
 }
 

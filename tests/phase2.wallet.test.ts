@@ -28,7 +28,9 @@ import { loadConfig } from "../src/config";
 import {
   MAX_BASE58_IMPORT_CHARS,
   MAX_IMPORT_BYTES,
+  WalletDeletionError,
   WalletOnboardingError,
+  deleteOrUnbindUserWallet,
   derivePubkeyFromSecret,
   executeUserWithdrawal,
   parseImportedSecretKey,
@@ -1074,5 +1076,209 @@ describe("executeUserWithdrawal — LIVE_TRADING_ENABLED=false", () => {
     const logs = capturedLogs.join("\n");
     expect(logs).not.toContain("SENTINEL_ENCRYPTED_SECRET_MUST_NOT_LOG");
     expect(logs).not.toContain(user.walletPubkey);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2.5 — safe wallet delete / unbind
+// ---------------------------------------------------------------------------
+
+describe("deleteOrUnbindUserWallet", () => {
+  const USER_ROW = {
+    id: "user-1",
+    tgId: 700n,
+    discordId: null,
+    walletPubkey: "WalletPubkey11111111111111111111111111111111",
+    encSecretKeyB64: "SENTINEL_ENC",
+    encIvB64: "SENTINEL_IV",
+    encAuthTagB64: "SENTINEL_TAG",
+    username: "alice",
+    maxTxUsdcE6: 25_000_000n,
+    defaultAsset: "USDC",
+  };
+
+  function makeDeleteDb(opts: {
+    users?: unknown[];
+    tradeCount?: number;
+    lpAllCount?: number;
+    lpActiveCount?: number;
+  }) {
+    const updates: Array<Record<string, unknown>> = [];
+    const deletes: unknown[] = [];
+    const counts = [
+      opts.tradeCount ?? 0,
+      opts.lpAllCount ?? 0,
+      opts.lpActiveCount ?? 0,
+    ];
+    let selectCall = 0;
+    const select = () => {
+      const index = selectCall++;
+      const rows =
+        index === 0
+          ? (opts.users ?? [USER_ROW])
+          : [{ count: counts[index - 1] ?? 0 }];
+      const builder: Record<string, unknown> = {};
+      const chain = () => builder;
+      builder.from = chain;
+      builder.where = chain;
+      builder.for = chain;
+      builder.limit = () => Promise.resolve(rows);
+      builder.then = (
+        onFulfilled?: (value: unknown) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve(rows).then(onFulfilled, onRejected);
+      return builder;
+    };
+    const db: Record<string, unknown> = {
+      transaction: async (fn: (tx: unknown) => unknown) => fn(db),
+      select,
+      update: () => {
+        const builder: Record<string, unknown> = {};
+        builder.set = (values: Record<string, unknown>) => {
+          updates.push(values);
+          return builder;
+        };
+        builder.where = () => builder;
+        builder.then = (
+          onFulfilled?: (value: unknown) => unknown,
+          onRejected?: (reason: unknown) => unknown,
+        ) => Promise.resolve([]).then(onFulfilled, onRejected);
+        return builder;
+      },
+      delete: () => {
+        const builder: Record<string, unknown> = {};
+        builder.where = () => {
+          deletes.push("delete");
+          return builder;
+        };
+        builder.then = (
+          onFulfilled?: (value: unknown) => unknown,
+          onRejected?: (reason: unknown) => unknown,
+        ) => Promise.resolve([]).then(onFulfilled, onRejected);
+        return builder;
+      },
+    };
+    return { db: db as never, updates, deletes };
+  }
+
+  test("Case A: 0 trades & 0 LP → DELETE the row", async () => {
+    const { db, updates, deletes } = makeDeleteDb({});
+    const result = await deleteOrUnbindUserWallet(db, {
+      platform: "TELEGRAM",
+      platformUserId: 700n,
+    });
+    expect(result.outcome).toBe("DELETED");
+    expect(result.hadTrades).toBe(false);
+    expect(result.hadLpPositions).toBe(false);
+    expect(deletes.length).toBe(1);
+    expect(updates).toEqual([]);
+  });
+
+  test("Case B: historical trades → UPDATE unbind, row retained", async () => {
+    const { db, updates, deletes } = makeDeleteDb({ tradeCount: 3 });
+    const result = await deleteOrUnbindUserWallet(db, {
+      platform: "TELEGRAM",
+      platformUserId: 700n,
+    });
+    expect(result.outcome).toBe("UNBOUND");
+    expect(result.hadTrades).toBe(true);
+    expect(deletes).toEqual([]);
+    expect(updates.length).toBe(1);
+    expect(updates[0]).toMatchObject({
+      walletPubkey: null,
+      encSecretKeyB64: null,
+      encIvB64: null,
+      encAuthTagB64: null,
+      username: null,
+      // Default unbindIdentity=true: re-onboarding must create a fresh row
+      // and not inherit historical trades into /portfolio.
+      tgId: null,
+      discordId: null,
+    });
+  });
+
+  test("historical withdrawn LP → UPDATE unbind", async () => {
+    const { db, updates, deletes } = makeDeleteDb({ lpAllCount: 1 });
+    const result = await deleteOrUnbindUserWallet(db, {
+      platform: "TELEGRAM",
+      platformUserId: 700n,
+    });
+    expect(result.outcome).toBe("UNBOUND");
+    expect(result.hadLpPositions).toBe(true);
+    expect(deletes).toEqual([]);
+    expect(updates.length).toBe(1);
+    expect(updates[0]).toMatchObject({
+      tgId: null,
+      discordId: null,
+    });
+  });
+
+  test("active LP → WALLET_HAS_ACTIVE_LP with zero writes", async () => {
+    const { db, updates, deletes } = makeDeleteDb({
+      lpAllCount: 1,
+      lpActiveCount: 1,
+    });
+    const error = await captureAsyncError(() =>
+      deleteOrUnbindUserWallet(db, {
+        platform: "TELEGRAM",
+        platformUserId: 700n,
+      }),
+    );
+    expect(error).toBeInstanceOf(WalletDeletionError);
+    expect((error as WalletDeletionError).code).toBe("WALLET_HAS_ACTIVE_LP");
+    expect(updates).toEqual([]);
+    expect(deletes).toEqual([]);
+    expect(error.message).not.toContain("SENTINEL");
+  });
+
+  test("expectedWalletPubkey mismatch → WALLET_STATE_CHANGED", async () => {
+    const { db, updates, deletes } = makeDeleteDb({});
+    const error = await captureAsyncError(() =>
+      deleteOrUnbindUserWallet(
+        db,
+        { platform: "TELEGRAM", platformUserId: 700n },
+        { expectedWalletPubkey: "DifferentWalletPubkey" },
+      ),
+    );
+    expect(error).toBeInstanceOf(WalletDeletionError);
+    expect((error as WalletDeletionError).code).toBe("WALLET_STATE_CHANGED");
+    expect(updates).toEqual([]);
+    expect(deletes).toEqual([]);
+  });
+
+  test("missing user → WALLET_NOT_FOUND", async () => {
+    const { db } = makeDeleteDb({ users: [] });
+    const error = await captureAsyncError(() =>
+      deleteOrUnbindUserWallet(db, {
+        platform: "TELEGRAM",
+        platformUserId: 700n,
+      }),
+    );
+    expect(error).toBeInstanceOf(WalletDeletionError);
+    expect((error as WalletDeletionError).code).toBe("WALLET_NOT_FOUND");
+  });
+
+  test("zero secret logging across delete/unbind paths", async () => {
+    const cases = [
+      {},
+      { tradeCount: 2 },
+      { lpAllCount: 1 },
+      { lpAllCount: 1, lpActiveCount: 1 },
+    ];
+    for (const counts of cases) {
+      const { db } = makeDeleteDb(counts);
+      try {
+        await deleteOrUnbindUserWallet(db, {
+          platform: "TELEGRAM",
+          platformUserId: 700n,
+        });
+      } catch {
+        // Expected for active-LP case.
+      }
+    }
+    const logs = capturedLogs.join("\n");
+    expect(logs).not.toContain("SENTINEL_ENC");
+    expect(logs).not.toContain("SENTINEL_IV");
+    expect(logs).not.toContain("SENTINEL_TAG");
   });
 });

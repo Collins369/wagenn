@@ -18,6 +18,12 @@
  */
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { Bot, type Context } from "grammy";
+import type {
+  InlineKeyboardButton,
+  InlineKeyboardMarkup,
+  KeyboardButton,
+  ReplyKeyboardMarkup,
+} from "grammy/types";
 
 import {
   DEV_SAFETY_CAPS,
@@ -35,9 +41,11 @@ import {
 } from "../db/schema";
 import {
   MAX_IMPORT_BYTES,
+  WalletDeletionError,
   exportUserSecretKeyBase58,
   getUserByPlatformIdentity,
   provisionWallet as defaultProvisionWallet,
+  type DeleteOrUnbindWalletResult,
   type PlatformIdentity,
 } from "../wallet/manager";
 import {
@@ -50,12 +58,17 @@ import {
 import {
   decodeCallbackData,
   encodeCallbackData,
+  formatPortfolioText,
   formatUsdc,
   renderCard,
+  resolveCreatorName,
+  resolveUsernameHandle,
   type CallbackPayload,
   type CardButton,
   type CardResolver,
   type MarketCardModel,
+  type PortfolioPositionLine,
+  type PortfolioTextInput,
 } from "./cardRenderer";
 import {
   ConfirmNonceStore,
@@ -63,9 +76,6 @@ import {
   type ConfirmNonceMeta,
 } from "./confirmNonce";
 import { OperatorDisabledError } from "./authorityOps";
-
-const BETA_DISCLOSURE =
-  "Beta · PREDICT pm-AMM is currently unaudited · Micro-stakes ($1–$25) recommended";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -163,6 +173,24 @@ export interface TelegramBotDeps {
     signature?: string | null;
     reason?: string;
   }>;
+  /** Read-only live USDC + SOL balances for the delete warning (index-wired). */
+  readonly loadWalletBalances?: (walletPubkey: string) => Promise<{
+    usdcE6: bigint;
+    lamports: bigint;
+  }>;
+  /** Safe delete/unbind executor (index-wired to `deleteOrUnbindUserWallet`). */
+  readonly deleteWallet?: (request: {
+    platformUserId: string;
+    expectedWalletPubkey: string;
+    unbindIdentity?: boolean;
+  }) => Promise<DeleteOrUnbindWalletResult>;
+  /** Immediate group-card refresh via the broadcaster adapter (index-wired). */
+  readonly refreshCardNow?: (request: {
+    marketPda: string;
+    chatId: string;
+    messageId: number;
+    rendered: { text: string; buttons: CardButton[][] };
+  }) => Promise<unknown>;
 }
 
 export interface TelegramBotHandle {
@@ -260,18 +288,62 @@ export function createTelegramBot(
 
   let ephemeralUnsupportedStreak = 0;
   let ephemeralBreakerTripped = false;
-  const pendingImport = new Set<number>();
+
+  /** Import intent with a 5-minute TTL (userId -> armedAtMs). */
+  const IMPORT_PROMPT_TTL_MS = 300_000;
+  const pendingImport = new Map<number, number>();
+
+  function armImportPrompt(userId: number): void {
+    pendingImport.set(userId, now());
+  }
+  function clearImportPrompt(userId?: number): void {
+    if (userId == null) pendingImport.clear();
+    else pendingImport.delete(userId);
+  }
+  function isImportPromptArmed(userId: number): boolean {
+    const armedAt = pendingImport.get(userId);
+    if (armedAt === undefined) return false;
+    if (now() - armedAt > IMPORT_PROMPT_TTL_MS) {
+      pendingImport.delete(userId);
+      return false;
+    }
+    return true;
+  }
 
   // ---- delivery helpers ---------------------------------------------------
 
-  const toInlineKeyboard = (buttons: CardButton[][]) => ({
-    inline_keyboard: buttons.map((row) =>
-      row.map((button) => ({
-        text: button.text,
-        callback_data: button.callbackData,
-      })),
-    ),
+  function mapInlineButton(button: CardButton): InlineKeyboardButton {
+    const common = {
+      text: button.text,
+      ...(button.style !== undefined ? { style: button.style } : {}),
+    };
+    if (button.copyText !== undefined) {
+      return { ...common, copy_text: { text: button.copyText.text } };
+    }
+    if (button.callbackData !== undefined) {
+      return { ...common, callback_data: button.callbackData };
+    }
+    throw new Error("card button requires callbackData or copyText");
+  }
+
+  const toInlineKeyboard = (buttons: CardButton[][]): InlineKeyboardMarkup => ({
+    inline_keyboard: buttons.map((row) => row.map(mapInlineButton)),
   });
+
+  type ReplyButton = KeyboardButton;
+  function replyKeyboard(
+    rows: ReplyButton[][],
+    extra: { placeholder?: string; persistent?: boolean } = {},
+  ): ReplyKeyboardMarkup {
+    return {
+      keyboard: rows,
+      resize_keyboard: true,
+      is_persistent: extra.persistent ?? true,
+      ...(extra.placeholder !== undefined
+        ? { input_field_placeholder: extra.placeholder }
+        : {}),
+    };
+  }
 
   async function sendDm(ctx: Context, text: string): Promise<void> {
     const userId = ctx.from?.id;
@@ -491,6 +563,74 @@ export function createTelegramBot(
     }
   }
 
+  /** Build a fresh group card model (creator/co-host/mirrors) for a chat. */
+  async function buildCardModelForChat(
+    market: MarketLookup,
+    chatId?: number | string,
+  ): Promise<MarketCardModel> {
+    let creatorName: string | null = "Wagenn";
+    let cohostName: string | null = null;
+    let isCohosted = false;
+    let mirrors = market.chatCount ?? 0;
+
+    if (hasSelect(deps.db)) {
+      try {
+        const creatorRows = await deps.db
+          .select({ username: users.username, tgId: users.tgId })
+          .from(markets)
+          .innerJoin(users, eq(markets.creatorUserId, users.id))
+          .where(eq(markets.marketPda, market.marketPda))
+          .limit(1);
+        creatorName = resolveCreatorName({
+          username: creatorRows[0]?.username ?? null,
+          tgId: creatorRows[0]?.tgId ?? null,
+        });
+
+        const countRows = await deps.db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(groupSyndications)
+          .where(eq(groupSyndications.marketPda, market.marketPda));
+        mirrors = countRows[0]?.count ?? mirrors;
+
+        if (chatId != null) {
+          const synRows = await deps.db
+            .select({
+              joinTier: groupSyndications.joinTier,
+              adminUserId: groupSyndications.adminUserId,
+            })
+            .from(groupSyndications)
+            .where(
+              and(
+                eq(groupSyndications.marketPda, market.marketPda),
+                eq(groupSyndications.platform, "TELEGRAM"),
+                eq(groupSyndications.chatId, String(chatId)),
+              ),
+            )
+            .limit(1);
+          const syndication = synRows[0];
+          isCohosted =
+            syndication?.joinTier === "CO_HOST" ||
+            (syndication?.joinTier === "ORIGIN" &&
+              syndication?.adminUserId != null);
+          if (isCohosted && syndication?.adminUserId) {
+            const adminRows = await deps.db
+              .select({ username: users.username })
+              .from(users)
+              .where(eq(users.id, syndication.adminUserId))
+              .limit(1);
+            cohostName = resolveUsernameHandle(
+              adminRows[0]?.username ?? null,
+            );
+          }
+        }
+      } catch {
+        // Fall back to defaults / unclaimed.
+      }
+    }
+
+    return { ...toCardModel(market, mirrors), creatorName, cohostName, isCohosted };
+  }
+
   async function sendCard(
     ctx: Context,
     model: MarketCardModel,
@@ -502,6 +642,17 @@ export function createTelegramBot(
       parse_mode: "HTML",
       reply_markup: toInlineKeyboard(rendered.buttons),
     });
+    // Best-effort silent pin for syndicated group cards; missing pin rights
+    // must never block syndication.
+    if (ctx.chat?.type !== "private") {
+      try {
+        await ctx.api.pinChatMessage(chatId, message.message_id, {
+          disable_notification: true,
+        });
+      } catch {
+        logger?.warn?.("telegram: pinChatMessage skipped", { chatId });
+      }
+    }
     return { messageId: message.message_id, renderedBps: model.yesPriceBps };
   }
 
@@ -719,6 +870,8 @@ export function createTelegramBot(
       renderedBps?: number | null;
       adminFeeUnlocked?: boolean;
       lpDepositedUsdcE6?: bigint;
+      adminUserId?: string | null;
+      adminWallet?: string | null;
     } = {},
   ): Promise<void> {
     if (!hasInsert(deps.db)) return;
@@ -743,6 +896,12 @@ export function createTelegramBot(
           joinTier,
           adminFeeUnlocked,
           lpDepositedUsdcE6,
+          ...(options.adminUserId !== undefined
+            ? { adminUserId: options.adminUserId }
+            : {}),
+          ...(options.adminWallet !== undefined
+            ? { adminWallet: options.adminWallet }
+            : {}),
           cardMessageId,
           cardCreatedAt: hasCard ? new Date() : null,
           lastRenderedBps: options.renderedBps ?? null,
@@ -759,6 +918,12 @@ export function createTelegramBot(
             joinTier,
             adminFeeUnlocked,
             lpDepositedUsdcE6,
+            ...(options.adminUserId !== undefined
+              ? { adminUserId: options.adminUserId }
+              : {}),
+            ...(options.adminWallet !== undefined
+              ? { adminWallet: options.adminWallet }
+              : {}),
             chatTitle:
               ctx.chat?.type === "private"
                 ? null
@@ -782,65 +947,566 @@ export function createTelegramBot(
 
   // ---- wallet onboarding --------------------------------------------------
 
-  async function sendWalletPanel(ctx: Context): Promise<void> {
-    if (ctx.chat?.id == null) return;
-    const keyboard = {
-      inline_keyboard: [
-        [
-          {
-            text: "⚡ Generate New Wallet",
-            callback_data: encodeCallbackData({
-              type: "wallet",
-              action: "GENERATE",
-            }),
-          },
-          {
-            text: "📥 Import Existing Wallet",
-            callback_data: encodeCallbackData({
-              type: "wallet",
-              action: "IMPORT",
-            }),
-          },
-        ],
-        [
-          {
-            text: "🔑 Export Key",
-            callback_data: encodeCallbackData({
-              type: "wallet",
-              action: "EXPORT",
-            }),
-          },
-          {
-            text: "📊 Portfolio",
-            callback_data: encodeCallbackData({
-              type: "wallet",
-              action: "PORTFOLIO",
-            }),
-          },
-        ],
-        [
-          {
-            text: "💸 Withdraw",
-            callback_data: encodeCallbackData({
-              type: "wallet",
-              action: "WITHDRAW",
-            }),
-          },
-          {
-            text: "🎚️ Cap",
-            callback_data: encodeCallbackData({
-              type: "wallet",
-              action: "CAP",
-            }),
-          },
-        ],
+  // ---- Pattern C Hybrid DM UX (reply tray + inline cards) -----------------
+
+  const DELETE_NONCE_TTL_MS = 60_000;
+  interface DeleteNonceEntry {
+    readonly userId: number;
+    readonly walletPubkey: string;
+    readonly expiresAtMs: number;
+  }
+  const deleteNonces = new Map<string, DeleteNonceEntry>();
+
+  function issueDeleteNonce(userId: number, walletPubkey: string): string {
+    if (deleteNonces.size >= 1_000) {
+      const oldest = deleteNonces.keys().next();
+      if (!oldest.done) deleteNonces.delete(oldest.value);
+    }
+    const nonce = Bun.randomUUIDv7();
+    deleteNonces.set(nonce, {
+      userId,
+      walletPubkey,
+      expiresAtMs: now() + DELETE_NONCE_TTL_MS,
+    });
+    return nonce;
+  }
+
+  function consumeDeleteNonce(
+    nonce: string,
+    userId: number,
+    walletPubkey: string,
+  ): boolean {
+    const entry = deleteNonces.get(nonce);
+    if (!entry) return false;
+    deleteNonces.delete(nonce);
+    if (now() >= entry.expiresAtMs) return false;
+    return entry.userId === userId && entry.walletPubkey === walletPubkey;
+  }
+
+  // Group ephemeral Portfolio dismiss buttons (`x:ed:<nonce>`).
+  const PORTFOLIO_EPHEMERAL_TTL_MS = 300_000;
+  interface PortfolioEphemeralEntry {
+    readonly chatId: number | string;
+    readonly receiverUserId: number;
+    readonly ephemeralMessageId: number;
+    readonly expiresAtMs: number;
+  }
+  const portfolioEphemerals = new Map<string, PortfolioEphemeralEntry>();
+
+  function issuePortfolioEphemeralNonce(): string {
+    if (portfolioEphemerals.size >= 1_000) {
+      const oldest = portfolioEphemerals.keys().next();
+      if (!oldest.done) portfolioEphemerals.delete(oldest.value);
+    }
+    return Bun.randomUUIDv7();
+  }
+
+  function escapeTelegramHtml(value: string): string {
+    return value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function shortenAddress(address: string): string {
+    return address.length > 12
+      ? `${address.slice(0, 6)}…${address.slice(-4)}`
+      : address;
+  }
+
+  /** Live Postgres binding check (guarded for `db: {}` unit harnesses). */
+  async function resolveBoundWalletPubkey(
+    userId: number,
+  ): Promise<string | null> {
+    if (!hasSelect(deps.db)) return null;
+    try {
+      const user = await getUserByPlatformIdentity(deps.db, {
+        platform: "TELEGRAM",
+        platformUserId: userId,
+      });
+      return user?.walletPubkey ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function sendReplyTray(
+    ctx: Context,
+    text: string,
+    keyboard: ReplyKeyboardMarkup,
+  ): Promise<void> {
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return;
+    await ctx.api.sendMessage(chatId, text, { reply_markup: keyboard });
+  }
+
+  /** State 1 — NO_WALLET (2-button persistent tray only). */
+  async function sendNoWalletTray(ctx: Context): Promise<void> {
+    const keyboard = replyKeyboard([
+      [
+        { text: "⚡ Generate New", style: "success" },
+        { text: "🔑 Import Key", style: "primary" },
       ],
-    };
+    ]);
+    await sendReplyTray(
+      ctx,
+      "No wallet yet. Create a new wallet or import an existing key.",
+      keyboard,
+    );
+  }
+
+  /** State 2 — IMPORT_PROMPT (Cancel-only tray + placeholder). */
+  async function sendImportPrompt(ctx: Context): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    armImportPrompt(from.id);
+    const keyboard = replyKeyboard(
+      [[{ text: "← Cancel", style: "danger" }]],
+      { placeholder: "Paste Base58 / JSON key or upload .json" },
+    );
+    await sendReplyTray(
+      ctx,
+      "Send your Base58 wallet key or upload a .json key file. The message is deleted immediately on receipt.",
+      keyboard,
+    );
+  }
+
+  /** State 3 — WALLET_HOME (persistent 3×2 tray + inline Wallet Card). */
+  async function sendWalletHome(
+    ctx: Context,
+    walletPubkey: string,
+  ): Promise<void> {
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return;
+    const keyboard = replyKeyboard([
+      [
+        { text: "💼 Wallet", style: "primary" },
+        { text: "📊 Portfolio" },
+      ],
+      [{ text: "📤 Withdraw" }, { text: "⚙️ Cap" }],
+      [
+        { text: "🔑 Export Key" },
+        { text: "🗑 Delete", style: "danger" },
+      ],
+    ]);
+    await sendReplyTray(ctx, "✅ Wallet ready.", keyboard);
+
+    await ctx.api.sendMessage(
+      chatId,
+      `🏦 <b>Wallet Card</b>\n<code>${escapeTelegramHtml(
+        shortenAddress(walletPubkey),
+      )}</code>`,
+      {
+        parse_mode: "HTML",
+        reply_markup: toInlineKeyboard([
+          [
+            {
+              text: "📋 Copy Address",
+              style: "primary",
+              copyText: { text: walletPubkey },
+            },
+          ],
+        ]),
+      },
+    );
+  }
+
+  /** State 4 — EXPORT_CONFIRM warning card. */
+  async function sendExportWarning(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private" || ctx.chat.id == null) {
+      await sendDm(ctx, "Open a private chat with me to manage your wallet.");
+      return;
+    }
+    const from = ctx.from;
+    if (!from) return;
+    const wallet = await resolveBoundWalletPubkey(from.id);
+    if (!wallet) {
+      await sendNoWalletTray(ctx);
+      return;
+    }
     await ctx.api.sendMessage(
       ctx.chat.id,
-      `Choose how to set up your Wagenn wallet — both options are equally supported.\n\n<i>${BETA_DISCLOSURE}</i>`,
-      { parse_mode: "HTML", reply_markup: keyboard },
+      `⚠️ <b>Export Warning</b>\nAnyone with this key controls your funds. The key is shown once (spoiler) and auto-deleted after 30 seconds. Export only in private.`,
+      {
+        parse_mode: "HTML",
+        reply_markup: toInlineKeyboard([
+          [
+            {
+              text: "✅ Reveal Key (30s)",
+              style: "success",
+              callbackData: "x:exp",
+            },
+            {
+              text: "← Cancel",
+              style: "danger",
+              callbackData: "x:cancel",
+            },
+          ],
+        ]),
+      },
     );
+  }
+
+  /** State 5 — DELETE_CONFIRM warning card (live balance + nonce). */
+  async function sendDeleteWarning(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private" || ctx.chat.id == null) {
+      await sendDm(ctx, "Open a private chat with me to manage your wallet.");
+      return;
+    }
+    const from = ctx.from;
+    if (!from) return;
+    const wallet = await resolveBoundWalletPubkey(from.id);
+    if (!wallet) {
+      await sendNoWalletTray(ctx);
+      return;
+    }
+
+    let balanceText = "Balance unavailable";
+    if (deps.loadWalletBalances) {
+      try {
+        const balances = await deps.loadWalletBalances(wallet);
+        balanceText = `USDC ${formatMinorUnits("USDC", balances.usdcE6)} · SOL ${formatMinorUnits("SOL", balances.lamports)}`;
+      } catch {
+        // Keep the honest "unavailable" label.
+      }
+    }
+
+    const nonce = issueDeleteNonce(from.id, wallet);
+    await ctx.api.sendMessage(
+      ctx.chat.id,
+      `🗑 <b>Delete Wallet</b>\nLive balance: ${escapeTelegramHtml(
+        balanceText,
+      )}\nExport your key first — deletion is irreversible and funds in this wallet become inaccessible.`,
+      {
+        parse_mode: "HTML",
+        reply_markup: toInlineKeyboard([
+          [
+            {
+              text: "🔑 Export First",
+              style: "primary",
+              callbackData: "x:exp",
+            },
+            {
+              text: "⚠️ Confirm Delete",
+              style: "danger",
+              callbackData: `x:del:${nonce}`,
+            },
+          ],
+          [
+            {
+              text: "← Cancel",
+              style: "primary",
+              callbackData: "x:cancel",
+            },
+          ],
+        ]),
+      },
+    );
+  }
+
+  /** Strip a card's inline buttons (no `editMessageText`). */
+  async function stripCardButtons(ctx: Context): Promise<void> {
+    const message = ctx.callbackQuery?.message;
+    if (!message) return;
+    try {
+      await ctx.api.editMessageReplyMarkup(
+        message.chat.id,
+        message.message_id,
+        { reply_markup: { inline_keyboard: [] } },
+      );
+    } catch (error) {
+      const description = String(
+        (error as { description?: string; message?: string })?.description ??
+          (error as { message?: string })?.message ??
+          "",
+      );
+      if (!/message is not modified/i.test(description)) {
+        try {
+          await ctx.api.deleteMessage(message.chat.id, message.message_id);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    }
+  }
+
+  /**
+   * Send the exported key as `<tg-spoiler>KEY</tg-spoiler>` ONLY (no `<code>`)
+   * with Copy/Delete buttons and a 30s auto-delete.
+   */
+  async function sendSpoileredExportMessage(
+    ctx: Context,
+    key: string,
+  ): Promise<void> {
+    if (ctx.chat?.type !== "private" || ctx.chat.id == null) {
+      await sendDm(ctx, "Open a private chat with me to export your key.");
+      return;
+    }
+    const sent = await ctx.api.sendMessage(
+      ctx.chat.id,
+      `<tg-spoiler>${escapeTelegramHtml(key)}</tg-spoiler>\n\n<i>Auto-deletes in 30 seconds. Never share this key.</i>`,
+      {
+        parse_mode: "HTML",
+        reply_markup: toInlineKeyboard([
+          [
+            {
+              text: "📋 Copy Private Key",
+              style: "primary",
+              copyText: { text: key },
+            },
+            {
+              text: "🗑 Delete Now",
+              style: "danger",
+              callbackData: "x:delnow",
+            },
+          ],
+        ]),
+      },
+    );
+    scheduleDelete(() => {
+      void ctx.api
+        .deleteMessage(ctx.chat!.id, sent.message_id)
+        .catch(() => undefined);
+    }, 30_000);
+  }
+
+  /** Reveal the key as a spoilered (non-`<code>`) message with 30s delete. */
+  async function revealExportKey(ctx: Context): Promise<void> {
+    if (ctx.chat?.type !== "private" || ctx.chat.id == null || !ctx.from) {
+      await showAlert(ctx, "Key export is only available in a private chat.");
+      return;
+    }
+    const wallet = await resolveBoundWalletPubkey(ctx.from.id);
+    if (!wallet) {
+      await showAlert(ctx, "No wallet is linked to this account.");
+      return;
+    }
+
+    let key: string;
+    try {
+      if (deps.loadKeyExport) {
+        key = (await deps.loadKeyExport()).text;
+      } else {
+        if (!hasSelect(deps.db)) {
+          await showAlert(ctx, "Key export is unavailable right now.");
+          return;
+        }
+        const user = await loadUser(BigInt(ctx.from.id));
+        if (!user) {
+          await showAlert(ctx, "No wallet is linked to this account.");
+          return;
+        }
+        key = await exportUserSecretKeyBase58(deps.db, config, user.id);
+      }
+    } catch {
+      await showAlert(ctx, "Key export is unavailable right now.");
+      return;
+    }
+
+    await stripCardButtons(ctx);
+    await sendSpoileredExportMessage(ctx, key);
+  }
+
+  /** Handle `x:<wallet-lifecycle>` callbacks (export/delete/cancel). */
+  async function handleWalletLifecycleCallback(
+    ctx: Context,
+    data: string,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    const parts = data.split(":");
+    const action = parts[1] ?? "";
+
+    // Group ephemeral Portfolio dismiss (works in groups, not private-only).
+    if (action === "ed") {
+      const nonce = parts[2] ?? "";
+      const entry = portfolioEphemerals.get(nonce);
+      if (!entry) {
+        await showAlert(ctx, "This portfolio message expired.");
+        return;
+      }
+      portfolioEphemerals.delete(nonce);
+      if (entry.receiverUserId !== from.id) {
+        await showAlert(ctx, "This portfolio message belongs to another user.");
+        return;
+      }
+      if (now() >= entry.expiresAtMs) {
+        await showAlert(ctx, "This portfolio message expired.");
+        return;
+      }
+      try {
+        await ctx.api.deleteEphemeralMessage(
+          entry.chatId,
+          entry.receiverUserId,
+          entry.ephemeralMessageId,
+        );
+      } catch {
+        // Already gone / expired server-side.
+      }
+      return;
+    }
+
+    if (ctx.chat?.type !== "private") {
+      await showAlert(ctx, "Wallet controls are only available in a private chat.");
+      return;
+    }
+
+    if (action === "exp") {
+      await revealExportKey(ctx);
+      return;
+    }
+    if (action === "cancel") {
+      await stripCardButtons(ctx);
+      const wallet = await resolveBoundWalletPubkey(from.id);
+      if (wallet) await sendWalletHome(ctx, wallet);
+      else await sendNoWalletTray(ctx);
+      return;
+    }
+    if (action === "delnow") {
+      const message = ctx.callbackQuery?.message;
+      if (message) {
+        try {
+          await ctx.api.deleteMessage(message.chat.id, message.message_id);
+        } catch {
+          // Already gone.
+        }
+      }
+      await showAlert(ctx, "Deleted.");
+      return;
+    }
+    if (action === "del") {
+      const nonce = parts[2] ?? "";
+      const wallet = await resolveBoundWalletPubkey(from.id);
+      if (!wallet) {
+        await stripCardButtons(ctx);
+        await sendNoWalletTray(ctx);
+        return;
+      }
+      if (!consumeDeleteNonce(nonce, from.id, wallet)) {
+        await showAlert(
+          ctx,
+          "This delete confirmation expired. Tap 🗑 Delete again.",
+        );
+        return;
+      }
+      await stripCardButtons(ctx);
+      if (!deps.deleteWallet) {
+        await showAlert(ctx, "Wallet deletion is unavailable right now.");
+        return;
+      }
+      try {
+        await deps.deleteWallet({
+          platformUserId: String(from.id),
+          expectedWalletPubkey: wallet,
+        });
+        clearImportPrompt(from.id);
+        await sendNoWalletTray(ctx);
+      } catch (error) {
+        if (error instanceof WalletDeletionError) {
+          if (error.code === "WALLET_HAS_ACTIVE_LP") {
+            await showAlert(ctx, error.message);
+            return;
+          }
+          if (error.code === "WALLET_STATE_CHANGED") {
+            await showAlert(ctx, error.message);
+            const current = await resolveBoundWalletPubkey(from.id);
+            if (current) await sendWalletHome(ctx, current);
+            else await sendNoWalletTray(ctx);
+            return;
+          }
+          if (error.code === "WALLET_NOT_FOUND") {
+            clearImportPrompt(from.id);
+            await sendNoWalletTray(ctx);
+            return;
+          }
+        }
+        await showAlert(ctx, "Wallet deletion failed. Please try again.");
+      }
+      return;
+    }
+
+    await showAlert(ctx, "This action is no longer available.");
+  }
+
+  /** Dispatch persistent reply-tray taps BEFORE key parsing. */
+  async function handleDmTrayTap(
+    ctx: Context,
+    text: string,
+  ): Promise<boolean> {
+    const from = ctx.from;
+    if (!from) return false;
+    const userId = from.id;
+    const wallet = await resolveBoundWalletPubkey(userId);
+
+    switch (text) {
+      case "⚡ Generate New":
+        if (wallet) {
+          await sendWalletHome(ctx, wallet);
+          return true;
+        }
+        clearImportPrompt(userId);
+        await doProvision(ctx, "GENERATE");
+        return true;
+      case "🔑 Import Key":
+        if (wallet) {
+          await sendWalletHome(ctx, wallet);
+          return true;
+        }
+        await sendImportPrompt(ctx);
+        return true;
+      case "← Cancel":
+        clearImportPrompt(userId);
+        if (wallet) await sendWalletHome(ctx, wallet);
+        else await sendNoWalletTray(ctx);
+        return true;
+      case "💼 Wallet":
+        if (!wallet) {
+          await sendNoWalletTray(ctx);
+          return true;
+        }
+        await sendWalletHome(ctx, wallet);
+        return true;
+      case "📊 Portfolio":
+        if (!wallet) {
+          await sendNoWalletTray(ctx);
+          return true;
+        }
+        await handlePortfolioCommand(ctx);
+        return true;
+      case "📤 Withdraw":
+        if (!wallet) {
+          await sendNoWalletTray(ctx);
+          return true;
+        }
+        await sendDm(
+          ctx,
+          "Send /withdraw <USDC|SOL> <amount> <destination> in this DM.",
+        );
+        return true;
+      case "⚙️ Cap":
+        if (!wallet) {
+          await sendNoWalletTray(ctx);
+          return true;
+        }
+        await sendDm(ctx, "Send /cap <usd> (for example /cap 25).");
+        return true;
+      case "🔑 Export Key":
+        if (!wallet) {
+          await sendNoWalletTray(ctx);
+          return true;
+        }
+        await sendExportWarning(ctx);
+        return true;
+      case "🗑 Delete":
+        if (!wallet) {
+          await sendNoWalletTray(ctx);
+          return true;
+        }
+        await sendDeleteWarning(ctx);
+        return true;
+      default:
+        return false;
+    }
   }
 
   async function doProvision(
@@ -850,6 +1516,7 @@ export function createTelegramBot(
   ): Promise<void> {
     const from = ctx.from;
     if (!from) return;
+    clearImportPrompt(from.id);
     try {
       const params = {
         db: deps.db as unknown,
@@ -858,21 +1525,40 @@ export function createTelegramBot(
         platformUserId: BigInt(from.id),
         mode,
         importPayload: payload,
+        username: from.username ?? from.first_name ?? null,
         logger,
       };
+      let walletPubkey: string | undefined;
       if (deps.provisionWallet) {
-        await deps.provisionWallet(params);
+        const result = (await deps.provisionWallet(params)) as {
+          publicKey?: unknown;
+        } | null;
+        if (result && typeof result.publicKey === "string") {
+          walletPubkey = result.publicKey;
+        }
       } else if (deps.db) {
-        await defaultProvisionWallet(params as never);
+        const result = (await defaultProvisionWallet(params as never)) as {
+          publicKey?: string;
+        };
+        walletPubkey = result?.publicKey;
       } else {
         throw new Error("wallet custody unavailable");
       }
-      await sendDm(
-        ctx,
-        mode === "GENERATE"
-          ? `✅ New wallet created.\n\n<i>${BETA_DISCLOSURE}</i>`
-          : "✅ Wallet imported successfully.",
-      );
+
+      if (!walletPubkey) {
+        const user = await loadUser(BigInt(from.id));
+        walletPubkey = user?.walletPubkey ?? undefined;
+      }
+      if (walletPubkey) {
+        await sendWalletHome(ctx, walletPubkey);
+      } else {
+        await sendDm(
+          ctx,
+          mode === "GENERATE"
+            ? "✅ New wallet created."
+            : "✅ Wallet imported successfully.",
+        );
+      }
     } catch {
       // Never log the payload (or the error, which may echo it).
       await sendDm(
@@ -917,17 +1603,9 @@ export function createTelegramBot(
       return;
     }
 
-    const sent = await ctx.api.sendMessage(
-      ctx.chat.id,
-      `${text}\n\n<i>${BETA_DISCLOSURE}</i>`,
-      { parse_mode: "HTML" },
-    );
-    // Key exports are always auto-deleted after 30 seconds.
-    scheduleDelete(() => {
-      void ctx.api
-        .deleteMessage(ctx.chat!.id, sent.message_id)
-        .catch(() => undefined);
-    }, 30_000);
+    // P2.5-B3: spoiler-only key message (no `<code>`), Copy/Delete buttons,
+    // 30s auto-delete.
+    await sendSpoileredExportMessage(ctx, text);
   }
 
   // ---- DM import (strictly private) --------------------------------------
@@ -937,8 +1615,8 @@ export function createTelegramBot(
     const from = ctx.from;
     // M1: only messages sent in the import flow are treated as key material.
     // Ordinary DM messages are never deleted or parsed.
-    if (!from || !pendingImport.has(from.id)) return;
-    pendingImport.delete(from.id);
+    if (!from || !isImportPromptArmed(from.id)) return;
+    clearImportPrompt(from.id);
     // Delete the message IMMEDIATELY on receipt — even if the key is invalid.
     try {
       await ctx.deleteMessage();
@@ -952,8 +1630,8 @@ export function createTelegramBot(
     if (ctx.chat?.type !== "private") return;
     const from = ctx.from;
     // M1: `.json` uploads are only key material inside the import flow.
-    if (!from || !pendingImport.has(from.id)) return;
-    pendingImport.delete(from.id);
+    if (!from || !isImportPromptArmed(from.id)) return;
+    clearImportPrompt(from.id);
     try {
       await ctx.deleteMessage();
     } catch {
@@ -1003,21 +1681,29 @@ export function createTelegramBot(
 
   // ---- callbacks ----------------------------------------------------------
 
-  function confirmKeyboard(nonce: string): CardButton[][] {
+  function confirmKeyboard(
+    nonce: string,
+    asset: "USDC" | "SOL",
+  ): CardButton[][] {
     return [
       [
         {
           text: "✅ Confirm",
+          style: "success",
           callbackData: encodeCallbackData({ type: "confirm", nonce }),
         },
         {
-          text: "🪙 Switch SOL/USDC",
+          text: "❌ Cancel",
+          style: "danger",
+          callbackData: encodeCallbackData({ type: "cancel", nonce }),
+        },
+      ],
+      [
+        {
+          text: asset === "USDC" ? "🔁 Switch to SOL" : "🔁 Switch to USDC",
+          style: "primary",
           // `t:<nonce>` quote-asset toggle (22-char nonce fits the codec).
           callbackData: encodeCallbackData({ type: "toggle", shortCode: nonce }),
-        },
-        {
-          text: "❌ Cancel",
-          callbackData: encodeCallbackData({ type: "cancel", nonce }),
         },
       ],
     ];
@@ -1036,7 +1722,7 @@ export function createTelegramBot(
     const sent = await sendEphemeral(
       ctx,
       `Confirm wager?\n${preview}`,
-      confirmKeyboard(nonce),
+      confirmKeyboard(nonce, binding.asset),
     );
     if (sent?.ephemeralMessageId != null) {
       nonceStore.attachMeta(nonce, {
@@ -1134,8 +1820,7 @@ export function createTelegramBot(
       `🤝 Co-Host / Share ${shortCode}\n` +
       `Share code: <code>${shortCode}</code>\n` +
       `Invite a group with <code>/join ${shortCode}</code> (mirror) or ` +
-      `<code>/join ${shortCode} cohost</code> (Co-Host tranche).\n\n` +
-      `<i>${BETA_DISCLOSURE}</i>`;
+      `<code>/join ${shortCode} cohost</code> (Co-Host tranche).`;
     const sent = await sendEphemeral(ctx, text);
     if (sent) return;
     await sendDm(ctx, text.replace(/<[^>]+>/g, ""));
@@ -1270,25 +1955,128 @@ export function createTelegramBot(
     await showAlert(ctx, `Asset set to ${payload.asset}.`);
   }
 
+  /** Group `📊 Portfolio`: shared formatter, ephemeral to the tapping user. */
+  async function handleGroupPortfolioCallback(
+    ctx: Context,
+    _shortCode: string,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    const user = await loadUser(BigInt(from.id));
+    const data = await loadPortfolioData(user);
+    const nonce = issuePortfolioEphemeralNonce();
+    const buttons: CardButton[][] = [
+      [
+        {
+          text: "❌ Cancel",
+          style: "danger",
+          callbackData: `x:ed:${nonce}`,
+        },
+      ],
+    ];
+    // `sendEphemeral` enforces the zero-leak fallback (show_alert / private DM).
+    const sent = await sendEphemeral(
+      ctx,
+      formatPortfolioText(data.input),
+      buttons,
+    );
+    if (
+      sent &&
+      typeof sent.ephemeralMessageId === "number" &&
+      ctx.chat?.id != null
+    ) {
+      portfolioEphemerals.set(nonce, {
+        chatId: ctx.chat.id,
+        receiverUserId: from.id,
+        ephemeralMessageId: sent.ephemeralMessageId,
+        expiresAtMs: now() + PORTFOLIO_EPHEMERAL_TTL_MS,
+      });
+    }
+  }
+
+  const REFRESH_DEBOUNCE_MS = 3_000;
+  const refreshCooldown = new Map<string, number>();
+
+  /** Group `🔄 Refresh`: debounced immediate live refresh via the broadcaster. */
   async function handleRefreshCallback(
     ctx: Context,
     shortCode: string,
   ): Promise<void> {
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return;
+    const key = String(chatId);
+    const nowMs = now();
+    const last = refreshCooldown.get(key) ?? 0;
+    if (nowMs - last < REFRESH_DEBOUNCE_MS) {
+      await ctx
+        .answerCallbackQuery({
+          text: "Refresh is cooling down — try again in a moment.",
+        })
+        .catch(() => undefined);
+      return;
+    }
+    refreshCooldown.set(key, nowMs);
+    await ctx
+      .answerCallbackQuery({ text: "Refreshing…" })
+      .catch(() => undefined);
+
     const market = await loadMarket(shortCode);
-    await markActivity(ctx, market?.marketPda ?? null);
-    await showAlert(ctx, "Card queued for refresh.");
+    if (!market) {
+      await showAlert(ctx, "Market not found.");
+      return;
+    }
+    try {
+      await deps.refreshMarketState?.(market.marketPda);
+    } catch {
+      // Fall back to the cached state.
+    }
+    const model = await buildCardModelForChat(market, chatId);
+    const rendered = renderCard(model);
+    const messageId = ctx.callbackQuery?.message?.message_id;
+
+    if (deps.refreshCardNow && messageId != null) {
+      try {
+        await deps.refreshCardNow({
+          marketPda: market.marketPda,
+          chatId: String(chatId),
+          messageId,
+          rendered,
+        });
+      } catch (error) {
+        const description = String(
+          (error as { description?: string; message?: string })?.description ??
+            (error as { message?: string })?.message ??
+            "",
+        );
+        if (!/message is not modified/i.test(description)) {
+          await showAlert(ctx, "Refresh failed. Please try again.");
+        }
+      }
+      return;
+    }
+
+    // No broadcaster adapter (unit harness / degraded mode): queue a dirty flush.
+    await markActivity(ctx, market.marketPda);
   }
 
   async function handleCallback(ctx: Context): Promise<void> {
-    const decoded = decodeCallbackData(ctx.callbackQuery?.data);
+    const raw = ctx.callbackQuery?.data;
+    // Wallet lifecycle callbacks use the dedicated `x:` namespace (never
+    // `w:DELETE`, which the card codec must keep rejecting).
+    if (typeof raw === "string" && raw.startsWith("x:")) {
+      await answerQuiet(ctx);
+      await handleWalletLifecycleCallback(ctx, raw);
+      return;
+    }
+    const decoded = decodeCallbackData(raw);
     if (!decoded) {
       await answerQuiet(ctx);
       await showAlert(ctx, "This action is no longer available.");
       return;
     }
-    // Confirm owns its own answer (it shows the "Submitting wager..." toast
-    // after validation/cleanup); every other action answers immediately.
-    if (decoded.type !== "confirm") {
+    // Confirm and refresh own their answers (wager toast / refresh toast);
+    // every other action answers immediately.
+    if (decoded.type !== "confirm" && decoded.type !== "refresh") {
       await answerQuiet(ctx);
     }
     switch (decoded.type) {
@@ -1318,6 +2106,9 @@ export function createTelegramBot(
       case "cohost":
         await handleCohostCallback(ctx, decoded.shortCode);
         return;
+      case "portfolio":
+        await handleGroupPortfolioCallback(ctx, decoded.shortCode);
+        return;
       case "position":
         await showAlert(ctx, "Open /portfolio in DM to manage positions.");
         return;
@@ -1340,6 +2131,14 @@ export function createTelegramBot(
           await sendDm(ctx, "Open a private chat with me to manage your wallet.");
           return;
         }
+        if (ctx.from) {
+          const existing = await resolveBoundWalletPubkey(ctx.from.id);
+          if (existing) {
+            await sendWalletHome(ctx, existing);
+            return;
+          }
+          clearImportPrompt(ctx.from.id);
+        }
         await doProvision(ctx, "GENERATE");
         return;
       case "IMPORT":
@@ -1347,14 +2146,17 @@ export function createTelegramBot(
           await sendDm(ctx, "Open a private chat with me to manage your wallet.");
           return;
         }
-        if (ctx.from) pendingImport.add(ctx.from.id);
-        await sendDm(
-          ctx,
-          "Send your Base58 wallet key or upload your .json key file. It will be deleted immediately after reading.",
-        );
+        if (ctx.from) {
+          const existing = await resolveBoundWalletPubkey(ctx.from.id);
+          if (existing) {
+            await sendWalletHome(ctx, existing);
+            return;
+          }
+        }
+        await sendImportPrompt(ctx);
         return;
       case "EXPORT":
-        await exportKey(ctx);
+        await sendExportWarning(ctx);
         return;
       case "PORTFOLIO":
         await handlePortfolioCommand(ctx);
@@ -1376,107 +2178,157 @@ export function createTelegramBot(
 
   // ---- portfolio / claim --------------------------------------------------
 
-  async function loadPortfolioSummary(
-    userId: string,
-  ): Promise<{ text: string; buttons: CardButton[][] }> {
+  interface PortfolioData {
+    readonly input: PortfolioTextInput;
+    readonly buttons: CardButton[][];
+  }
+
+  async function loadPortfolioData(
+    user: { id: string; walletPubkey?: string | null } | null,
+  ): Promise<PortfolioData> {
     const buttons: CardButton[][] = [];
-    if (!hasSelect(deps.db)) {
-      return { text: "Your positions are unavailable right now.", buttons };
+    const openPositions: PortfolioPositionLine[] = [];
+    const closedPositions: PortfolioPositionLine[] = [];
+
+    let balances: { usdcE6: bigint; lamports: bigint } | null = null;
+    if (user?.walletPubkey && deps.loadWalletBalances) {
+      try {
+        balances = await deps.loadWalletBalances(user.walletPubkey);
+      } catch {
+        balances = null;
+      }
     }
-    try {
-      const tradeRows = await deps.db
-        .select({
-          marketPda: trades.marketPda,
-          action: trades.action,
-          shares: trades.sharesDeltaRaw,
-          usdc: trades.usdcAmountE6,
-        })
-        .from(trades)
-        .where(eq(trades.userId, userId))
-        .orderBy(desc(trades.createdAt))
-        .limit(20);
-      const lpRows = await deps.db
-        .select({
-          marketPda: lpPositions.marketPda,
-          shares: lpPositions.lpSharesRaw,
-          contributed: lpPositions.usdcContributedE6,
-          withdrawn: lpPositions.withdrawn,
-        })
-        .from(lpPositions)
-        .where(eq(lpPositions.userId, userId))
-        .limit(20);
-      const pdas = [
-        ...new Set([
-          ...tradeRows.map((row) => row.marketPda),
-          ...lpRows.map((row) => row.marketPda),
-        ]),
-      ];
-      const marketRows =
-        pdas.length > 0
-          ? await deps.db
-              .select({
-                marketPda: markets.marketPda,
-                shortCode: markets.shortCode,
-                status: markets.status,
-              })
-              .from(markets)
-              .where(inArray(markets.marketPda, pdas))
-          : [];
-      const byPda = new Map(marketRows.map((row) => [row.marketPda, row]));
-      const lines: string[] = [];
-      const seen = new Set<string>();
-      for (const pda of pdas) {
-        const market = byPda.get(pda);
-        if (!market) continue;
-        const tradeCount = tradeRows.filter((row) => row.marketPda === pda).length;
-        const lp = lpRows.find((row) => row.marketPda === pda);
-        const parts = [`• ${market.shortCode} · ${market.status}`];
-        if (tradeCount > 0) parts.push(`${tradeCount} trade(s)`);
-        if (lp && !lp.withdrawn) parts.push(`LP ${formatUsdc(lp.contributed)}`);
-        lines.push(parts.join(" · "));
-        if (!seen.has(market.shortCode)) {
-          seen.add(market.shortCode);
-          buttons.push([
-            {
-              text: `💸 Cash Out ${market.shortCode}`,
-              callbackData: encodeCallbackData({
-                type: "position",
-                shortCode: market.shortCode,
-                action: "CASHOUT",
-              }),
-            },
-            {
-              text: `🏆 Claim USDC ${market.shortCode}`,
-              callbackData: encodeCallbackData({
-                type: "claim",
-                shortCode: market.shortCode,
-                asset: "USDC",
-              }),
-            },
-            {
-              text: `🏆 Claim SOL ${market.shortCode}`,
-              callbackData: encodeCallbackData({
-                type: "claim",
-                shortCode: market.shortCode,
-                asset: "SOL",
-              }),
-            },
-          ]);
+    let solUsdE6: bigint | null = null;
+    if (balances && deps.getSolUsdE6) {
+      try {
+        solUsdE6 = await deps.getSolUsdE6();
+      } catch {
+        solUsdE6 = null;
+      }
+    }
+
+    if (user && hasSelect(deps.db)) {
+      try {
+        const tradeRows = await deps.db
+          .select({
+            marketPda: trades.marketPda,
+            action: trades.action,
+            shares: trades.sharesDeltaRaw,
+          })
+          .from(trades)
+          .where(eq(trades.userId, user.id))
+          .orderBy(desc(trades.createdAt))
+          .limit(50);
+        const pdas = [...new Set(tradeRows.map((row) => row.marketPda))];
+        const marketRows =
+          pdas.length > 0
+            ? await deps.db
+                .select({
+                  marketPda: markets.marketPda,
+                  shortCode: markets.shortCode,
+                  status: markets.status,
+                })
+                .from(markets)
+                .where(inArray(markets.marketPda, pdas))
+            : [];
+        const byPda = new Map(marketRows.map((row) => [row.marketPda, row]));
+        const seen = new Set<string>();
+        const aggregates = new Map<
+          string,
+          {
+            shortCode: string;
+            side: "YES" | "NO" | null;
+            shares: bigint;
+            status: string;
+          }
+        >();
+
+        for (const row of tradeRows) {
+          const market = byPda.get(row.marketPda);
+          if (!market) continue;
+          const side: "YES" | "NO" | null =
+            row.action === "BUY_YES" || row.action === "COMMIT_YES"
+              ? "YES"
+              : row.action === "BUY_NO" || row.action === "COMMIT_NO"
+                ? "NO"
+                : null;
+          const aggregate = aggregates.get(row.marketPda);
+          if (aggregate) {
+            aggregate.shares += row.shares;
+          } else {
+            aggregates.set(row.marketPda, {
+              shortCode: market.shortCode,
+              side,
+              shares: row.shares,
+              status: market.status,
+            });
+          }
+          if (!seen.has(market.shortCode)) {
+            seen.add(market.shortCode);
+            buttons.push([
+              {
+                text: `💸 Cash Out ${market.shortCode}`,
+                callbackData: encodeCallbackData({
+                  type: "position",
+                  shortCode: market.shortCode,
+                  action: "CASHOUT",
+                }),
+              },
+              {
+                text: `🏆 Claim USDC ${market.shortCode}`,
+                callbackData: encodeCallbackData({
+                  type: "claim",
+                  shortCode: market.shortCode,
+                  asset: "USDC",
+                }),
+              },
+              {
+                text: `🏆 Claim SOL ${market.shortCode}`,
+                callbackData: encodeCallbackData({
+                  type: "claim",
+                  shortCode: market.shortCode,
+                  asset: "SOL",
+                }),
+              },
+            ]);
+          }
         }
+
+        for (const aggregate of aggregates.values()) {
+          const line: PortfolioPositionLine = {
+            shortCode: aggregate.shortCode,
+            side: aggregate.side,
+            shares: aggregate.shares,
+            status: aggregate.status,
+          };
+          if (
+            aggregate.status === "RESOLVED" ||
+            aggregate.status === "REFUNDED"
+          ) {
+            closedPositions.push(line);
+          } else {
+            openPositions.push(line);
+          }
+        }
+      } catch {
+        // Keep the honest balances-only / empty-positions view.
       }
-      if (lines.length === 0) {
-        return {
-          text: `No open positions yet.\n\n<i>${BETA_DISCLOSURE}</i>`,
-          buttons,
-        };
-      }
-      return {
-        text: `<b>Your positions</b>\n${lines.join("\n")}\n\n<i>${BETA_DISCLOSURE}</i>`,
-        buttons,
-      };
-    } catch {
-      return { text: "Your positions are unavailable right now.", buttons };
     }
+
+    return {
+      input: { balances, solUsdE6, openPositions, closedPositions },
+      buttons,
+    };
+  }
+
+  async function loadPortfolioSummary(
+    user: { id: string; walletPubkey?: string | null },
+  ): Promise<{ text: string; buttons: CardButton[][] }> {
+    const data = await loadPortfolioData(user);
+    return {
+      text: formatPortfolioText(data.input),
+      buttons: data.buttons,
+    };
   }
 
   async function loadClaimSummary(
@@ -1561,7 +2413,12 @@ export function createTelegramBot(
       await sendDm(ctx, "Open a private chat with me to manage your wallet.");
       return;
     }
-    await sendWalletPanel(ctx);
+    const from = ctx.from;
+    if (!from) return;
+    clearImportPrompt(from.id);
+    const wallet = await resolveBoundWalletPubkey(from.id);
+    if (wallet) await sendWalletHome(ctx, wallet);
+    else await sendNoWalletTray(ctx);
   }
 
   async function handleStartCommand(ctx: Context): Promise<void> {
@@ -1569,7 +2426,13 @@ export function createTelegramBot(
       await sendDm(ctx, "Open a private chat with me to manage your wallet.");
       return;
     }
-    await sendWalletPanel(ctx);
+    // `/start` always resets the DM state machine.
+    clearImportPrompt();
+    const from = ctx.from;
+    if (!from) return;
+    const wallet = await resolveBoundWalletPubkey(from.id);
+    if (wallet) await sendWalletHome(ctx, wallet);
+    else await sendNoWalletTray(ctx);
   }
 
   function isAuthorizedOperator(ctx: Context): boolean {
@@ -1641,6 +2504,8 @@ export function createTelegramBot(
     let adminFeeUnlocked = false;
     let lpDepositedUsdcE6 = 0n;
     let statusNote = "";
+    let cohostUserId: string | null = null;
+    let cohostWallet: string | null = null;
 
     if (wantsCohost) {
       // Parse the optional Co-Host tranche (default $1 under dev caps / $25).
@@ -1710,6 +2575,8 @@ export function createTelegramBot(
           joinTier = "CO_HOST";
           adminFeeUnlocked = true;
           lpDepositedUsdcE6 = amountUsdcE6;
+          cohostUserId = user.id;
+          cohostWallet = user.walletPubkey ?? null;
         } else {
           // Fail closed: do not grant Co-Host/admin-fee unlock without a deposit.
           joinTier = "MIRROR";
@@ -1738,30 +2605,35 @@ export function createTelegramBot(
       (existing?.lpDepositedUsdcE6 ?? 0n) + lpDepositedUsdcE6;
 
     // Persist the syndication target first, then post the card and store its id.
+    const adminFields =
+      wantsCohost && joinTier === "CO_HOST"
+        ? { adminUserId: cohostUserId, adminWallet: cohostWallet }
+        : {};
     await upsertSyndication(ctx, market, {
       joinTier: effectiveTier,
       adminFeeUnlocked: effectiveAdminUnlocked,
       lpDepositedUsdcE6: effectiveLpDeposited,
+      ...adminFields,
     });
-    const chatCount = await countSyndications(market.marketPda);
-    const model = toCardModel(market, chatCount);
+    const model = await buildCardModelForChat(market, ctx.chat.id);
     const sent = await sendCard(ctx, model);
     if (sent) {
       await upsertSyndication(ctx, market, {
         joinTier: effectiveTier,
         adminFeeUnlocked: effectiveAdminUnlocked,
         lpDepositedUsdcE6: effectiveLpDeposited,
+        ...adminFields,
         cardMessageId: String(sent.messageId),
         renderedBps: sent.renderedBps,
       });
     }
-    await ctx.reply(
-      statusNote.length > 0
-        ? statusNote
-        : effectiveTier === "CO_HOST"
-          ? `Joined ${market.shortCode} as a Co-Host.`
-          : `Joined ${market.shortCode} as a mirror.`,
-    );
+    // P2.5-B2: no separate mirror chatter below the card. Keep error/honest
+    // Co-Host receipts only.
+    if (statusNote.length > 0) {
+      await ctx.reply(statusNote);
+    } else if (effectiveTier === "CO_HOST") {
+      await ctx.reply(`Joined ${market.shortCode} as a Co-Host.`);
+    }
   }
 
   async function handleWithdrawCommand(
@@ -1853,7 +2725,7 @@ export function createTelegramBot(
       await ctx.reply("Open /wallet in DM to create or import a wallet first.");
       return;
     }
-    const summary = await loadPortfolioSummary(user.id);
+    const summary = await loadPortfolioSummary(user);
     const keyboard =
       summary.buttons.length > 0
         ? toInlineKeyboard(summary.buttons)
@@ -1992,6 +2864,9 @@ export function createTelegramBot(
       return;
     }
     if (ctx.chat?.type !== "private") return;
+    // Dispatch persistent reply-tray taps BEFORE key parsing so tray taps are
+    // never deleted/parsed as key material.
+    if (await handleDmTrayTap(ctx, text)) return;
     await handleImportText(ctx, text);
   });
   bot.on("message:document", handleImportDocument);

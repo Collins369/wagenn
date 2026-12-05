@@ -21,7 +21,7 @@
  *
  * Strictly $0 / offline.
  */
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { Keypair } from "@solana/web3.js";
 import bs58 from "bs58";
@@ -211,6 +211,7 @@ interface TelegramHarness {
   calls: ApiCall[];
   setEphemeralFailure: (fail: boolean) => void;
   setSendMessageFailure: (chatId: number | null) => void;
+  setMethodFailure: (method: string, error: unknown) => void;
   schedule: Array<{ delayMs: number; fn: () => void }>;
 }
 
@@ -267,6 +268,7 @@ function makeHarness(
   const schedule: Array<{ delayMs: number; fn: () => void }> = [];
   let failEphemeral = false;
   let sendMessageFailureChatId: number | null = null;
+  let methodFailure: { method: string; error: unknown } | null = null;
 
   const config = telegramConfig(configOverrides);
   const created = (createTelegramBot as unknown as (
@@ -300,6 +302,9 @@ function makeHarness(
         payload: Record<string, unknown>,
       ) => {
         calls.push({ method, payload });
+        if (methodFailure && method === methodFailure.method) {
+          throw methodFailure.error;
+        }
         if (
           method === "sendMessage" &&
           sendMessageFailureChatId !== null &&
@@ -343,6 +348,9 @@ function makeHarness(
     },
     setSendMessageFailure: (chatId: number | null) => {
       sendMessageFailureChatId = chatId;
+    },
+    setMethodFailure: (method: string, error: unknown) => {
+      methodFailure = { method, error };
     },
     schedule,
   };
@@ -393,7 +401,13 @@ function documentUpdate(fileName: string, fromId = 700) {
   };
 }
 
-function callbackUpdate(data: string, chatId: number, fromId = 700, isGroup = false) {
+function callbackUpdate(
+  data: string,
+  chatId: number,
+  fromId = 700,
+  isGroup = false,
+  messageId = 12,
+) {
   return {
     update_id: 3,
     callback_query: {
@@ -402,7 +416,7 @@ function callbackUpdate(data: string, chatId: number, fromId = 700, isGroup = fa
       chat_instance: "ci",
       data,
       message: {
-        message_id: 12,
+        message_id: messageId,
         date: 1_900_000_000,
         chat: { id: chatId, type: isGroup ? "supergroup" : "private" },
         text: "card",
@@ -449,6 +463,7 @@ function makeTelegramDb(selectSequence: unknown[][] = []) {
       builder.where = chain;
       builder.limit = chain;
       builder.orderBy = chain;
+      builder.innerJoin = chain;
       builder.then = (
         onFulfilled?: (value: unknown) => unknown,
         onRejected?: (reason: unknown) => unknown,
@@ -468,6 +483,86 @@ function makeTelegramDb(selectSequence: unknown[][] = []) {
     },
   };
   return { db, inserts, conflicts };
+}
+
+const WALLET_PUBKEY =
+  "WalletPubkey11111111111111111111111111111111";
+
+function walletUserRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "user-1",
+    tgId: 700n,
+    discordId: null,
+    walletPubkey: WALLET_PUBKEY,
+    encSecretKeyB64: "SENTINEL_ENC",
+    encIvB64: "SENTINEL_IV",
+    encAuthTagB64: "SENTINEL_TAG",
+    username: "alice",
+    maxTxUsdcE6: 25_000_000n,
+    defaultAsset: "USDC",
+    ...overrides,
+  };
+}
+
+/** Drizzle-like fake whose reads always return the configured user (or []). */
+function makeWalletDb(user: Record<string, unknown> | null) {
+  const updates: Array<Record<string, unknown>> = [];
+  const deletes: unknown[] = [];
+  const db: Record<string, unknown> = {
+    select: () => {
+      const rows = user ? [user] : [];
+      const builder: Record<string, unknown> = {};
+      const chain = () => builder;
+      builder.from = chain;
+      builder.where = chain;
+      builder.limit = chain;
+      builder.orderBy = chain;
+      builder.innerJoin = chain;
+      builder.then = (
+        onFulfilled?: (value: unknown) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve(rows).then(onFulfilled, onRejected);
+      return builder;
+    },
+    insert: () => {
+      const builder: Record<string, unknown> = {};
+      builder.values = () => builder;
+      builder.onConflictDoUpdate = () => builder;
+      builder.returning = () => Promise.resolve([]);
+      builder.then = (
+        onFulfilled?: (value: unknown) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve([]).then(onFulfilled, onRejected);
+      return builder;
+    },
+    update: () => {
+      const builder: Record<string, unknown> = {};
+      builder.set = (values: Record<string, unknown>) => {
+        updates.push(values);
+        return builder;
+      };
+      builder.where = () => builder;
+      builder.returning = () => Promise.resolve([]);
+      builder.then = (
+        onFulfilled?: (value: unknown) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve([]).then(onFulfilled, onRejected);
+      return builder;
+    },
+    delete: () => {
+      const builder: Record<string, unknown> = {};
+      builder.where = () => {
+        deletes.push("delete");
+        return builder;
+      };
+      builder.then = (
+        onFulfilled?: (value: unknown) => unknown,
+        onRejected?: (reason: unknown) => unknown,
+      ) => Promise.resolve([]).then(onFulfilled, onRejected);
+      return builder;
+    },
+  };
+  return { db, updates, deletes };
 }
 
 function marketLookup() {
@@ -754,7 +849,9 @@ describe("H1 — /join card render + card_message_id persistence", () => {
     expect(Array.isArray(markup.inline_keyboard)).toBe(true);
     const flat = markup.inline_keyboard.flat();
     expect(flat.some((button) => /YES/i.test(button.text))).toBe(true);
-    expect(flat.some((button) => /Asset/i.test(button.text))).toBe(true);
+    expect(flat.some((button) => /Portfolio/i.test(button.text))).toBe(true);
+    expect(flat.some((button) => /Refresh/i.test(button.text))).toBe(true);
+    expect(flat.some((button) => /Asset/i.test(button.text))).toBe(false);
 
     const persisted = inserts.find(
       (values) => values.cardMessageId === "1000",
@@ -762,6 +859,14 @@ describe("H1 — /join card render + card_message_id persistence", () => {
     expect(persisted).toBeDefined();
     expect(persisted!.isDirty).toBe(false);
     expect(persisted!.joinTier).toBe("MIRROR");
+
+    // P2.5-B2: mirror join must not add redundant "Joined ... as a mirror."
+    const chatter = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        /Joined .* as a mirror/i.test(String(entry.payload.text ?? "")),
+    );
+    expect(chatter).toEqual([]);
   });
 
   test("/join <code> cohost persists CO_HOST", async () => {
@@ -824,7 +929,7 @@ describe("H3 — SOL quick-bet and quote asset switch", () => {
     };
     const switchButton = markup.inline_keyboard
       .flat()
-      .find((button) => /Switch SOL\/USDC/i.test(button.text));
+      .find((button) => /Switch to USDC/i.test(button.text));
     expect(switchButton).toBeDefined();
     expect(switchButton!.callback_data).toMatch(/^t:/);
     const nonce = switchButton!.callback_data.slice(2);
@@ -1759,5 +1864,1070 @@ describe("Fix 3 — WS freshness-aware quoting", () => {
     // ($1.00 + $0.30) * 1.03 / $65 = 20_600_000 lamports
     expect(entry!.binding.amountRaw).toBeGreaterThanOrEqual(20_600_000n);
     expect(entry!.binding.amountRaw).toBeLessThanOrEqual(30_000_000n);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2.5 — DM state machine (5 states)
+// ---------------------------------------------------------------------------
+
+function replyKeyboardOf(call: ApiCall): {
+  keyboard: Array<Array<{ text: string }>>;
+  is_persistent?: boolean;
+  resize_keyboard?: boolean;
+  input_field_placeholder?: string;
+} | null {
+  const markup = call.payload.reply_markup as
+    | {
+        keyboard?: Array<Array<{ text: string }>>;
+        is_persistent?: boolean;
+        resize_keyboard?: boolean;
+        input_field_placeholder?: string;
+      }
+    | undefined;
+  if (!markup?.keyboard) return null;
+  return markup as never;
+}
+
+function lastReplyTray(harness: TelegramHarness) {
+  const trays = harness.calls.filter(
+    (entry) =>
+      entry.method === "sendMessage" &&
+      replyKeyboardOf(entry) !== null,
+  );
+  return trays.at(-1);
+}
+
+function trayLabels(call: ApiCall | undefined): string[] {
+  if (!call) return [];
+  const markup = replyKeyboardOf(call);
+  if (!markup) return [];
+  return markup.keyboard.flat().map((button) => button.text);
+}
+
+describe("P2.5 — NO_WALLET state", () => {
+  test("/start and /wallet unbound show only Generate + Import", async () => {
+    const { db } = makeWalletDb(null);
+    const harness = makeHarness({ db });
+    await harness.bot.init();
+
+    for (const command of ["/start", "/wallet"]) {
+      await harness.bot.handleUpdate(privateMessageUpdate(command));
+      const tray = lastReplyTray(harness);
+      expect(tray).toBeDefined();
+      const markup = replyKeyboardOf(tray!)!;
+      expect(markup.is_persistent).toBe(true);
+      expect(markup.resize_keyboard).toBe(true);
+      expect(trayLabels(tray!)).toEqual(["⚡ Generate New", "🔑 Import Key"]);
+      for (const forbidden of [
+        "🔑 Export Key",
+        "🗑 Delete",
+        "📤 Withdraw",
+        "📊 Portfolio",
+      ]) {
+        expect(trayLabels(tray!)).not.toContain(forbidden);
+      }
+    }
+  });
+});
+
+describe("P2.5 — IMPORT_PROMPT state", () => {
+  test("Import Key arms prompt with Cancel tray + placeholder, Cancel restores NO_WALLET", async () => {
+    const provisioned: unknown[] = [];
+    const { db } = makeWalletDb(null);
+    const harness = makeHarness({
+      db,
+      provisionWallet: async (params: unknown) => {
+        provisioned.push(params);
+        return { publicKey: WALLET_PUBKEY };
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/start"));
+
+    await harness.bot.handleUpdate(privateMessageUpdate("🔑 Import Key"));
+    const prompt = lastReplyTray(harness)!;
+    const markup = replyKeyboardOf(prompt)!;
+    expect(trayLabels(prompt)).toEqual(["← Cancel"]);
+    expect(markup.is_persistent).toBe(true);
+    expect(markup.resize_keyboard).toBe(true);
+    expect(markup.input_field_placeholder).toContain("Paste");
+
+    await harness.bot.handleUpdate(privateMessageUpdate("← Cancel"));
+    expect(trayLabels(lastReplyTray(harness)!)).toEqual([
+      "⚡ Generate New",
+      "🔑 Import Key",
+    ]);
+
+    // Ordinary DM text after Cancel must not be deleted/imported.
+    const beforeDeletes = harness.calls.filter(
+      (entry) => entry.method === "deleteMessage",
+    ).length;
+    await harness.bot.handleUpdate(
+      privateMessageUpdate("ordinary message after cancel"),
+    );
+    expect(
+      harness.calls.filter((entry) => entry.method === "deleteMessage").length,
+    ).toBe(beforeDeletes);
+    expect(provisioned).toEqual([]);
+  });
+
+  test("import prompt TTL expires and stops treating text as key material", async () => {
+    const clock = { value: 1_900_000_000_000 };
+    const provisioned: unknown[] = [];
+    const harness = makeHarness({
+      db: makeWalletDb(null).db,
+      now: () => clock.value,
+      provisionWallet: async (params: unknown) => {
+        provisioned.push(params);
+        return { publicKey: WALLET_PUBKEY };
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/start"));
+    await harness.bot.handleUpdate(privateMessageUpdate("🔑 Import Key"));
+
+    clock.value += 300_001;
+    await harness.bot.handleUpdate(privateMessageUpdate("not a key"));
+    expect(provisioned).toEqual([]);
+    expect(
+      harness.calls.filter((entry) => entry.method === "deleteMessage"),
+    ).toEqual([]);
+  });
+});
+
+describe("P2.5 — WALLET_HOME state", () => {
+  test("/wallet bound sends persistent 3x2 tray then a separate copy_text Wallet Card", async () => {
+    const { db } = makeWalletDb(walletUserRow());
+    const harness = makeHarness({ db });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/wallet"));
+
+    const banner = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("✅ Wallet ready."),
+    );
+    expect(banner).toBeDefined();
+    const markup = replyKeyboardOf(banner!)!;
+    expect(markup.is_persistent).toBe(true);
+    expect(markup.resize_keyboard).toBe(true);
+    expect(markup.keyboard.length).toBe(3);
+    expect(markup.keyboard.every((row) => row.length === 2)).toBe(true);
+    const labels = trayLabels(banner!);
+    for (const expected of [
+      "💼 Wallet",
+      "📊 Portfolio",
+      "📤 Withdraw",
+      "⚙️ Cap",
+      "🔑 Export Key",
+      "🗑 Delete",
+    ]) {
+      expect(labels).toContain(expected);
+    }
+    expect(labels).not.toContain("⚡ Generate New");
+    expect(labels).not.toContain("🔑 Import Key");
+
+    const card = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Wallet Card"),
+    );
+    expect(card).toBeDefined();
+    const inline = (
+      card!.payload.reply_markup as {
+        inline_keyboard: Array<
+          Array<{ text: string; copy_text?: { text: string }; callback_data?: string }>
+        >;
+      }
+    ).inline_keyboard.flat();
+    const copyButton = inline.find((button) =>
+      button.text.includes("Copy Address"),
+    );
+    expect(copyButton).toBeDefined();
+    expect(copyButton!.copy_text?.text).toBe(WALLET_PUBKEY);
+    expect(copyButton!.callback_data).toBeUndefined();
+  });
+
+  test("Generate transition lands on the same WALLET_HOME tray", async () => {
+    const harness = makeHarness({
+      db: makeWalletDb(null).db,
+      provisionWallet: async () => ({ publicKey: WALLET_PUBKEY }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/start"));
+    await harness.bot.handleUpdate(privateMessageUpdate("⚡ Generate New"));
+    expect(trayLabels(lastReplyTray(harness)!)).toContain("💼 Wallet");
+  });
+
+  test("Import transition lands on the same WALLET_HOME tray", async () => {
+    const harness = makeHarness({
+      db: makeWalletDb(null).db,
+      provisionWallet: async () => ({ publicKey: WALLET_PUBKEY }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/start"));
+    await harness.bot.handleUpdate(privateMessageUpdate("🔑 Import Key"));
+    await harness.bot.handleUpdate(privateMessageUpdate("[1,2,3]"));
+    expect(trayLabels(lastReplyTray(harness)!)).toContain("💼 Wallet");
+  });
+});
+
+describe("P2.5 — EXPORT_CONFIRM state", () => {
+  test("warning → reveal (spoiler, stripped buttons, 30s delete, Delete Now)", async () => {
+    const logs: string[] = [];
+    const logger = {
+      trace: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      debug: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      info: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      warn: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      error: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      fatal: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+    };
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      logger,
+      loadKeyExport: async () => ({ text: "SYNTHETICKEY123" }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("🔑 Export Key"));
+
+    const warning = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Export Warning"),
+    );
+    expect(warning).toBeDefined();
+    const warningButtons = (
+      warning!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    ).inline_keyboard.flat();
+    expect(warningButtons.map((b) => b.text)).toEqual([
+      "✅ Reveal Key (30s)",
+      "← Cancel",
+    ]);
+
+    await harness.bot.handleUpdate(callbackUpdate("x:exp", 700, 700, false, 12));
+    const strip = harness.calls.find(
+      (entry) => entry.method === "editMessageReplyMarkup",
+    );
+    expect(strip).toBeDefined();
+    expect(
+      (strip!.payload.reply_markup as { inline_keyboard: unknown[] })
+        .inline_keyboard,
+    ).toEqual([]);
+
+    const spoiler = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("<tg-spoiler>"),
+    );
+    expect(spoiler).toBeDefined();
+    expect(String(spoiler!.payload.text)).toContain(
+      "<tg-spoiler>SYNTHETICKEY123</tg-spoiler>",
+    );
+    expect(String(spoiler!.payload.text)).not.toContain("<code>");
+    const spoilerButtons = (
+      spoiler!.payload.reply_markup as {
+        inline_keyboard: Array<
+          Array<{
+            text: string;
+            callback_data?: string;
+            style?: string;
+            copy_text?: { text: string };
+          }>
+        >;
+      }
+    ).inline_keyboard.flat();
+    expect(spoilerButtons[0]).toMatchObject({
+      text: "📋 Copy Private Key",
+      style: "primary",
+      copy_text: { text: "SYNTHETICKEY123" },
+    });
+    expect(spoilerButtons[1]).toMatchObject({
+      text: "🗑 Delete Now",
+      style: "danger",
+      callback_data: "x:delnow",
+    });
+    expect(harness.schedule.some((entry) => entry.delayMs === 30_000)).toBe(
+      true,
+    );
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:delnow", 700, 700, false, 1_000),
+    );
+    const deleteNow = harness.calls.filter(
+      (entry) => entry.method === "deleteMessage",
+    );
+    expect(
+      deleteNow.some((entry) => entry.payload.message_id === 1_000),
+    ).toBe(true);
+    expect(logs.join("\n")).not.toContain("SYNTHETICKEY123");
+  });
+});
+
+describe("P2.5 — DELETE_CONFIRM state", () => {
+  test("shows live balances, confirms delete, and returns to NO_WALLET", async () => {
+    const logs: string[] = [];
+    const logger = {
+      trace: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      debug: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      info: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      warn: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      error: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      fatal: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+    };
+    const calls: Array<Record<string, unknown>> = [];
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      logger,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+      deleteWallet: async (request: Record<string, unknown>) => {
+        calls.push(request);
+        return {
+          outcome: "DELETED",
+          userId: "user-1",
+          hadTrades: false,
+          hadLpPositions: false,
+          previousWalletPubkey: WALLET_PUBKEY,
+        };
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("🗑 Delete"));
+
+    const warning = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Delete Wallet"),
+    );
+    expect(warning).toBeDefined();
+    const text = String(warning!.payload.text);
+    expect(text).toContain("USDC 2.5");
+    expect(text).toContain("SOL 0.03");
+    const buttons = (
+      warning!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    ).inline_keyboard.flat();
+    expect(buttons.map((b) => b.text)).toEqual([
+      "🔑 Export First",
+      "⚠️ Confirm Delete",
+      "← Cancel",
+    ]);
+    const confirm = buttons.find((b) => b.text.includes("Confirm Delete"))!;
+    expect(confirm.callback_data).toMatch(/^x:del:/);
+    const nonce = confirm.callback_data.slice("x:del:".length);
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(`x:del:${nonce}`, 700, 700, false, 12),
+    );
+
+    expect(calls.length).toBe(1);
+    expect(calls[0]).toMatchObject({
+      platformUserId: "700",
+      expectedWalletPubkey: WALLET_PUBKEY,
+    });
+    const strip = harness.calls.find(
+      (entry) => entry.method === "editMessageReplyMarkup",
+    );
+    expect(strip).toBeDefined();
+    expect(
+      (strip!.payload.reply_markup as { inline_keyboard: unknown[] })
+        .inline_keyboard,
+    ).toEqual([]);
+    expect(trayLabels(lastReplyTray(harness)!)).toEqual([
+      "⚡ Generate New",
+      "🔑 Import Key",
+    ]);
+    expect(logs.join("\n")).not.toContain("SENTINEL");
+  });
+});
+
+describe("P2.5 — stale-state guards", () => {
+  test("WALLET_HOME tray buttons on an unbound account route to NO_WALLET", async () => {
+    let deleteCalls = 0;
+    let exportCalls = 0;
+    const harness = makeHarness({
+      db: makeWalletDb(null).db,
+      deleteWallet: async () => {
+        deleteCalls += 1;
+        return {
+          outcome: "DELETED",
+          userId: "x",
+          hadTrades: false,
+          hadLpPositions: false,
+          previousWalletPubkey: null,
+        };
+      },
+      loadKeyExport: async () => {
+        exportCalls += 1;
+        return { text: "NOPE" };
+      },
+    });
+    await harness.bot.init();
+
+    for (const label of [
+      "💼 Wallet",
+      "📊 Portfolio",
+      "📤 Withdraw",
+      "⚙️ Cap",
+      "🔑 Export Key",
+      "🗑 Delete",
+    ]) {
+      await harness.bot.handleUpdate(privateMessageUpdate(label));
+      expect(trayLabels(lastReplyTray(harness)!)).toEqual([
+        "⚡ Generate New",
+        "🔑 Import Key",
+      ]);
+    }
+    expect(deleteCalls).toBe(0);
+    expect(exportCalls).toBe(0);
+    expect(
+      harness.calls.some((entry) =>
+        /Export Warning|Delete Wallet/.test(String(entry.payload.text ?? "")),
+      ),
+    ).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2.5 — ephemeral quote card (2 rows, bounded labels)
+// ---------------------------------------------------------------------------
+
+describe("P2.5 — ephemeral quote card layout", () => {
+  for (const asset of ["USDC", "SOL"] as const) {
+    test(`${asset}: 2 rows, <=2 buttons/row, switch label <=20 chars`, async () => {
+      const harness = makeHarness({ db: {} });
+      await harness.bot.init();
+      const data = encodeCallbackData({
+        type: "bet",
+        shortCode: "WGN-AB12",
+        side: "YES",
+        asset,
+        amountUsdcE6: 2_000_000n,
+        amountLamports: 20_000_000n,
+      });
+      await harness.bot.handleUpdate(
+        callbackUpdate(data, -1_000, 700, true),
+      );
+
+      const confirm = harness.calls.find(
+        (entry) =>
+          entry.method === "sendMessage" &&
+          entry.payload.ephemeral_message_parameters != null &&
+          String(entry.payload.text ?? "").includes("Confirm wager"),
+      );
+      expect(confirm).toBeDefined();
+      const rows = (
+        confirm!.payload.reply_markup as {
+          inline_keyboard: Array<Array<{ text: string }>>;
+        }
+      ).inline_keyboard;
+      expect(rows.length).toBe(2);
+      expect(rows.every((row) => row.length <= 2)).toBe(true);
+      expect(rows[0]!.map((b) => b.text)).toEqual(["✅ Confirm", "❌ Cancel"]);
+      const switchLabel = rows[1]![0]!.text;
+      expect(switchLabel).toBe(
+        asset === "USDC" ? "🔁 Switch to SOL" : "🔁 Switch to USDC",
+      );
+      expect(Array.from(switchLabel).length).toBeLessThanOrEqual(20);
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P2.5-B3 — export zero-leak across stdout/stderr/logger/payloads
+// ---------------------------------------------------------------------------
+
+describe("P2.5-B3 — export zero-leak", () => {
+  test("spoiler export never leaks the key into stdout/stderr/logger", async () => {
+    const logs: string[] = [];
+    const logger = {
+      trace: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      debug: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      info: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      warn: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      error: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+      fatal: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+    };
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      logger,
+      loadKeyExport: async () => ({ text: "SYNTHETICKEY123" }),
+    });
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const logSpy = spyOn(console, "log").mockImplementation((...a: unknown[]) => {
+      stdout.push(a.map(String).join(" "));
+    });
+    const errSpy = spyOn(console, "error").mockImplementation((...a: unknown[]) => {
+      stderr.push(a.map(String).join(" "));
+    });
+    try {
+      await harness.bot.init();
+      await harness.bot.handleUpdate(privateMessageUpdate("🔑 Export Key"));
+      await harness.bot.handleUpdate(
+        callbackUpdate("x:exp", 700, 700, false, 12),
+      );
+
+      const spoiler = harness.calls.find(
+        (entry) =>
+          entry.method === "sendMessage" &&
+          String(entry.payload.text ?? "").includes("<tg-spoiler>"),
+      );
+      expect(spoiler).toBeDefined();
+      const text = String(spoiler!.payload.text);
+      expect(text).toContain("<tg-spoiler>SYNTHETICKEY123</tg-spoiler>");
+      expect(text).not.toContain("<code>");
+      expect(text.match(/<tg-spoiler>/g)?.length).toBe(1);
+
+      const buttons = (
+        spoiler!.payload.reply_markup as {
+          inline_keyboard: Array<
+            Array<{ text: string; copy_text?: { text: string } }>
+          >;
+        }
+      ).inline_keyboard.flat();
+      expect(buttons[0]!.copy_text?.text).toBe("SYNTHETICKEY123");
+
+      const combined = [...stdout, ...stderr, ...logs].join("\n");
+      expect(combined).not.toContain("SYNTHETICKEY123");
+      expect(harness.schedule.some((entry) => entry.delayMs === 30_000)).toBe(
+        true,
+      );
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P2.5-B3 — shared portfolio text (DM + Group ephemeral zero-leak)
+// ---------------------------------------------------------------------------
+
+describe("P2.5-B3 — shared portfolio text", () => {
+  test("DM /portfolio uses formatPortfolioText", async () => {
+    const harness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], []]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+      getSolUsdE6: async () => 200_000_000n,
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+
+    const message = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("💼 Assets:"),
+    );
+    expect(message).toBeDefined();
+    const text = String(message!.payload.text);
+    expect(text).toContain("💼 Assets: $2.50 USDC · 0.03 SOL (~$8.50 total)");
+    expect(text).toContain("<b>Open (0):</b> None");
+    expect(text).toContain("<b>Closed (0):</b> None");
+    expect(text).not.toContain("Beta · PREDICT");
+    expect(text).not.toContain("unaudited");
+  });
+
+  test("Group 📊 Portfolio is ephemeral with Bot API 10.3 params", async () => {
+    const harness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], []]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+      getSolUsdE6: async () => 200_000_000n,
+    });
+    await harness.bot.init();
+    const data = encodeCallbackData({
+      type: "portfolio",
+      shortCode: "WGN-AB12",
+    });
+    await harness.bot.handleUpdate(
+      callbackUpdate(data, -1_000, 700, true),
+    );
+
+    const ephemeral = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null,
+    );
+    expect(ephemeral).toBeDefined();
+    expect(ephemeral!.payload.chat_id).toBe(-1_000);
+    expect(ephemeral!.payload.ephemeral_message_parameters).toMatchObject({
+      receiver_user_id: 700,
+      callback_query_id: "cb-1",
+      replace_callback_query_message: false,
+    });
+    expect(String(ephemeral!.payload.text)).toContain("💼 Assets:");
+  });
+
+  test("Group portfolio zero-leak fallback never posts balances publicly", async () => {
+    const harness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], []]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+      getSolUsdE6: async () => 200_000_000n,
+    });
+    harness.setEphemeralFailure(true);
+    await harness.bot.init();
+    const data = encodeCallbackData({
+      type: "portfolio",
+      shortCode: "WGN-AB12",
+    });
+    await harness.bot.handleUpdate(
+      callbackUpdate(data, -1_000, 700, true),
+    );
+
+    const publicLeak = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.chat_id === -1_000 &&
+        entry.payload.ephemeral_message_parameters == null &&
+        /Assets:|Open \(|Closed \(/.test(String(entry.payload.text ?? "")),
+    );
+    expect(publicLeak).toEqual([]);
+    const alerts = harness.calls.filter(
+      (entry) => entry.method === "answerCallbackQuery",
+    );
+    const dms = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" && entry.payload.chat_id === 700,
+    );
+    expect(alerts.length + dms.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P2.5-B4 — immediate Refresh, message-not-modified, 3s debounce
+// ---------------------------------------------------------------------------
+
+describe("P2.5-B4 — immediate group refresh", () => {
+  test("r:<CODE> refreshes market state + card immediately", async () => {
+    let stateCalls = 0;
+    const cardCalls: Array<Record<string, unknown>> = [];
+    const harness = makeHarness({
+      db: {},
+      loadMarketByCode: async () => marketLookup(),
+      refreshMarketState: async () => {
+        stateCalls += 1;
+        return null;
+      },
+      refreshCardNow: async (request: Record<string, unknown>) => {
+        cardCalls.push(request);
+        return true;
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("r:WGN-AB12", -1_000, 700, true),
+    );
+
+    expect(stateCalls).toBe(1);
+    expect(cardCalls.length).toBe(1);
+    expect(cardCalls[0]).toMatchObject({
+      chatId: "-1000",
+      messageId: 12,
+    });
+  });
+
+  test("ignores 400 message is not modified without failure alert", async () => {
+    const harness = makeHarness({
+      db: {},
+      loadMarketByCode: async () => marketLookup(),
+      refreshCardNow: async () => {
+        throw {
+          error_code: 400,
+          description: "Bad Request: message is not modified",
+        };
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("r:WGN-AB12", -1_000, 700, true),
+    );
+
+    const texts = harness.calls
+      .filter((entry) => entry.method === "answerCallbackQuery")
+      .map((entry) => String(entry.payload.text ?? ""));
+    expect(texts).toContain("Refreshing…");
+    expect(texts.join("\n")).not.toMatch(/Refresh failed/i);
+  });
+
+  test("enforces ~3s per-chat debounce on spam taps", async () => {
+    const clock = { value: 1_900_000_000_000 };
+    let cardCalls = 0;
+    const harness = makeHarness({
+      db: {},
+      now: () => clock.value,
+      loadMarketByCode: async () => marketLookup(),
+      refreshMarketState: async () => null,
+      refreshCardNow: async () => {
+        cardCalls += 1;
+        return true;
+      },
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      callbackUpdate("r:WGN-AB12", -1_000, 700, true),
+    );
+    clock.value += 1_000;
+    await harness.bot.handleUpdate(
+      callbackUpdate("r:WGN-AB12", -1_000, 700, true),
+    );
+    expect(cardCalls).toBe(1);
+
+    clock.value += 2_001; // 3,001ms after first tap
+    await harness.bot.handleUpdate(
+      callbackUpdate("r:WGN-AB12", -1_000, 700, true),
+    );
+    expect(cardCalls).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P2.5-B4 — Co-Host join re-renders with Co-host: @... and no Co-Host button
+// ---------------------------------------------------------------------------
+
+describe("P2.5-B4 — Co-Host join re-render", () => {
+  test("shows Co-host: @bob and hides the Co-Host button", async () => {
+    const { db, inserts } = makeTelegramDb([
+      [walletUserRow()],
+      [],
+      [{ username: "alice" }],
+      [{ count: 1 }],
+      [{ joinTier: "CO_HOST", adminUserId: "u-cohost" }],
+      [{ username: "bob" }],
+    ]);
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+      depositLiquidity: async () => ({ executed: true, signature: "sig123" }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12 cohost 2", -1_000, 700),
+    );
+
+    const card = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.chat_id === -1_000 &&
+        String(entry.payload.text ?? "").includes("Powered by Wagenn Markets"),
+    );
+    expect(card).toBeDefined();
+    expect(String(card!.payload.text)).toContain("Co-host: @bob");
+    const labels = (
+      card!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string }>>;
+      }
+    ).inline_keyboard.flat().map((button) => button.text);
+    expect(labels.some((label) => /Co-Host/i.test(label))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P2.5-B5 — group card silent pin (best-effort)
+// ---------------------------------------------------------------------------
+
+describe("P2.5-B5 — group card pin", () => {
+  test("/join silently pins the card", async () => {
+    const { db } = makeTelegramDb();
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12", -1_000, 700),
+    );
+
+    const pin = harness.calls.find(
+      (entry) => entry.method === "pinChatMessage",
+    );
+    expect(pin).toBeDefined();
+    expect(pin!.payload).toMatchObject({
+      chat_id: -1_000,
+      message_id: 1_000,
+      disable_notification: true,
+    });
+  });
+
+  test("missing can_pin_messages permission does not block card or persistence", async () => {
+    const { db, inserts } = makeTelegramDb();
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+    });
+    harness.setMethodFailure("pinChatMessage", {
+      error_code: 400,
+      description:
+        "Bad Request: not enough rights to manage pinned messages in the chat (can_pin_messages)",
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12", -1_000, 700),
+    );
+
+    expect(
+      harness.calls.some(
+        (entry) =>
+          entry.method === "sendMessage" &&
+          entry.payload.chat_id === -1_000 &&
+          String(entry.payload.text ?? "").includes("Powered by Wagenn"),
+      ),
+    ).toBe(true);
+    expect(
+      inserts.some((values) => values.cardMessageId === "1000"),
+    ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P2.5-B5 — ephemeral group Portfolio Cancel (/ x:ed:<nonce>)
+// ---------------------------------------------------------------------------
+
+function lastPortfolioEphemeral(harness: TelegramHarness): ApiCall | undefined {
+  return harness.calls
+    .filter(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null &&
+        String(entry.payload.text ?? "").includes("💼 Assets:"),
+    )
+    .at(-1);
+}
+
+function portfolioCancelNonce(call: ApiCall): string {
+  const rows = (
+    call.payload.reply_markup as {
+      inline_keyboard: Array<
+        Array<{ text: string; style?: string; callback_data?: string }>
+      >;
+    }
+  ).inline_keyboard;
+  expect(rows[0]!.map((button) => button.text)).toEqual(["❌ Cancel"]);
+  expect(rows[0]![0]!.style).toBe("danger");
+  expect(rows[0]![0]!.callback_data).toMatch(/^x:ed:/);
+  return rows[0]![0]!.callback_data!.slice("x:ed:".length);
+}
+
+describe("P2.5-B5 — group Portfolio Cancel", () => {
+  function portfolioHarness() {
+    const harness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], []]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+      getSolUsdE6: async () => 200_000_000n,
+    });
+    return harness;
+  }
+
+  test("p:<CODE> includes a danger Cancel button and same-user deletes ephemeral", async () => {
+    const harness = portfolioHarness();
+    await harness.bot.init();
+    const data = encodeCallbackData({
+      type: "portfolio",
+      shortCode: "WGN-AB12",
+    });
+    await harness.bot.handleUpdate(
+      callbackUpdate(data, -1_000, 700, true),
+    );
+    const ephemeral = lastPortfolioEphemeral(harness)!;
+    const nonce = portfolioCancelNonce(ephemeral);
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(`x:ed:${nonce}`, -1_000, 700, true, 12),
+    );
+
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteEphemeralMessage",
+    );
+    expect(deletes.length).toBe(1);
+    expect(deletes[0]!.payload).toMatchObject({
+      chat_id: -1_000,
+      receiver_user_id: 700,
+      ephemeral_message_id: 55_555,
+    });
+    expect(deletes[0]!.payload.ephemeral_message_id).not.toBe(0);
+    expect(
+      harness.calls.some(
+        (entry) =>
+          entry.method === "deleteMessage" &&
+          entry.payload.message_id === 0,
+      ),
+    ).toBe(false);
+  });
+
+  test("a different user cannot delete another user's ephemeral", async () => {
+    const harness = portfolioHarness();
+    await harness.bot.init();
+    const data = encodeCallbackData({
+      type: "portfolio",
+      shortCode: "WGN-AB12",
+    });
+    await harness.bot.handleUpdate(
+      callbackUpdate(data, -1_000, 700, true),
+    );
+    const ephemeral = lastPortfolioEphemeral(harness)!;
+    const nonce = portfolioCancelNonce(ephemeral);
+
+    await harness.bot.handleUpdate(
+      callbackUpdate(`x:ed:${nonce}`, -1_000, 701, true, 12),
+    );
+
+    expect(
+      harness.calls.filter(
+        (entry) => entry.method === "deleteEphemeralMessage",
+      ),
+    ).toEqual([]);
+    const alerts = harness.calls
+      .filter((entry) => entry.method === "answerCallbackQuery")
+      .map((entry) => String(entry.payload.text ?? ""));
+    expect(alerts.join("\n")).toMatch(/belongs to another user/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P2.5-B5 — no relayer-DM telemetry, no Beta/unaudited strings
+// ---------------------------------------------------------------------------
+
+describe("P2.5-B5 — relayer alert stays internal", () => {
+  test("startRelayerAlertLoop never sends a Telegram DM", async () => {
+    const source = await readRel("src/index.ts");
+    const start = source.indexOf("function startRelayerAlertLoop");
+    const end = source.indexOf("export interface StartedServer");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const fn = source.slice(start, end);
+    expect(fn).not.toContain(".sendMessage");
+    expect(fn).toContain("consoleLogger.warn");
+    expect(fn).not.toContain("Relayer balance");
+  });
+
+  test("no rendered DM view contains Relayer balance", async () => {
+    const logs: string[] = [];
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      loadKeyExport: async () => ({ text: "SYNTHETICKEY123" }),
+      loadWalletBalances: async () => ({
+        usdcE6: 1_000_000n,
+        lamports: 10_000_000n,
+      }),
+      logger: {
+        trace: () => {},
+        debug: () => {},
+        info: () => {},
+        warn: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
+        error: () => {},
+        fatal: () => {},
+      },
+    });
+    await harness.bot.init();
+    for (const text of [
+      "/start",
+      "/wallet",
+      "🔑 Export Key",
+      "🗑 Delete",
+    ]) {
+      await harness.bot.handleUpdate(privateMessageUpdate(text));
+    }
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:exp", 700, 700, false, 12),
+    );
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:cancel", 700, 700, false, 12),
+    );
+
+    const rendered = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(rendered).not.toMatch(/Relayer balance/i);
+  });
+});
+
+describe("P2.5-B5 — no Beta/unaudited strings in bots or rendered cards", () => {
+  test("static: src/bots/* contains zero Beta · PREDICT / unaudited", async () => {
+    for (const file of listTs("src/bots")) {
+      const source = await readRel(file);
+      expect(source).not.toContain("Beta · PREDICT");
+      expect(source).not.toContain("unaudited");
+    }
+  });
+
+  test("rendered DM/group cards contain zero Beta · PREDICT / unaudited", async () => {
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      loadMarketByCode: async () => marketLookup(),
+      loadKeyExport: async () => ({ text: "SYNTHETICKEY123" }),
+      loadWalletBalances: async () => ({
+        usdcE6: 1_000_000n,
+        lamports: 10_000_000n,
+      }),
+      getSolUsdE6: async () => 200_000_000n,
+    });
+    await harness.bot.init();
+    for (const text of [
+      "/start",
+      "/wallet",
+      "🔑 Export Key",
+      "🗑 Delete",
+    ]) {
+      await harness.bot.handleUpdate(privateMessageUpdate(text));
+    }
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:exp", 700, 700, false, 12),
+    );
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:cancel", 700, 700, false, 12),
+    );
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12", -1_000, 700),
+    );
+    await harness.bot.handleUpdate(
+      callbackUpdate(
+        encodeCallbackData({
+          type: "bet",
+          shortCode: "WGN-AB12",
+          side: "YES",
+          asset: "USDC",
+          amountUsdcE6: 2_000_000n,
+        }),
+        -1_000,
+        700,
+        true,
+      ),
+    );
+    await harness.bot.handleUpdate(
+      callbackUpdate(
+        encodeCallbackData({ type: "cohost", shortCode: "WGN-AB12" }),
+        -1_000,
+        700,
+        true,
+      ),
+    );
+
+    const rendered = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(rendered).not.toContain("Beta · PREDICT");
+    expect(rendered).not.toContain("unaudited");
   });
 });

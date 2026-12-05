@@ -10,7 +10,12 @@ import { desc, eq, inArray, sql } from "drizzle-orm";
 
 import type { Database } from "../db";
 import { groupSyndications, lpPositions, markets } from "../db/schema";
-import type { CardButton, CardStatus } from "../bots/cardRenderer";
+import {
+  resolveCreatorName,
+  resolveUsernameHandle,
+  type CardButton,
+  type CardStatus,
+} from "../bots/cardRenderer";
 import { getPoolState, priceBpsFromPoolState } from "../core/poolCache";
 
 // ---------------------------------------------------------------------------
@@ -198,6 +203,9 @@ export interface BroadcastTarget {
   readonly resolver?:
     | { readonly kind: "AUTO" }
     | { readonly kind: "ADMIN"; readonly handle: string };
+  readonly creatorName?: string | null;
+  readonly cohostName?: string | null;
+  readonly isCohosted?: boolean;
   readonly statusChanged?: boolean;
   readonly manualRefresh?: boolean;
 }
@@ -425,23 +433,39 @@ export interface TelegramCardApi {
     other?: {
       parse_mode?: string;
       reply_markup?: {
-        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+        inline_keyboard: TelegramInlineButton[][];
       };
     },
   ): Promise<unknown>;
 }
 
+/** One inline keyboard button; optional fields are only emitted when set. */
+export interface TelegramInlineButton {
+  readonly text: string;
+  readonly callback_data?: string;
+  readonly style?: "primary" | "success" | "danger";
+  readonly copy_text?: { readonly text: string };
+}
+
+function mapInlineButton(button: CardButton): TelegramInlineButton {
+  return {
+    text: button.text,
+    ...(button.callbackData !== undefined
+      ? { callback_data: button.callbackData }
+      : {}),
+    ...(button.style !== undefined ? { style: button.style } : {}),
+    ...(button.copyText !== undefined
+      ? { copy_text: { text: button.copyText.text } }
+      : {}),
+  };
+}
+
 function toInlineKeyboard(
   buttons?: CardButton[][],
-): { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } | undefined {
+): { inline_keyboard: TelegramInlineButton[][] } | undefined {
   if (!buttons || buttons.length === 0) return undefined;
   return {
-    inline_keyboard: buttons.map((row) =>
-      row.map((button) => ({
-        text: button.text,
-        callback_data: button.callbackData,
-      })),
-    ),
+    inline_keyboard: buttons.map((row) => row.map(mapInlineButton)),
   };
 }
 
@@ -500,6 +524,16 @@ export function createPostgresSyndicationRepository(
           expiryTs: markets.expiryTs,
           yesPriceBps: markets.yesPriceBps,
           winningSide: markets.winningSide,
+          creatorName: sql<
+            string | null
+          >`(select u.username from users u where u.id = ${markets.creatorUserId})`,
+          creatorTgId: sql<
+            string | null
+          >`(select u.tg_id::text from users u where u.id = ${markets.creatorUserId})`,
+          cohostName: sql<
+            string | null
+          >`(select u.username from users u where u.id = ${groupSyndications.adminUserId})`,
+          isCohosted: sql<boolean>`(${groupSyndications.joinTier} = 'CO_HOST' OR (${groupSyndications.joinTier} = 'ORIGIN' AND ${groupSyndications.adminUserId} IS NOT NULL))`,
         })
         .from(groupSyndications)
         .innerJoin(
@@ -570,6 +604,12 @@ export function createPostgresSyndicationRepository(
           presetAsset: "USDC",
           asset: "USDC",
           winningSide: row.winningSide ?? null,
+          creatorName: resolveCreatorName({
+            username: row.creatorName ?? null,
+            tgId: row.creatorTgId ?? null,
+          }),
+          cohostName: resolveUsernameHandle(row.cohostName ?? null),
+          isCohosted: row.isCohosted === true,
           devSafetyCaps: options.devSafetyCaps ?? true,
           resolver:
             row.marketType === "PRICE_PYTH"

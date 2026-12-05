@@ -43,6 +43,7 @@ import {
   ACCOUNT_SIZES,
   calculateRentReimbursementUsdcE6,
   checkRelayerBalance,
+  deleteOrUnbindUserWallet,
   executeUserWithdrawal,
   getDynamicRentLamports,
   getUserByPlatformIdentity,
@@ -62,6 +63,7 @@ import {
   createPostgresSyndicationRepository,
   createTelegramCardAdapter,
   type BroadcastTarget,
+  type CardEditAdapter,
   type TelegramCardApi,
 } from "./workers/cardBroadcaster";
 import {
@@ -152,6 +154,9 @@ function renderTargetCard(
     presetAsset: target.presetAsset ?? "USDC",
     asset: target.asset ?? "USDC",
     winningSide: target.winningSide ?? null,
+    creatorName: target.creatorName ?? "Wagenn",
+    cohostName: target.cohostName ?? null,
+    isCohosted: target.isCohosted ?? false,
   };
   const rendered = renderCard(model, target.platform);
   return { text: rendered.text, buttons: rendered.buttons };
@@ -410,12 +415,8 @@ async function hydratePoolCache(
 function startRelayerAlertLoop(params: {
   config: ReturnType<typeof getConfig>;
   connection: Connection;
-  bot: { api: TelegramBotApi } | null;
 }): ReturnType<typeof setInterval> | undefined {
-  const { config, connection, bot } = params;
-  if (!bot || !config.adminTgChatId) {
-    return undefined;
-  }
+  const { config, connection } = params;
   let relayerPubkey;
   try {
     const keypair = loadRelayerKeypair(config);
@@ -426,27 +427,18 @@ function startRelayerAlertLoop(params: {
   }
 
   const tick = (): void => {
-    void checkRelayerBalance(connection, relayerPubkey, async ({ lamports }) => {
+    void checkRelayerBalance(connection, relayerPubkey, ({ lamports }) => {
       const sol = Number(lamports) / 1_000_000_000;
-      try {
-        await bot.api.sendMessage(
-          config.adminTgChatId as string,
-          `⚠️ Relayer balance low: ${sol.toFixed(3)} SOL (below 0.25 SOL). Please top up.`,
-        );
-      } catch {
-        // Alerts are best-effort.
-      }
+      // Internal operational telemetry stays in stdout logs — NEVER a TG DM.
+      consoleLogger.warn?.(
+        `relayer balance low: ${sol.toFixed(3)} SOL (below 0.25 SOL)`,
+      );
     }).catch(() => undefined);
   };
   tick();
   const timer = setInterval(tick, 60_000);
   (timer as { unref?: () => void }).unref?.();
   return timer;
-}
-
-// Minimal structural type for the Telegram API methods used by the alert loop.
-interface TelegramBotApi {
-  sendMessage(chatId: string | number, text: string): Promise<unknown>;
 }
 
 export interface StartedServer {
@@ -519,11 +511,31 @@ export async function start(): Promise<StartedServer> {
 
   // 3) Telegram bot after the listener so freshness/refresh can be wired in.
   const client = createPmammClient(connection);
+  // The adapter is created right after the bot; the refresh closure uses it so
+  // `telegram.ts` never calls `editMessageText` itself.
+  let cardEditAdapter: CardEditAdapter | undefined;
   const telegram = config.TG_BOT_TOKEN
     ? createTelegramBot(config, {
         db,
         logger: consoleLogger,
         operatorUserIds: operatorResolution.operatorUserIds,
+        refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
+          if (!cardEditAdapter) throw new Error("card adapter not ready");
+          await cardEditAdapter.editCard(
+            {
+              marketPda,
+              platform: "TELEGRAM",
+              chatId,
+              cardMessageId: String(messageId),
+              lastRenderedBps: null,
+              lastActivityAt: Date.now(),
+              lastEditedAtMs: null,
+              isDirty: false,
+            },
+            rendered.text,
+            rendered.buttons,
+          );
+        },
         authorityOps: createTelegramAuthorityOps({ config, connection }),
         executeWager: createTelegramWagerExecutor({
           config,
@@ -643,6 +655,34 @@ export async function start(): Promise<StartedServer> {
           }
         },
         getSolUsdE6: () => deriveSolUsdE6(config),
+        loadWalletBalances: async (walletPubkey) => {
+          const owner = new PublicKey(walletPubkey);
+          const lamports = BigInt(
+            await connection.getBalance(owner, "confirmed"),
+          );
+          let usdcE6 = 0n;
+          try {
+            const ata = getAssociatedTokenAddressSync(
+              new PublicKey(MAINNET_USDC_MINT),
+              owner,
+            );
+            const balance = await connection.getTokenAccountBalance(ata);
+            usdcE6 = BigInt(balance.value.amount);
+          } catch {
+            usdcE6 = 0n; // Missing ATA == zero balance.
+          }
+          return { usdcE6, lamports };
+        },
+        deleteWallet: ({
+          platformUserId,
+          expectedWalletPubkey,
+          unbindIdentity,
+        }) =>
+          deleteOrUnbindUserWallet(
+            db,
+            { platform: "TELEGRAM", platformUserId },
+            { expectedWalletPubkey, unbindIdentity },
+          ),
         liveTradingEnabled: config.liveTradingEnabled,
         isMarketFresh: (marketPda) => listener.isMarketFresh(marketPda),
         refreshMarketState: async (marketPda) => {
@@ -661,13 +701,17 @@ export async function start(): Promise<StartedServer> {
       })
     : null;
 
+  if (telegram) {
+    cardEditAdapter = createTelegramCardAdapter(
+      telegram.bot.api as unknown as TelegramCardApi,
+    );
+  }
+
   // 4) 3-tier card broadcaster (sole owner of card edits).
   const repository = createPostgresSyndicationRepository(db, {
     devSafetyCaps: config.devSafetyCaps,
   });
-  const adapters = telegram
-    ? [createTelegramCardAdapter(telegram.bot.api as unknown as TelegramCardApi)]
-    : [];
+  const adapters = cardEditAdapter ? [cardEditAdapter] : [];
   const broadcaster = new CardBroadcaster({
     loadTargets: () => repository.listDirty(),
     renderCard: renderTargetCard,
@@ -685,16 +729,8 @@ export async function start(): Promise<StartedServer> {
   });
   broadcaster.start();
 
-  // 6) Relayer < 0.25 SOL operator alert loop (only when configured).
-  const alertTimer = startRelayerAlertLoop({
-    config,
-    connection,
-    bot: telegram
-      ? {
-          api: telegram.bot.api as unknown as TelegramBotApi,
-        }
-      : null,
-  });
+  // 6) Relayer < 0.25 SOL low-balance loop (console warnings only, no TG DM).
+  const alertTimer = startRelayerAlertLoop({ config, connection });
 
   // 7) Hono HTTP surface.
   const webhook =

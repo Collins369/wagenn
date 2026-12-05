@@ -33,7 +33,7 @@ import {
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
 import bs58 from "bs58";
-import { eq, or } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 
 import {
   DEV_SAFETY_CAPS,
@@ -47,7 +47,12 @@ import {
   type AppConfig,
 } from "../config";
 import type { Database } from "../db";
-import { users, type User } from "../db/schema";
+import {
+  lpPositions,
+  trades,
+  users,
+  type User,
+} from "../db/schema";
 import {
   encryptSecretKey,
   generateEncryptedWallet,
@@ -901,6 +906,173 @@ export async function exportUserSecretKeyBase58(
   return withUserWalletKeypair(db, config, userId, (keypair) =>
     bs58.encode(keypair.secretKey),
   );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2.5 — safe wallet deletion / unbinding
+// ---------------------------------------------------------------------------
+
+export type WalletDeletionErrorCode =
+  | "WALLET_NOT_FOUND"
+  | "WALLET_STATE_CHANGED"
+  | "WALLET_HAS_ACTIVE_LP";
+
+/** Typed, secret-free wallet-deletion failure. */
+export class WalletDeletionError extends Error {
+  readonly code: WalletDeletionErrorCode;
+
+  constructor(code: WalletDeletionErrorCode, message: string) {
+    super(message);
+    this.name = "WalletDeletionError";
+    this.code = code;
+  }
+}
+
+export interface DeleteOrUnbindWalletOptions {
+  /** Optimistic-concurrency guard: the wallet the user saw on the card. */
+  readonly expectedWalletPubkey?: string;
+  /** Also clear the platform identity (default `true`; set `false` to keep the row linked). */
+  readonly unbindIdentity?: boolean;
+}
+
+export interface DeleteOrUnbindWalletResult {
+  readonly outcome: "DELETED" | "UNBOUND";
+  readonly userId: string;
+  readonly hadTrades: boolean;
+  readonly hadLpPositions: boolean;
+  readonly previousWalletPubkey: string | null;
+}
+
+/**
+ * Delete a user row when it has no trade/LP history, otherwise unbind and
+ * scrub the wallet so historical trades/fee ledger rows remain intact.
+ *
+ * - Reads/writes custody *ciphertext* fields only; never decrypts.
+ * - Refuses while any LP position is still active.
+ * - Never logs or embeds key material or balances in errors.
+ */
+export async function deleteOrUnbindUserWallet(
+  db: Database,
+  identity: PlatformIdentity,
+  options: DeleteOrUnbindWalletOptions = {},
+): Promise<DeleteOrUnbindWalletResult> {
+  const platform = identity.platform;
+  if (platform !== "TELEGRAM" && platform !== "DISCORD") {
+    throw new Error("Invalid platform identity");
+  }
+  const platformUserId = normalizePlatformUserId(identity.platformUserId);
+
+  const run = async (
+    tx: Database,
+  ): Promise<DeleteOrUnbindWalletResult> => {
+    const column = platform === "TELEGRAM" ? users.tgId : users.discordId;
+    let base = tx
+      .select()
+      .from(users)
+      .where(eq(column, platformUserId)) as unknown as {
+      for?: (mode: "update") => unknown;
+      limit: (n: number) => Promise<User[]>;
+    };
+    if (typeof base.for === "function") {
+      base = base.for("update") as typeof base;
+    }
+    const rows = await base.limit(1);
+    const row = rows[0];
+    if (!row) {
+      throw new WalletDeletionError(
+        "WALLET_NOT_FOUND",
+        "No wallet is linked to this account.",
+      );
+    }
+    if (
+      options.expectedWalletPubkey !== undefined &&
+      row.walletPubkey !== options.expectedWalletPubkey
+    ) {
+      throw new WalletDeletionError(
+        "WALLET_STATE_CHANGED",
+        "This wallet changed since the card was shown. Refresh and try again.",
+      );
+    }
+
+    const [tradeAgg] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(trades)
+      .where(eq(trades.userId, row.id));
+    const tradeCount = Number(tradeAgg?.count ?? 0);
+
+    const [lpAllAgg] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(lpPositions)
+      .where(eq(lpPositions.userId, row.id));
+    const lpAllCount = Number(lpAllAgg?.count ?? 0);
+
+    const [lpActiveAgg] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(lpPositions)
+      .where(
+        and(
+          eq(lpPositions.userId, row.id),
+          eq(lpPositions.withdrawn, false),
+        ),
+      );
+    const lpActiveCount = Number(lpActiveAgg?.count ?? 0);
+
+    if (lpActiveCount > 0) {
+      throw new WalletDeletionError(
+        "WALLET_HAS_ACTIVE_LP",
+        "You still have active LP liquidity. Withdraw it from /portfolio first.",
+      );
+    }
+
+    const hadTrades = tradeCount > 0;
+    const hadLpPositions = lpAllCount > 0;
+    const previousWalletPubkey = row.walletPubkey ?? null;
+
+    if (tradeCount === 0 && lpAllCount === 0) {
+      await tx.delete(users).where(eq(users.id, row.id));
+      return {
+        outcome: "DELETED",
+        userId: row.id,
+        hadTrades,
+        hadLpPositions,
+        previousWalletPubkey,
+      };
+    }
+
+    const update: Record<string, unknown> = {
+      walletPubkey: null,
+      encSecretKeyB64: null,
+      encIvB64: null,
+      encAuthTagB64: null,
+      username: null,
+      updatedAt: new Date(),
+    };
+    if (options.unbindIdentity !== false) {
+      update.tgId = null;
+      update.discordId = null;
+    }
+    await tx.update(users).set(update).where(eq(users.id, row.id));
+
+    return {
+      outcome: "UNBOUND",
+      userId: row.id,
+      hadTrades,
+      hadLpPositions,
+      previousWalletPubkey,
+    };
+  };
+
+  const maybeTransaction = (
+    db as unknown as {
+      transaction?: (
+        fn: (tx: Database) => Promise<DeleteOrUnbindWalletResult>,
+      ) => Promise<DeleteOrUnbindWalletResult>;
+    }
+  ).transaction;
+  if (typeof maybeTransaction === "function") {
+    return db.transaction(run);
+  }
+  return run(db);
 }
 
 // ---------------------------------------------------------------------------
