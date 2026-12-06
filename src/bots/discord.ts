@@ -2180,6 +2180,21 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         return;
       }
       case "cohost": {
+        // Defensive stale-callback guard: fail closed on terminal markets
+        // before showing any Co-Host instructions.
+        const market = await loadMarket(payload.shortCode);
+        if (
+          market &&
+          (market.status === "LOCKED" ||
+            market.status === "RESOLVED" ||
+            market.status === "REFUNDED")
+        ) {
+          await replyEphemeral(
+            interaction,
+            "This market is closed; Co-Host is unavailable.",
+          );
+          return;
+        }
         await replyEphemeral(
           interaction,
           `Use /join ${payload.shortCode} cohost [amount] to Co-Host this market.`,

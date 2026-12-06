@@ -420,3 +420,73 @@ describe("buildWalletMenu — select menu contract", () => {
     expect(byVal.get("delete").description ?? "").toBe("");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Terminal Co-Host suppression (both platforms)
+// ---------------------------------------------------------------------------
+
+describe("terminal Co-Host suppression (both platforms)", () => {
+  const TERMINAL = ["LOCKED", "RESOLVED", "REFUNDED"] as const;
+  const OPEN = ["LIVE", "THIN", "FUNDING"] as const;
+  const hasCohost = (rows: Array<Array<{ text: string }>>) =>
+    rows.flat().some((b) => /Co-Host/.test(b.text));
+
+  test("terminal statuses never render 🔗 Co-Host (both platforms)", () => {
+    for (const status of TERMINAL) {
+      const m = model({ status });
+      expect(hasCohost(buildCardButtons(m))).toBe(false);
+      expect(hasCohost(buildDiscordCardButtons(m))).toBe(false);
+      for (const rows of [buildCardButtons(m), buildDiscordCardButtons(m)]) {
+        const labels = rows.flat().map((b) => b.text);
+        expect(labels).toContain("📊 Portfolio");
+        expect(labels.some((l) => l.includes("🟢") || l.includes("🔴"))).toBe(
+          false,
+        );
+      }
+      expect(buildDiscordCardButtons(m).flat().map((b) => b.text)).toContain(
+        "🔄 Refresh\u2002\u2002",
+      );
+    }
+  });
+
+  test("open statuses render 🔗 Co-Host when isCohosted=false", () => {
+    for (const status of OPEN) {
+      const m = model({ status });
+      expect(hasCohost(buildCardButtons(m))).toBe(true);
+      expect(hasCohost(buildDiscordCardButtons(m))).toBe(true);
+    }
+  });
+
+  test("isCohosted=true hides 🔗 Co-Host in all statuses", () => {
+    for (const status of [...OPEN, ...TERMINAL]) {
+      const m = model({ status, isCohosted: true });
+      expect(hasCohost(buildCardButtons(m))).toBe(false);
+      expect(hasCohost(buildDiscordCardButtons(m))).toBe(false);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Boot Discord command registration (static)
+// ---------------------------------------------------------------------------
+
+describe("boot Discord command registration (static)", () => {
+  test("index.ts registers at boot, guild-scoped, secret-safe catch", async () => {
+    const idx = await readSrc("index.ts");
+    expect(idx).toContain("registerDiscordCommands({");
+    expect(idx).toContain("token: config.DISCORD_BOT_TOKEN");
+    expect(idx).toContain("appId: config.DISCORD_APP_ID");
+    expect(idx).toContain("guildId: config.DISCORD_GUILD_ID");
+    expect(idx).toMatch(
+      /config\.DISCORD_BOT_TOKEN\s*&&\s*config\.DISCORD_APP_ID/,
+    );
+    const startIdx = idx.indexOf("void registerDiscordCommands");
+    expect(startIdx).toBeGreaterThan(-1);
+    const block = idx.slice(startIdx, startIdx + 600);
+    expect(block).toContain(".catch(");
+    expect(block).toContain("safeMessage(error)");
+    const catchBody = block.slice(block.indexOf(".catch("));
+    expect(catchBody).not.toContain("config.DISCORD_BOT_TOKEN");
+    expect(catchBody).not.toContain("config.DISCORD_APP_ID");
+  });
+});

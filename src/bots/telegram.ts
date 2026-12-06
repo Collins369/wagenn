@@ -1913,6 +1913,23 @@ export function createTelegramBot(
     ctx: Context,
     shortCode: string,
   ): Promise<void> {
+    // Defensive stale-callback guard: a public card can outlive its market.
+    // Fail closed on terminal status before showing any share instructions.
+    const market = await loadMarket(shortCode);
+    if (
+      market &&
+      (market.status === "LOCKED" ||
+        market.status === "RESOLVED" ||
+        market.status === "REFUNDED")
+    ) {
+      // `sendEphemeral` already answers with an alert (+ DM) when ephemeral
+      // delivery is unavailable; never edits a public card.
+      await sendEphemeral(
+        ctx,
+        "This market is closed; Co-Host is unavailable.",
+      );
+      return;
+    }
     const text =
       `🤝 Co-Host / Share ${shortCode}\n` +
       `Share code: <code>${shortCode}</code>\n` +

@@ -80,6 +80,7 @@ import {
 import {
   createDiscordBot,
   createDiscordCardApiFromClient,
+  registerDiscordCommands,
   type DiscordBotHandle,
 } from "./bots/discord";
 import { PythResolver } from "./workers/pythResolver";
@@ -1046,6 +1047,21 @@ export async function start(): Promise<StartedServer> {
         `[${SERVICE_NAME}] discord login failed (${safeMessage(error)})`,
       );
     });
+    // Step-3 enabler: register the slash-command set at boot so a fresh deploy
+    // has commands. The PUT replaces the command set (guild-scoped when
+    // DISCORD_GUILD_ID is set, else global). Failure is non-fatal; never log
+    // token/app-id values.
+    if (config.DISCORD_BOT_TOKEN && config.DISCORD_APP_ID) {
+      void registerDiscordCommands({
+        token: config.DISCORD_BOT_TOKEN,
+        appId: config.DISCORD_APP_ID,
+        guildId: config.DISCORD_GUILD_ID,
+      }).catch((error) => {
+        console.warn(
+          `[${SERVICE_NAME}] discord command registration failed (${safeMessage(error)})`,
+        );
+      });
+    }
   }
 
   // 6) Relayer < 0.25 SOL low-balance loop (console warnings only, no TG DM).

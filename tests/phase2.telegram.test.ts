@@ -2889,3 +2889,51 @@ describe("P2.5-B5 — no Beta/unaudited strings in bots or rendered cards", () =
     expect(rendered).not.toContain("unaudited");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Stale c:<CODE> Co-Host callback fails closed (Telegram)
+// ---------------------------------------------------------------------------
+
+describe("stale c:<CODE> Co-Host callback fails closed (Telegram)", () => {
+  const TERMINAL = ["LOCKED", "RESOLVED", "REFUNDED"] as const;
+  for (const status of TERMINAL) {
+    test(`${status}: closed-market ephemeral/alert, no /join cohost, no public edit`, async () => {
+      const harness = makeHarness({
+        db: {},
+        loadMarketByCode: async () => ({ ...marketLookup(), status }),
+      });
+      await harness.bot.init();
+      await harness.bot.handleUpdate(
+        callbackUpdate("c:WGN-AB12", -1_000, 700, true),
+      );
+      const texts = harness.calls
+        .filter(
+          (e) =>
+            e.method === "sendMessage" || e.method === "answerCallbackQuery",
+        )
+        .map((e) => String((e.payload as { text?: unknown }).text ?? ""))
+        .join("\n");
+      expect(texts).toMatch(/closed; Co-Host is unavailable/i);
+      expect(texts).not.toContain("/join WGN-AB12 cohost");
+      expect(
+        harness.calls.filter((e) => e.method === "editMessageText"),
+      ).toEqual([]);
+    });
+  }
+
+  test("non-terminal still returns /join cohost instructions (Telegram)", async () => {
+    const harness = makeHarness({
+      db: {},
+      loadMarketByCode: async () => marketLookup(),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("c:WGN-AB12", -1_000, 700, true),
+    );
+    const texts = harness.calls
+      .filter((e) => e.method === "sendMessage")
+      .map((e) => String((e.payload as { text?: unknown }).text ?? ""))
+      .join("\n");
+    expect(texts).toContain("/join WGN-AB12 cohost");
+  });
+});

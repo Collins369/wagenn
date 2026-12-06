@@ -310,6 +310,9 @@ function makeBot(
     db?: unknown;
     provision?: (params: unknown) => Promise<unknown>;
     loadKeyExport?: (userId: string) => Promise<{ text: string }>;
+    loadMarketByCode?: (
+      shortCode: string,
+    ) => Promise<ReturnType<typeof marketLookup> | null>;
     executeWager?: (req: unknown) => Promise<{ ok: boolean; message?: string }>;
     depositLiquidity?: (req: unknown) => Promise<{
       executed: boolean;
@@ -344,7 +347,7 @@ function makeBot(
     },
     loadKeyExport:
       options.loadKeyExport ?? (async () => ({ text: "EXPORTED_SECRET_KEY" })),
-    loadMarketByCode: async () => marketLookup(),
+    loadMarketByCode: options.loadMarketByCode ?? (async () => marketLookup()),
     executeWager: async (req: unknown) => {
       executeWagerCalls.push(req);
       return options.executeWager
@@ -1157,6 +1160,52 @@ describe("wallet select-menu routing", () => {
     await handle.handlers.handleSelectMenu(interaction as never);
     expect(String(interaction.replyCalls.at(-1)!.content ?? "")).toMatch(
       /no longer available/i,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Stale c:<CODE> Co-Host callback fails closed (Discord)
+// ---------------------------------------------------------------------------
+
+describe("stale c:<CODE> Co-Host callback fails closed (Discord)", () => {
+  const TERMINAL = ["LOCKED", "RESOLVED", "REFUNDED"] as const;
+  for (const status of TERMINAL) {
+    test(`${status}: closed-market ephemeral, no /join, no public edit`, async () => {
+      const { db } = makeDb();
+      const bot = makeBot({
+        db,
+        loadMarketByCode: async () => ({ ...marketLookup(), status }),
+      });
+      const handle = createDiscordBot(withRecording(bot));
+      const interaction = makeInteraction({
+        customId: encodeCallbackData({
+          type: "cohost",
+          shortCode: "WGN-TEST",
+        }),
+      });
+      await handle.handlers.handleButton(interaction as never);
+      const reply = String(interaction.replyCalls.at(-1)?.content ?? "");
+      expect(reply).toMatch(/closed; Co-Host is unavailable/i);
+      expect(reply).not.toContain("/join");
+      expect(interaction.editReplyCalls).toEqual([]);
+      expect((interaction.channel as { send?: unknown })?.send).toBeUndefined();
+    });
+  }
+
+  test("non-terminal still returns /join cohost instructions (Discord)", async () => {
+    const { db } = makeDb();
+    const bot = makeBot({
+      db,
+      loadMarketByCode: async () => ({ ...marketLookup(), status: "LIVE" }),
+    });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      customId: encodeCallbackData({ type: "cohost", shortCode: "WGN-TEST" }),
+    });
+    await handle.handlers.handleButton(interaction as never);
+    expect(String(interaction.replyCalls.at(-1)?.content ?? "")).toContain(
+      "Use /join WGN-TEST cohost",
     );
   });
 });

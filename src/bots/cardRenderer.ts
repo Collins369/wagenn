@@ -873,8 +873,9 @@ export function buildCardButtons(model: MarketCardModel): CardButton[][] {
       }),
     },
   ]);
-  // Hide the Co-Host button once this group is already a Co-Host.
-  if (!model.isCohosted) {
+  // Hide the Co-Host button once this group is already a Co-Host, and never
+  // offer it on a terminal (LOCKED/RESOLVED/REFUNDED) card.
+  if (!isTerminalStatus(model.status) && !model.isCohosted) {
     rows.push([
       {
         text: "🔗 Co-Host",
@@ -958,8 +959,9 @@ export function buildDiscordCardButtons(
       }),
     },
   ]);
-  // Hide the Co-Host button once this group is already a Co-Host.
-  if (!model.isCohosted) {
+  // Hide the Co-Host button once this group is already a Co-Host, and never
+  // offer it on a terminal (LOCKED/RESOLVED/REFUNDED) card.
+  if (!isTerminalStatus(model.status) && !model.isCohosted) {
     rows.push([
       {
         text: "🔗 Co-Host",
