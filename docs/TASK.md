@@ -55,7 +55,8 @@ Distilled from **Section 7** of `docs/wagenn_blueprint.md` (Core + Mainnet-First
 | **Phase 2** | Day 2 (Sat Dec 5) | Telegram Bot API 10.3 ephemerals, DM wallet UX, Helius WS + 3-tier `cardBroadcaster`, Hono `/webhook/tg` & `/metrics` verified on the single `$5` private mainnet test market | `PASS` |
 | **Phase 2.5** | Pre-Phase 3 (Neon-directed, `$0` spend) | Telegram UX Polish — Pattern C Hybrid DM Reply/Inline UX (5 states + safe wallet delete + button styles/`copy_text`) & mobile-safe Group/Ephemeral card layout fixes | `PASS` |
 | **Phase 3** | Day 2 Night – Day 3 AM (Sat–Sun) | Pyth Hermes v2 auto-resolver + `/resolve` (`SOCIAL`) + `discord.js@14.28.1` (`ModalBuilder`-only `MessageFlags.Ephemeral` key import; never DM chat key collection) cross-platform sync repricing TG & Discord cards in ≤5s on shared mainnet `market_pda` | `PASS` |
-| **Phase 4** | Day 3 PM – Day 4 AM (Sun–Mon) | Lift `DEV_SAFETY_CAPS=false`, deploy to Railway Hobby (App Sleeping OFF), and run live mainnet traction push (5–6 syndicated markets + Solscan proofs on `/metrics`) | `QUEUED` |
+| **Phase 3.5** | Post-Gate 3 (Neon-directed, `$0` spend) | Unified TG↔Discord UX: 8-command parity, hybrid public 2×2 card + ephemeral stake tickets, production `$10/$25/$50/$100` ladder, resolved `Proof:` line, D1–D17 remediation, terminal Co-Host hygiene & Discord visual polish | `PASS` |
+| **Phase 4** | Day 3 PM – Day 4 AM (Sun–Mon) | Launch readiness (`DEV_SAFETY_CAPS=false`, production `$10/$25/$50/$100` ladder + `$25` default cap, 8-command surface, hybrid tickets), Railway Hobby production deploy (managed Postgres, App Sleeping OFF, `$15` hard limit, HTTPS `/metrics`), and live mainnet traction push (5–6 syndicated markets; ≥2 resolved+paid with Solscan proofs) | `NEXT — DEFINED` |
 | **Phase 5** | Day 4 (Mon Dec 7 – Tue Dec 8, 4 PM ET) | 90s launch video, public repo + technical write-up, and hackathon submission ≥3h before deadline | `QUEUED` |
 
 ---
@@ -514,7 +515,92 @@ Phase 0 cannot be marked `PASS` until **every check below** passes with real, ob
 
 ---
 
-## 10. Grounded Findings & Decisions Log (Updated by Neon)
+## 10. Phase 4 — Railway Production Launch & Live Mainnet Traction Sprint (`NEXT — DEFINED`)
+
+### 10.1 Phase 4 Scope Boundaries & Target Surfaces
+- **In Scope:**
+  1. **Launch-readiness pass (`DEV_SAFETY_CAPS=false`):**
+     - Production config audit: `LIVE_TRADING_ENABLED=true`, `AUTHORITY_OPS_ENABLED=true`, `PYTH_RESOLVER_ENABLED=true`, `DEV_SAFETY_CAPS=false`; default per-tx cap **`$25.00`** (`25_000_000n`); production stake ladder **`$10/$25/$50/$100`** (≤25% pool, `$10` floor) per Phase 3.5; SOL USD-equivalents via live `getSolUsdE6`.
+     - Verify the locked 8-command surface, hybrid public card + ephemeral stake tickets, resolved `Proof:` line, terminal Co-Host hygiene, boot Discord registration, `/health` phase 3, and `/metrics` production telemetry.
+     - Confirm relayer velocity caps (`5/min`, `40/day`), `<0.25 SOL` low-balance alert, priority-fee caps, whitelist, and `simulateTransaction()` gates remain enforced with dev caps off.
+     - Resolve the disclosure requirement: ensure beta/unaudited notice is present where required (DM onboarding and `/metrics` HTML) while cards remain free of the retired Phase 2.5 beta strings — document the final stance.
+     - Add production runbook/rollback notes and any minimal Railway healthcheck/config file (e.g., `railway.json`/`Dockerfile` healthcheck) without touching `src/db/schema.ts` or `package.json` unless strictly required and disclosed.
+  2. **Railway production deploy (Hobby):**
+     - `wagenn-engine` service from GitHub `main` via `Dockerfile` (`oven/bun:1-alpine`), **App Sleeping OFF**, region `US-East` or `EU-West`, managed PostgreSQL add-on over `postgres.railway.internal`, **`$15/mo` hard usage limit**, HTTPS domain, healthcheck on `/health`.
+     - All secrets stored **only** in Railway Variables (`WAGENN_MASTER_KEK_HEX`, `RELAYER_PRIVATE_KEY`, `FEE_ROUTER_PRIVATE_KEY`/`PUBKEY`, `TG_BOT_TOKEN`, `TG_WEBHOOK_SECRET`, `PUBLIC_BASE_URL`, `DISCORD_BOT_TOKEN`/`APP_ID`/`GUILD_ID`, `PYTH_API_KEY`, `HELIUS_RPC_URL`/`WS_URL`, `ORBITFLARE_*`, `JUPITER_API_KEY`, `DATABASE_URL`). Never commit `.env` or print values.
+     - Confirm zero runtime dependency on the dev VPS and live HTTPS `/metrics`.
+  3. **Live mainnet traction sprint (Dec 6–8):**
+     - Create/syndicate **5–6 fast-resolving micro-stake markets** (BTC/SOL Sunday/Monday UTC closes, live football/NBA, hackathon-submission milestone) with real expiries before the Dec 8 deadline.
+     - Syndicate across real crypto Telegram groups and Discord servers through **Co-Host `/join`** (LP tranche + optional Conviction Fade), generating real wallets, trades, volume, and PREDICT creator fees.
+     - Ensure ≥2 markets resolve and pay out on-chain with Solscan proof links on `/metrics`.
+- **Explicitly Out of Scope (Do NOT Build in Phase 4):**
+  - Phase 5 launch video, technical write-up, and hackathon submission.
+  - New product features, schema changes (`src/db/schema.ts` frozen), or dependency changes unless a launch-blocking defect requires a disclosed, reviewed exception.
+  - Mainnet work on the dev VPS; production workloads only on Railway.
+  - Sponsored 0%-fee `YES ↔ NO` swaps; any weakening of custody, whitelist, velocity, or spend-cap invariants.
+
+### 10.2 Sub-Agent Delegation Plan & Parallel Workstreams
+
+#### Sub-Agent 1 — `arch-worker` (Railway Deployment Contract, Production Audit & Traction Plan · Read-Only · `$0`)
+- **Write Ownership:** Read-only (zero file edits; returns deployment/audit blueprint to Neon).
+- **Can Run Immediately (Zero Secrets, `$0`):** YES (`P4-A1`–`P4-A4`).
+- [ ] **`P4-A1`** `[NO SECRETS · $0]` Railway deployment contract & runbook: exact Docker build/start, healthcheck/restart policy, env-var matrix (names/shape only), managed Postgres internal URL, App Sleeping OFF, `$15` hard limit, region/latency, HTTPS/custom domain, deploy/rollback steps, and zero-VPS verification.
+- [ ] **`P4-A2`** `[NO SECRETS · $0]` Launch-readiness production audit: `DEV_SAFETY_CAPS=false` behavior across presets (`$10/$25/$50/$100`), `$25` default cap, floors, SOL USD-equivalents, executor caps, priority fees, relayer velocity/alert, `/health` & `/metrics`, boot Discord registration, hybrid ticket flows, proof line, terminal hygiene, and disclosure compliance. Flag any invariant that weakens with dev caps off (with `file:line`).
+- [ ] **`P4-A3`** `[NO SECRETS · $0]` Live traction market plan: 5–6 concrete markets (asset/feed, operator/strike, expiry UTC, PRICE_PYTH vs SOCIAL, resolver), syndication targets, Co-Host deposit/Fade plan, funding requirements (SOL/USDC), expected PREDICT fee waterfall, and resolution/claim choreography across Dec 6–8.
+- [ ] **`P4-A4`** `[NO SECRETS · $0]` Production secrets/ops safety audit: Railway Variables matrix, hot-wallet blast radius (relayer vs fee-router), minimum balances, alerting, log redaction, rollback/data-restore, and incident stop conditions.
+
+#### Sub-Agent 2 — `build-worker` (Launch-Readiness Fixes, Railway Deploy & Traction Execution · Authorized Production Actions)
+- **Write Ownership:** Targeted `src/` launch-readiness fixes (no `src/db/schema.ts`), `Dockerfile`/`railway.json`/`.env.example` if required, and deployment/traction scripts under `scripts/` only if approved. Must NOT edit `docs/wagenn_blueprint.md`, `docs/TASK.md`, or `.env`.
+- **Execution Split:** `P4-B1` runs first at `$0`; `P4-B2` requires explicit Railway/deploy authorization; `P4-B3` requires explicit live-spend authorization and funded production wallets.
+- [ ] **`P4-B1`** `[NO SECRETS · $0]` Launch-readiness code/config pass from `P4-A1`/`P4-A2`: production cap/preset verification, disclosure placement, `/metrics` production labels, healthcheck/restart config, Dockerfile sanity, and any launch-blocking fix. Verify `bun run typecheck` and zero schema drift.
+- [ ] **`P4-B2`** `[REQUIRES RAILWAY AUTHORIZATION + PRODUCTION SECRETS]` Provision Railway project/services, managed Postgres, Variables, App Sleeping OFF, `$15` limit, HTTPS domain, deploy from GitHub `main`, and verify `/health` + `/metrics` + Postgres connectivity with zero VPS dependency. Report exact deployment evidence (URLs, service IDs — never secrets).
+- [ ] **`P4-B3`** `[REQUIRES LIVE-SPEND AUTHORIZATION + FUNDED RELAYER/FEE-ROUTER]` Execute the traction sprint from `P4-A3`: create/syndicate 5–6 markets, Co-Host joins/Fades, seed liquidity within authorized caps, and drive real trades. Record every tx signature and spend; reconcile `fee_ledger` on every trade.
+
+#### Sub-Agent 3 — `test-worker` (Independent Launch Verification, Live Production Evidence & Reconciliation · Owns `tests/*`, `scripts/verify-phase4.ts`)
+- **Write Ownership:** `tests/*` and `scripts/verify-phase4.ts`. Read-only on `src/*`, `package.json`, `docs/*`, `.env`.
+- **Execution Split:** `P4-T1` runs at `$0`; `P4-T2`/`P4-T3` require explicit live/production authorization.
+- [ ] **`P4-T1`** `[NO SECRETS · $0]` Offline launch-readiness sweep: `bun run typecheck`, full `bun test`, Phase 3 verifier, production-config static audit (`DEV_SAFETY_CAPS=false` paths, presets/caps, 8 commands, tickets, proof, disclosure), Docker build/local boot with flags false, zero drift on `src/db/schema.ts`/`package.json`/`cardBroadcaster`, secret/PII scan.
+- [ ] **`P4-T2`** `[AUTHORIZED PRODUCTION · ZERO/limited SPEND]` Live Railway verification: `/health` phase 3, HTTPS `/metrics`, Postgres connectivity, Discord/Telegram registrations, live UX smoke of hybrid tickets, relayer alert/velocity checks, log secret scan; confirm zero VPS dependency and rollback readiness.
+- [ ] **`P4-T3`** `[AUTHORIZED LIVE SPEND]` Live traction reconciliation: verify 5–6 syndicated markets, real wallets/trades/volume, PREDICT fees, ≥2 fully resolved and paid markets with Solscan links on `/metrics`, `fee_ledger` conservation, `unique_traders`, zero `pending:%`, and secret/PII scan.
+
+### 10.3 Phase 4 Execution Order & Parallelism
+1. **Batch 1 (Immediate · `$0`):** `P4-A1`–`P4-A4` (`arch-worker`)
+2. **Batch 2 (Immediate · `$0`):** `P4-B1` (`build-worker`) ∥ `P4-T1` (`test-worker` verifier/tests)
+3. **Batch 3 (Authorized Production Deploy):** `P4-B2` → `P4-T2` (`test-worker` independent verification)
+4. **Batch 4 (Authorized Live Traction):** `P4-B3` → `P4-T3` (`test-worker` reconciliation) → Gate 4 verdict, persisted report `docs/reports/phase_4_report.md`, memory update
+5. **Phase 5 Kickoff:** video/write-up/submission ≥3h before Tue Dec 8, 4:00 PM ET.
+
+### 10.4 Phase 4 Human Prerequisites (Strictly Separated)
+- **Needed NOW for `$0` launch-readiness:** **NONE** — `P4-A1`–`P4-A4`, `P4-B1`, and `P4-T1` run immediately with flags at rest.
+- **Needed ONLY Before Railway Deploy (`P4-B2`/`P4-T2`):**
+  - [ ] Railway account/project + GitHub `main` connection; managed Postgres add-on; `$15/mo` hard limit; App Sleeping OFF; region choice.
+  - [ ] Production Variables populated in Railway (names in §10.1; never `.env` in repo).
+  - [ ] HTTPS domain (Railway default or custom) + `PUBLIC_BASE_URL` for Telegram webhook.
+  - [ ] **Explicit authorization** to deploy production and flip `DEV_SAFETY_CAPS=false`.
+- **Needed ONLY Before Live Traction (`P4-B3`/`P4-T3`):**
+  - [ ] Relayer funded to a safe production balance (recommend **≥0.25 SOL**, current dev relayer ≈0.014 SOL) + fee-router SOL for market creation (~0.034 SOL/market) + USDC for Co-Host/seeds.
+  - [ ] Funded project wallets for Co-Host LP tranches/Fades within an explicit spend budget.
+  - [ ] Real Telegram groups / Discord servers with post/pin permissions and operator IDs (`ADMIN_TG_USER_IDS`, `ADMIN_DISCORD_USER_IDS`).
+  - [ ] Confirmed production per-tx cap (`$25` default) and preset ladder (`$10/$25/$50/$100`).
+  - [ ] **Explicit authorization** for live production trades/seeds and for creating/resolving the 5–6 traction markets.
+
+### 10.5 Gate 4 Exit Checklist (Enforced by Neon Before Phase 5)
+- [ ] **1. Launch-Readiness Config Verified:** `DEV_SAFETY_CAPS=false` production behavior audited; `$10/$25/$50/$100` ladder + `$25` cap, 8 commands, hybrid tickets, proof line, terminal hygiene, relayer velocity/alert, `/health` & `/metrics` all verified.
+- [ ] **2. Railway Production Deploy Live:** `wagenn-engine` + managed Postgres deployed (App Sleeping OFF, `$15` limit, HTTPS), `/health` green, `/metrics` reachable, zero VPS dependency; rollback/runbook documented.
+- [ ] **3. Live Mainnet Traction:** ≥5–6 markets created/syndicated across real TG/Discord chats with real wallets/trades/volume and PREDICT creator fees; `fee_ledger` conserved per trade; zero `pending:%`.
+- [ ] **4. Resolved Proof:** ≥2 markets fully resolved and paid on-chain with Solscan links visible on the live `/metrics`.
+- [ ] **5. Security & Ops:** Railway Variables only (no secrets in repo/logs), `.env` untracked, hot-wallet blast radius respected, incident stop/rollback conditions documented.
+- [ ] **6. Persisted Evidence:** `docs/reports/phase_4_report.md` written, `docs/wagenn_build_memory.md` updated, Gate 4 marked `PASS`; Phase 5 submission scheduled ≥3h before deadline.
+
+### 10.6 Phase 4 Risks & Stop Conditions
+- **Production spend risk:** dev caps off + live relayers; escalate any unexpected spend, alert breach, or tx failure immediately; no blind retries.
+- **Hot-wallet risk:** relayer/fee-router keys only in Railway Variables; never in logs; maintain the existing blast-radius isolation.
+- **Time risk:** submission deadline Tue Dec 8, 4:00 PM ET; Gate 4 must close with enough margin for Phase 5 video/write-up.
+- **Scope risk:** no new features/schema changes; any launch-blocking fix must be minimal, reviewed, and independently verified.
+
+---
+
+## 11. Grounded Findings & Decisions Log (Updated by Neon)
 
 - **2026-12-04 (v2.2 Pivot):** Pivoted to **Mainnet-First** (skipping devnet completely) across a 4-day sprint (Fri Dec 4 – Tue Dec 8, 4:00 PM ET). Updated `docs/wagenn_blueprint.md` to v2.2 with 7 new Mainnet-First Safety Guardrails, removed devnet mock-USDC bridge and `e2e-devnet.ts`, replaced with `e2e-mainnet-canary.ts` (`bun run e2e:canary`), and repopulated `docs/TASK.md`.
 - **2026-12-04 (`arch-worker` Grounding):**
@@ -547,3 +633,7 @@ Phase 0 cannot be marked `PASS` until **every check below** passes with real, ob
 - **2026-12-06 (Phase 3 Stage B / Gate 3 `PASS` — Live Mainnet-Beta Cross-Platform Proof):**
   - `$0` live smoke PASS (Pyth SOL $56.0488 / BTC $42,851.78; Discord `wagenn_bot#3486` ready; guild commands; `/health` phase 3). First live canary proved the chain (market `WGN-5J88` / `59bXQFZ…`, `$1.00` wager, Pyth auto-resolution `NO` @ $55.9802 < $56, on-chain tx `36GQ1Vu…`, key-free proof) but exposed `D1` (no `last_activity_at` refresh → IDLE cadence blocked ≤5s) and `D2` (`statusBadge()` dead code). Remediation `D1`/`D2`/`D3` + `tests/phase3.remediation.test.ts` (14 tests) → **514/514** green, verifier 18/18.
   - Re-check PASS: resolved cards re-render `✅ RESOLVED · Winner: NO` (TG 1284 ms / Discord 2047 ms); natural non-forced sync **TG 66 ms / Discord 552 ms** (≤5000 ms); fee ledger conserved; 0 pending; secrets clean. Total consumed spend ≈ **$3.91** (≤$5). Live flags verified `false` at rest; `.env` untouched; Phase 3 / Gate 3 **`PASS`**; next: Phase 4 Railway deploy + traction push.
+- **2026-12-06 (Phase 3.5 `PASS` + Phase 4 Defined):**
+  - **Phase 3.5 delivered & user-confirmed:** 8-command parity, hybrid public 2×2 card + ephemeral stake tickets, production `$10/$25/$50/$100` ladder, resolved `Proof:` line, D1–D17 remediation, terminal Co-Host hygiene, Discord visual polish, TG 3-row stake ticket + working cancel, Discord in-place cancel, and the TG `⚡ CODE` header. User confirmed manual tap-through, commit, and push.
+  - **Phase 4 populated (§10):** launch readiness with `DEV_SAFETY_CAPS=false` (`$25` default cap; Phase 3.5 ladder), Railway Hobby production deploy (managed Postgres, App Sleeping OFF, `$15` hard limit, HTTPS `/metrics`, zero VPS), and live mainnet traction (5–6 syndicated fast-resolving markets; ≥2 resolved+paid with Solscan proofs). Gate 4 checklist, delegation (`P4-A1`–`A4`, `P4-B1`–`B3`, `P4-T1`–`T3`), authorizations, funding prerequisites, and stop conditions are locked.
+  - **Pending before deploy:** Railway authorization/project + production Variables, relayer funding (recommend ≥0.25 SOL; dev relayer ≈0.014 SOL), fee-router SOL for ~0.034 SOL/market creation, USDC for Co-Host/seeds, real TG/Discord syndication targets, and explicit live-spend authorization.
