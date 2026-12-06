@@ -69,6 +69,15 @@ export const DEV_SAFETY_CAPS = Object.freeze({
  */
 export const MARKET_CREATION_MAX_SOL_LAMPORTS = 40_000_000n;
 
+/**
+ * Conservative PRODUCTION authority-op SOL ceiling (0.05 SOL) used when
+ * `DEV_SAFETY_CAPS=false`. It is larger than the measured market-creation cost
+ * (~0.034 SOL) with headroom, but still bounds any single authority signature.
+ * The dev ceiling (`DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9`) still applies while
+ * dev caps are on.
+ */
+export const MAX_AUTHORITY_SOL_LAMPORTS_PROD = 50_000_000n;
+
 /** Non-negotiable limits enforced regardless of `DEV_SAFETY_CAPS`. */
 export const SAFETY_LIMITS = Object.freeze({
   /** $1.00 USDC minimum wager floor (micro-USDC). */
@@ -258,6 +267,11 @@ export const EnvSchema = z
     FEE_ROUTER_PUBKEY: optionalStr(z.string().min(1)),
     PRIVATE_TEST_MARKET_PDA: optionalStr(z.string().min(1)),
     LIVE_TRADING_ENABLED: booleanEnv(false),
+    /**
+     * Optional relayer low-balance alert threshold in lamports (digit string).
+     * Defaults to `SAFETY_LIMITS.RELAYER_LOW_BALANCE_LAMPORTS` (0.25 SOL).
+     */
+    RELAYER_LOW_BALANCE_LAMPORTS: optionalStr(z.string().regex(/^\d+$/, "RELAYER_LOW_BALANCE_LAMPORTS must be a digit string")),
     /**
      * Gate for authority-only signing (`initializeMarket`, `initializeVault`,
      * `resolveMarket`). Off by default so no hot code path can ever load the
@@ -465,6 +479,8 @@ export interface AppConfig extends Env {
   readonly adminDiscordUserIds: readonly string[];
   /** Pyth auto-resolver poll cadence in milliseconds (default 15s). */
   readonly pythPollIntervalMs: number;
+  /** Relayer low-balance alert threshold in lamports (default 0.25 SOL). */
+  readonly relayerLowBalanceLamports: bigint;
 }
 
 const hasQueryParam = (rawUrl: string, param: string): boolean => {
@@ -524,6 +540,10 @@ export function loadConfig(source: EnvSource = process.env): AppConfig {
       .map((value) => value.trim())
       .filter((value) => value.length > 0),
     pythPollIntervalMs: env.PYTH_POLL_INTERVAL_MS,
+    relayerLowBalanceLamports:
+      env.RELAYER_LOW_BALANCE_LAMPORTS !== undefined
+        ? BigInt(env.RELAYER_LOW_BALANCE_LAMPORTS)
+        : SAFETY_LIMITS.RELAYER_LOW_BALANCE_LAMPORTS,
   };
 }
 

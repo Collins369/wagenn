@@ -33,6 +33,8 @@ import bs58 from "bs58";
 
 import {
   DEV_SAFETY_CAPS,
+  MARKET_CREATION_MAX_SOL_LAMPORTS,
+  MAX_AUTHORITY_SOL_LAMPORTS_PROD,
   MAX_PRIORITY_FEE_MICRO_LAMPORTS_DEV,
   PREDICT_PROGRAM_ID,
   SAFETY_LIMITS,
@@ -403,21 +405,166 @@ describe("Check #2 — authority key blast radius", () => {
     ).rejects.toThrow(/AUTHORITY_OPS_ENABLED must be true/);
   });
 
-  test("sendAuthorityTransaction fails closed when DEV_SAFETY_CAPS=false", async () => {
+  test("sendAuthorityTransaction allows prod-ceiling ops with DEV_SAFETY_CAPS=false and rejects >50M", async () => {
     const feeRouter = Keypair.generate();
     const config = { ...authorityConfig(feeRouter), devSafetyCaps: false };
+    // A dry-run connection proves the request proceeds past the retired blanket
+    // dev-caps refusal all the way to simulation (i.e. it is ALLOWED).
+    const connection = mockConnection({
+      getLatestBlockhash: async () => ({
+        blockhash: VALID_BLOCKHASH,
+        lastValidBlockHeight: 1,
+      }),
+      simulateTransaction: async () => ({
+        value: { err: null, logs: [], unitsConsumed: 5_000 },
+      }),
+    });
+    const allowed = await sendAuthorityTransaction({
+      connection,
+      config,
+      authorityOp: "initializeMarket",
+      instructions: [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 100_000 }),
+      ],
+      feePayer: feeRouter.publicKey,
+      signers: [feeRouter],
+      maxAuthoritySolLamports: MAX_AUTHORITY_SOL_LAMPORTS_PROD,
+      maxSolSpendLamports: MAX_AUTHORITY_SOL_LAMPORTS_PROD,
+      idempotencyKey: "prod-allow",
+    });
+    expect(allowed.simulated).toBe(true);
+    expect(allowed.sent).toBe(false);
+
+    // One lamport above the production ceiling is rejected.
+    await expect(
+      sendAuthorityTransaction({
+        connection,
+        config,
+        authorityOp: "initializeMarket",
+        instructions: [],
+        feePayer: feeRouter.publicKey,
+        signers: [feeRouter],
+        maxAuthoritySolLamports: MAX_AUTHORITY_SOL_LAMPORTS_PROD,
+        maxSolSpendLamports: MAX_AUTHORITY_SOL_LAMPORTS_PROD + 1n,
+        idempotencyKey: "prod-reject",
+      }),
+    ).rejects.toThrow(/production authority cap/);
+  });
+
+  test("sendAuthorityTransaction with DEV_SAFETY_CAPS=true allows market creation (40M) and rejects >40M", async () => {
+    const feeRouter = Keypair.generate();
+    const config = authorityConfig(feeRouter); // dev caps on
+    const connection = mockConnection({
+      getLatestBlockhash: async () => ({
+        blockhash: VALID_BLOCKHASH,
+        lastValidBlockHeight: 1,
+      }),
+      simulateTransaction: async () => ({
+        value: { err: null, logs: [], unitsConsumed: 5_000 },
+      }),
+    });
+    // Market creation passes both the opt-in and absolute dev ceilings at 40M.
+    const allowed = await sendAuthorityTransaction({
+      connection,
+      config,
+      authorityOp: "initializeMarket",
+      instructions: [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 100_000 }),
+      ],
+      feePayer: feeRouter.publicKey,
+      signers: [feeRouter],
+      maxAuthoritySolLamports: MARKET_CREATION_MAX_SOL_LAMPORTS,
+      maxSolSpendLamports: MARKET_CREATION_MAX_SOL_LAMPORTS,
+      idempotencyKey: "dev-allow-40m",
+    });
+    expect(allowed.simulated).toBe(true);
+    expect(allowed.sent).toBe(false);
+
+    await expect(
+      sendAuthorityTransaction({
+        connection,
+        config,
+        authorityOp: "initializeMarket",
+        instructions: [],
+        feePayer: feeRouter.publicKey,
+        signers: [feeRouter],
+        maxAuthoritySolLamports: MARKET_CREATION_MAX_SOL_LAMPORTS,
+        maxSolSpendLamports: MARKET_CREATION_MAX_SOL_LAMPORTS + 1n,
+        idempotencyKey: "dev-reject-40m",
+      }),
+    ).rejects.toThrow(/exceeds the dev cap/);
+  });
+
+  test("DEV_SAFETY_CAPS=false does not weaken whitelist / simulation / idempotency guards", async () => {
+    const feeRouter = Keypair.generate();
+    const config = { ...authorityConfig(feeRouter), devSafetyCaps: false };
+
+    // Whitelist still enforced.
+    const rogue = {
+      programId: Keypair.generate().publicKey,
+      keys: [],
+      data: Buffer.alloc(0),
+    } as unknown as TransactionInstruction;
     await expect(
       sendAuthorityTransaction({
         connection: mockConnection({}),
         config,
-        authorityOp: "resolveMarket",
+        authorityOp: "initializeMarket",
+        instructions: [rogue],
+        feePayer: feeRouter.publicKey,
+        signers: [feeRouter],
+        maxSolSpendLamports: 1_000_000n,
+        idempotencyKey: "prod-whitelist",
+      }),
+    ).rejects.toThrow(/not in the relayer whitelist/);
+
+    // Simulation gate still enforced.
+    const simFail = mockConnection({
+      getLatestBlockhash: async () => ({
+        blockhash: VALID_BLOCKHASH,
+        lastValidBlockHeight: 1,
+      }),
+      simulateTransaction: async () => ({
+        value: {
+          err: { InstructionError: [0, { Custom: 1 }] },
+          logs: ["Program log: boom"],
+          unitsConsumed: 1,
+        },
+      }),
+    });
+    await expect(
+      sendAuthorityTransaction({
+        connection: simFail,
+        config,
+        authorityOp: "initializeMarket",
+        instructions: [
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 100_000 }),
+        ],
+        feePayer: feeRouter.publicKey,
+        signers: [feeRouter],
+        maxSolSpendLamports: 1_000_000n,
+        idempotencyKey: "prod-sim",
+      }),
+    ).rejects.toThrow(/simulation failed/);
+
+    // Idempotency guard still enforced.
+    const guard = new IdempotencyGuard();
+    guard.record("prod-idem", "ExistingProdSig");
+    await expect(
+      sendAuthorityTransaction({
+        connection: mockConnection({
+          getSignatureStatuses: async () => ({ value: [null] }),
+        }),
+        config,
+        authorityOp: "initializeMarket",
         instructions: [],
         feePayer: feeRouter.publicKey,
         signers: [feeRouter],
         maxSolSpendLamports: 1_000_000n,
-        idempotencyKey: "k2",
+        idempotencyKey: "prod-idem",
+        guard,
       }),
-    ).rejects.toThrow(/DEV_SAFETY_CAPS=true/);
+    ).rejects.toThrow(/refusing to retry blindly/);
   });
 
   test("sendAuthorityTransaction enforces the SOL spend cap", async () => {

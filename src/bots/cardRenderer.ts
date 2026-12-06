@@ -380,6 +380,18 @@ function isTerminalStatus(status: CardStatus): boolean {
   return status === "RESOLVED" || status === "REFUNDED" || status === "LOCKED";
 }
 
+/**
+ * Cards render ONLY the resolution proof. Any appended per-user payout proofs
+ * (`... | claim: https://...`) are stripped so public cards stay clean.
+ */
+function resolutionProofOnly(
+  url: string | null | undefined,
+): string | null {
+  if (!url) return null;
+  const first = url.split(" | claim:")[0]?.trim();
+  return first && first.length > 0 ? first : null;
+}
+
 /** USDC quick-bet preset labels, clamped to `DEV_SAFETY_CAPS` / thin pools. */
 function usdcPresetLabels(model: MarketCardModel): string[] {
   return getQuickBetPresets(
@@ -435,8 +447,9 @@ function renderMarketBody(model: MarketCardModel): string {
     `Traders: ${model.uniqueTraders}`,
     "",
     `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
-    ...(model.status === "RESOLVED" && model.resolutionProofUrl
-      ? [`Proof: ${escapeHtml(model.resolutionProofUrl)}`]
+    ...(model.status === "RESOLVED" &&
+    resolutionProofOnly(model.resolutionProofUrl)
+      ? [`Proof: ${escapeHtml(resolutionProofOnly(model.resolutionProofUrl)!)}`]
       : []),
     ...(terminal ? [] : ["Place your wagers"]),
   ].join("\n");
@@ -1029,8 +1042,9 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
     `Traders: ${model.uniqueTraders}`,
     "",
     `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
-    ...(model.status === "RESOLVED" && model.resolutionProofUrl
-      ? [`Proof: ${model.resolutionProofUrl}`]
+    ...(model.status === "RESOLVED" &&
+    resolutionProofOnly(model.resolutionProofUrl)
+      ? [`Proof: ${resolutionProofOnly(model.resolutionProofUrl)!}`]
       : []),
     ...(terminal ? [] : ["Place your wagers"]),
   ].join("\n");

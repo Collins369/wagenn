@@ -28,7 +28,7 @@ export const MAX_WEBHOOK_BYTES = 1024 * 1024;
 
 /** Mandatory unaudited-beta disclosure. */
 export const BETA_DISCLOSURE =
-  "Beta · PREDICT pm-AMM is currently unaudited · Micro-stakes ($1–$25) recommended";
+  "Beta · PREDICT pm-AMM is currently unaudited · Micro-stakes ($10–$100) recommended";
 
 /** Content-Security-Policy for the server-rendered dashboard. */
 const METRICS_CSP =
@@ -142,6 +142,10 @@ export interface MetricsMarketRow {
   readonly solscanUrl: string;
   readonly poolUsdcE6?: bigint;
   readonly volumeUsdcE6?: bigint;
+  /** Resolution proof URL (Solscan tx or Pyth snapshot), claim URLs stripped. */
+  readonly resolutionProofUrl?: string | null;
+  /** Per-user payout proof URLs extracted from the stored combined proof. */
+  readonly claimProofUrls?: string[];
 }
 
 export interface MetricsSnapshot {
@@ -212,6 +216,8 @@ export function renderMetricsJson(
       solscanUrl: row.solscanUrl,
       poolUsdcE6: formatUsdcE6(row.poolUsdcE6 ?? 0n),
       volumeUsdcE6: formatUsdcE6(row.volumeUsdcE6 ?? 0n),
+      resolutionProofUrl: row.resolutionProofUrl ?? null,
+      claimProofUrls: row.claimProofUrls ?? [],
     })),
     betaDisclosure: snapshot.betaDisclosure,
   };
@@ -220,15 +226,27 @@ export function renderMetricsJson(
 /** Server-render the escaped HTML metrics dashboard. */
 export function renderMetricsHtml(snapshot: MetricsSnapshot): string {
   const marketRows = snapshot.marketRows
-    .map(
-      (row) => `<tr>
+    .map((row) => {
+      const proofs = [
+        `<a href="${escapeHtml(row.solscanUrl)}" rel="noopener noreferrer">Solscan</a>`,
+        ...(row.resolutionProofUrl
+          ? [
+              `<a href="${escapeHtml(row.resolutionProofUrl)}" rel="noopener noreferrer">Resolution</a>`,
+            ]
+          : []),
+        ...(row.claimProofUrls ?? []).map(
+          (url, index) =>
+            `<a href="${escapeHtml(url)}" rel="noopener noreferrer">Claim ${index + 1}</a>`,
+        ),
+      ].join(" · ");
+      return `<tr>
       <td>${escapeHtml(row.shortCode)}</td>
       <td>${escapeHtml(row.question)}</td>
       <td>${escapeHtml(row.status)}</td>
       <td>${escapeHtml(row.resolverHandle ?? "—")}</td>
-      <td><a href="${escapeHtml(row.solscanUrl)}" rel="noopener noreferrer">Solscan</a></td>
-    </tr>`,
-    )
+      <td>${proofs}</td>
+    </tr>`;
+    })
     .join("\n");
 
   const proofLinks = snapshot.solscan
@@ -491,20 +509,32 @@ export function createMetricsSnapshotLoader(
         resolverHandle: markets.resolverHandle,
         poolUsdcE6: markets.poolUsdcE6,
         volumeUsdcE6: markets.volumeUsdcE6,
+        resolutionProofUrl: markets.resolutionProofUrl,
       })
       .from(markets)
       .orderBy(desc(markets.updatedAt))
       .limit(50);
 
-    const marketRows: MetricsMarketRow[] = marketRowsRaw.map((row) => ({
-      shortCode: row.shortCode,
-      question: row.question,
-      status: row.status,
-      resolverHandle: row.resolverHandle ?? null,
-      solscanUrl: `https://solscan.io/account/${row.marketPda}`,
-      poolUsdcE6: toBigInt(row.poolUsdcE6),
-      volumeUsdcE6: toBigInt(row.volumeUsdcE6),
-    }));
+    const marketRows: MetricsMarketRow[] = marketRowsRaw.map((row) => {
+      const combined = row.resolutionProofUrl ?? null;
+      const parts = combined ? combined.split(" | claim:") : [];
+      const resolutionProofUrl = parts[0]?.trim() || null;
+      const claimProofUrls = parts
+        .slice(1)
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0);
+      return {
+        shortCode: row.shortCode,
+        question: row.question,
+        status: row.status,
+        resolverHandle: row.resolverHandle ?? null,
+        solscanUrl: `https://solscan.io/account/${row.marketPda}`,
+        poolUsdcE6: toBigInt(row.poolUsdcE6),
+        volumeUsdcE6: toBigInt(row.volumeUsdcE6),
+        resolutionProofUrl,
+        claimProofUrls,
+      };
+    });
 
     return {
       walletCount: toInt(userAgg?.count),

@@ -1183,7 +1183,7 @@ export function createTelegramBot(
     ]);
     await sendReplyTray(
       ctx,
-      "No wallet yet. Create a new wallet or import an existing key.",
+      "No wallet yet. Create a new wallet or import an existing key.\n\nBeta · unaudited — micro-stakes ($10–$100) recommended.",
       keyboard,
     );
   }
@@ -1224,7 +1224,7 @@ export function createTelegramBot(
     ]);
     await sendReplyTray(
       ctx,
-      "✅ Wallet ready. Export your key anytime to manage funds in Phantom/Solflare.",
+      "✅ Wallet ready. Export your key anytime to manage funds in Phantom/Solflare.\n\nBeta · unaudited — micro-stakes ($10–$100) recommended.",
       keyboard,
     );
 

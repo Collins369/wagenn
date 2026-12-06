@@ -1182,6 +1182,7 @@ interface UsdcWithdrawalParams {
   readonly destination: PublicKey;
   readonly amountRaw: bigint;
   readonly relayer: Keypair;
+  readonly userId?: string;
   readonly getSolUsdE6?: () => Promise<bigint>;
   readonly idempotencyKey: string;
 }
@@ -1283,6 +1284,7 @@ async function executeUsdcWithdrawal(
     signers: [params.relayer, params.wallet],
     instructions,
     config: params.config,
+    userId: params.userId,
     idempotencyKey: params.idempotencyKey,
   });
   if (!guarded.signature) {
@@ -1303,6 +1305,7 @@ interface SolWithdrawalParams {
   readonly destination: PublicKey;
   readonly amountRaw: bigint;
   readonly relayer: Keypair;
+  readonly userId?: string;
   readonly idempotencyKey: string;
 }
 
@@ -1353,6 +1356,7 @@ async function executeSolWithdrawal(
     signers: [params.relayer, params.wallet],
     instructions: [instruction],
     config: params.config,
+    userId: params.userId,
     idempotencyKey: params.idempotencyKey,
   });
   if (!guarded.signature) {
@@ -1429,6 +1433,7 @@ export async function executeUserWithdrawal(
             destination: validated.destination,
             amountRaw: validated.amountRaw,
             relayer,
+            userId: params.userId,
             getSolUsdE6: params.getSolUsdE6,
             idempotencyKey,
           });
@@ -1440,6 +1445,7 @@ export async function executeUserWithdrawal(
           destination: validated.destination,
           amountRaw: validated.amountRaw,
           relayer,
+          userId: params.userId,
           idempotencyKey,
         });
       },
@@ -2205,9 +2211,10 @@ export async function checkRelayerBalance(
   connection: Connection,
   relayerPubkey: PublicKey,
   onAlert?: RelayerAlertHandler,
+  thresholdLamports: bigint = SAFETY_LIMITS.RELAYER_LOW_BALANCE_LAMPORTS,
 ): Promise<RelayerBalanceInfo> {
   const lamports = BigInt(await connection.getBalance(relayerPubkey, "confirmed"));
-  const isLow = lamports < SAFETY_LIMITS.RELAYER_LOW_BALANCE_LAMPORTS;
+  const isLow = lamports < thresholdLamports;
   if (isLow && onAlert) {
     await onAlert({ lamports, pubkey: relayerPubkey.toBase58() });
   }
@@ -2255,6 +2262,8 @@ export interface GuardedTransactionParams {
   readonly alts?: AddressLookupTableAccount[];
   readonly config: AppConfig;
   readonly idempotencyKey: string;
+  /** Optional acting user id for per-user velocity enforcement (5/min, 40/day). */
+  readonly userId?: string;
   readonly expectedMaxBytes?: number;
   readonly dryRunOnly?: boolean;
   readonly guard?: IdempotencyGuard;
@@ -2272,6 +2281,11 @@ export interface GuardedTransactionResult {
 }
 
 const defaultGuard = new IdempotencyGuard();
+/**
+ * Per-user velocity limiter (5/min, 40/day) for the HOT guarded send path.
+ * Distinct from the authority-op limiter used by the isolated signer module.
+ */
+const userVelocityLimiter = new VelocityLimiter();
 
 // ---------------------------------------------------------------------------
 // Idempotent broadcast (same signed bytes, no re-signing) + dual-path RPC
@@ -2623,6 +2637,11 @@ export async function sendGuardedTransaction(
     throw new Error(
       `Serialized transaction is ${unsignedBytes} bytes; exceeds the ${maxBytes}-byte limit`,
     );
+  }
+
+  // Per-user velocity enforcement at the actual (non-dry-run) send point.
+  if (params.userId) {
+    userVelocityLimiter.consume(params.userId, Date.now());
   }
 
   transaction.sign(params.signers);

@@ -526,6 +526,7 @@ export async function executeDepositLiquidity(
     signers: [params.relayer, params.user.wallet],
     instructions: [instruction],
     config: params.config,
+    userId: params.user.userId,
     idempotencyKey: params.idempotencyKey,
   });
   if (!guarded.signature) {
@@ -1043,6 +1044,7 @@ export async function executeUsdcWager(
     signers: [params.relayer, params.user.wallet],
     instructions: plan.instructions,
     config: params.config,
+    userId: params.user.userId,
     idempotencyKey: params.idempotencyKey,
     dryRunOnly: params.dryRunOnly,
   });
@@ -1227,6 +1229,7 @@ export async function executeSolWager(
     instructions: jupiterInstructions,
     alts,
     config: params.config,
+    userId: params.user.userId,
     idempotencyKey: `${params.idempotencyKey}:jupiter`,
     dryRunOnly: params.dryRunOnly,
   });
@@ -1350,6 +1353,7 @@ export async function executeSolWager(
     signers: [params.relayer, params.user.wallet],
     instructions: plan.instructions,
     config: params.config,
+    userId: params.user.userId,
     idempotencyKey: `${params.idempotencyKey}:pmamm`,
   });
   if (!tx2.signature) {
@@ -1607,6 +1611,7 @@ export async function recoverPendingSolWagers(
             signers: [params.relayer, walletKeypair],
             instructions: plan.instructions,
             config: params.config,
+            userId: row.userId,
             idempotencyKey: `recover:${row.id}`,
           });
           if (!tx2.signature) {

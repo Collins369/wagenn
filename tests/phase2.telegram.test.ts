@@ -2822,15 +2822,32 @@ describe("P2.5-B5 — relayer alert stays internal", () => {
 });
 
 describe("P2.5-B5 — no Beta/unaudited strings in bots or rendered cards", () => {
-  test("static: src/bots/* contains zero Beta · PREDICT / unaudited", async () => {
+  test("static: onboarding-only disclosure; all other bot sources are Beta/unaudited-free", async () => {
+    const DISCLOSURE =
+      "Beta · unaudited — micro-stakes ($10–$100) recommended.";
     for (const file of listTs("src/bots")) {
       const source = await readRel(file);
+      // The retired Phase 2.5 card string never returns anywhere.
       expect(source).not.toContain("Beta · PREDICT");
-      expect(source).not.toContain("unaudited");
+      if (file.endsWith("/telegram.ts")) {
+        // The DM onboarding disclosure is the ONLY permitted "unaudited" text,
+        // and only on the NO_WALLET / WALLET_READY tray lines.
+        const unauditedLines = source
+          .split("\n")
+          .filter((line) => line.includes("unaudited"));
+        expect(unauditedLines.length).toBeGreaterThanOrEqual(1);
+        for (const line of unauditedLines) {
+          expect(line).toContain(DISCLOSURE);
+          expect(/No wallet yet|Wallet ready/.test(line)).toBe(true);
+        }
+      } else {
+        // cardRenderer.ts, discord.ts, etc. stay entirely disclosure-free.
+        expect(source).not.toContain("unaudited");
+      }
     }
   });
 
-  test("rendered DM/group cards contain zero Beta · PREDICT / unaudited", async () => {
+  test("rendered: onboarding shows the disclosure; public cards stay clean", async () => {
     const harness = makeHarness({
       db: makeWalletDb(walletUserRow()).db,
       loadMarketByCode: async () => marketLookup(),
@@ -2882,12 +2899,26 @@ describe("P2.5-B5 — no Beta/unaudited strings in bots or rendered cards", () =
       ),
     );
 
-    const rendered = harness.calls
+    const sentTexts = harness.calls
       .filter((entry) => entry.method === "sendMessage")
-      .map((entry) => String(entry.payload.text ?? ""))
+      .map((entry) => String(entry.payload.text ?? ""));
+    const onboarding = sentTexts
+      .filter((text) => /No wallet yet|Wallet ready/.test(text))
       .join("\n");
-    expect(rendered).not.toContain("Beta · PREDICT");
-    expect(rendered).not.toContain("unaudited");
+    const cards = sentTexts
+      .filter((text) => text.includes("Powered by Wagenn Markets"))
+      .join("\n");
+
+    // Onboarding carries the DM beta disclosure...
+    expect(onboarding.length).toBeGreaterThan(0);
+    expect(onboarding).toContain(
+      "Beta · unaudited — micro-stakes ($10–$100) recommended.",
+    );
+    expect(onboarding).not.toContain("Beta · PREDICT");
+    // ...but the rendered public market cards remain entirely clean.
+    expect(cards.length).toBeGreaterThan(0);
+    expect(cards).not.toContain("unaudited");
+    expect(cards).not.toContain("Beta · PREDICT");
   });
 });
 

@@ -2,6 +2,9 @@
 .env.*
 !.env.example
 node_modules/
-drizzle/
+# Phase 4: generated Drizzle migrations are committed source artifacts (the DB
+# strategy is `db:migrate`, not `db:push`). They must be tracked so the
+# Docker/GitHub build ships them and the runtime migrator (`scripts/migrate.ts`)
+# can apply them on deploy.
 *.log
 .DS_Store

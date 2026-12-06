@@ -457,13 +457,20 @@ function startRelayerAlertLoop(params: {
   }
 
   const tick = (): void => {
-    void checkRelayerBalance(connection, relayerPubkey, ({ lamports }) => {
-      const sol = Number(lamports) / 1_000_000_000;
-      // Internal operational telemetry stays in stdout logs — NEVER a TG DM.
-      consoleLogger.warn?.(
-        `relayer balance low: ${sol.toFixed(3)} SOL (below 0.25 SOL)`,
-      );
-    }).catch(() => undefined);
+    void checkRelayerBalance(
+      connection,
+      relayerPubkey,
+      ({ lamports }) => {
+        const sol = Number(lamports) / 1_000_000_000;
+        const thresholdSol =
+          Number(config.relayerLowBalanceLamports) / 1_000_000_000;
+        // Internal operational telemetry stays in stdout logs — NEVER a TG DM.
+        consoleLogger.warn?.(
+          `relayer balance low: ${sol.toFixed(3)} SOL (below ${thresholdSol.toFixed(3)} SOL)`,
+        );
+      },
+      config.relayerLowBalanceLamports,
+    ).catch(() => undefined);
   };
   tick();
   const timer = setInterval(tick, 60_000);
@@ -1111,10 +1118,53 @@ export async function start(): Promise<StartedServer> {
     }),
   });
 
+  let draining = false;
+  let inFlight = 0;
   const server = Bun.serve({
     port: config.port,
-    fetch: (request) => app.fetch(request),
+    fetch: async (request) => {
+      if (draining) {
+        return new Response("service unavailable", { status: 503 });
+      }
+      inFlight += 1;
+      try {
+        return await app.fetch(request);
+      } finally {
+        inFlight -= 1;
+      }
+    },
   });
+
+  // 7b) Register the Telegram webhook at boot (webhook mode only). Idempotent;
+  // logs host only — never the token/secret.
+  if (
+    telegram &&
+    config.tgMode === "webhook" &&
+    config.PUBLIC_BASE_URL &&
+    config.TG_WEBHOOK_SECRET
+  ) {
+    const base = config.PUBLIC_BASE_URL.replace(/\/+$/, "");
+    const webhookUrl = `${base}/webhook/tg`;
+    let host = "(invalid-url)";
+    try {
+      host = new URL(base).host;
+    } catch {
+      // Keep the redacted placeholder.
+    }
+    void telegram.bot.api
+      .setWebhook(webhookUrl, {
+        secret_token: config.TG_WEBHOOK_SECRET,
+        drop_pending_updates: false,
+      })
+      .then(() =>
+        console.log(`[${SERVICE_NAME}] telegram webhook registered (host=${host})`),
+      )
+      .catch((error) =>
+        console.warn(
+          `[${SERVICE_NAME}] telegram webhook registration failed (host=${host}, ${safeMessage(error)})`,
+        ),
+      );
+  }
 
   // 8) Polling mode (local VPS) starts the bot long-poll loop.
   if (telegram && config.tgMode === "polling") {
@@ -1132,6 +1182,13 @@ export async function start(): Promise<StartedServer> {
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    // Bounded in-flight drain: stop accepting NEW HTTP (503) and wait ≤3s for
+    // requests already in flight before worker/DB teardown. Never hangs.
+    draining = true;
+    const drainDeadline = Date.now() + 3_000;
+    while (inFlight > 0 && Date.now() < drainDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     if (alertTimer) clearInterval(alertTimer);
     // Ordered graceful teardown: workers → broadcaster → listener → discord →
     // telegram → HTTP server → DB pool.

@@ -400,3 +400,46 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - **Review findings (LOW) all `CLOSED`:** explicit already-linked guard/copy; New Code wallet recheck; transactional detach+bind with rollback; unlink nonce sweep on issue.
 - **Verification:** `typecheck` 0; `bun test` **616 pass / 0 fail** (3,758 expects, 17 files); `verify-phase3 --stage-a` **22/22** (9-command parity); zero drift on schema/`package.json`/`cardBroadcaster`; `.env` untracked; blueprint untouched; `docs/TASK.md` pre-existing M unstaged.
 - **Residual:** offline/fake-DB tier only — real Postgres transaction/`23505` and live Telegram/Discord flows unverified; `LinkCodeStore` is single-process in-memory (fine for current single Railway instance; multi-instance needs shared storage).
+
+---
+
+## [2026-12-06] Phase 4 Stage 1 — Launch Readiness (`PASS` at `$0`; Railway deploy not yet authorized)
+
+### 1. Objective & Scope
+- **Sources:** `docs/TASK.md` §10 (Phase 4), `docs/wagenn_blueprint.md` (v2.3, untouched), `docs/reports/phase_3_report.md`.
+- **Audit (`P4-A1`–`A4`, arch-worker, read-only):** `CIRCUIT_BREAKER: CLEAR` — no frozen-file change required; mandatory market USDC seed **`$0`** (<$15); D12 payout proofs feasible without schema migration.
+- **Build (`P4-B1`–`B3`):** production config/authority/velocity/alert/webhook; D12 claim-proof telemetry; Docker/migrations/SIGTERM; Discord global registration/purge.
+- **Verification (`P4-T1`–`T3`):** 27 new tests + `scripts/verify-phase4.ts --local/--live`.
+
+### 2. Key Changes
+- **Authority signing (F1):** removed the blanket `DEV_SAFETY_CAPS=false` refusal; added `MAX_AUTHORITY_SOL_LAMPORTS_PROD=50_000_000n` (0.05 SOL) per-op ceiling; dev market creation (40M) unchanged; whitelist/simulation/idempotency/velocity retained.
+- **Low-SOL alert:** `RELAYER_LOW_BALANCE_LAMPORTS` env (default 250M) + dynamic log; `.env.example` parity.
+- **Velocity:** per-user `5/min`, `40/day` wired into live `sendGuardedTransaction`; SOL wager = 2 tokens; dry-runs consume none.
+- **Webhook:** boot-time `setWebhook` (webhook mode) + `scripts/set-webhook.ts`; host-only logs.
+- **Disclosure:** DM onboarding “Beta · unaudited — micro-stakes ($10–$100) recommended.”; `/metrics` text aligned; cards remain beta-free.
+- **D12 payouts:** `scripts/claim-payout.ts` (dry-run default; live requires `--live --i-authorize-mainnet-spend` + `LIVE_TRADING_ENABLED=true`); claims winning custodial wallets; appends ` | claim: https://solscan.io/tx/<sig>` to `markets.resolution_proof_url` idempotently.
+- **Metrics:** `/api/metrics` + `/metrics` expose `resolutionProofUrl` + `claimProofUrls[]`; cards strip the claim segment.
+- **Discord:** global registration when `DISCORD_GUILD_ID` unset; `scripts/purge-guild-commands.ts`; 9-command surface preserved.
+- **Docker/DB:** committed `drizzle/0000…sql`; `scripts/migrate.ts` (programmatic migrator) + `scripts/start-prod.ts` (migrations at runtime, never build); Dockerfile runs `start-prod.ts`; `railway.json` healthcheck `/health`, 1 replica; bounded SIGTERM drain.
+- **Config:** `.gitignore` now tracks `drizzle/` (committed migrations).
+
+### 3. 50 USDC Float (audited)
+- Mandatory USDC seed per market: **$0**; `initializeMarket` costs **33,995,320 lamports (~0.034 SOL)** incl. Metaplex metadata; 6 markets ≈ **0.204 SOL**.
+- Markets resolve with zero liquidity (proven `WGN-5J88`), single- or two-sided `$10` bets; no protocol minimum.
+- $50 USDC float is ample; optional Co-Host seeds are reclaimable/at-risk, not mandatory.
+
+### 4. Verification (Final Tree, `$0`)
+- `bun run typecheck` → **0**
+- `bun test` → **645 pass / 0 fail**, 3,919 expects, 19 files
+- `verify-phase3.ts --stage-a` → **22/22**
+- `bun run scripts/verify-phase4.ts --local` → **24 PASS / 0 FAIL / 0 SKIP**
+- Frozen files (`schema.ts`, `package.json`, `cardBroadcaster.ts`) → **zero drift**
+- `.env` untracked; docs untouched; secret/PII scans clean.
+
+### 5. Residuals & Next Action
+- **R1 approved:** `.gitignore` tracks `drizzle/` (migrations are committed artifacts).
+- **R2:** runtime migrations assume a **fresh** Railway Postgres add-on; do not replay `0000` against the existing dev DB.
+- **R3:** SOL wager consumes 2 velocity tokens (conservative).
+- `scripts/claim-payout.ts`/`migrate.ts` are typechecked but not run against DB/chain; `--live` verifier implemented but not executed.
+- `docs/TASK.md` §10 still says “8-command surface” (actual 9 with `/link`) — docs fix pending.
+- **Status:** Phase 4 Stage 1 **`PASS` at `$0`**. Next: Stage 2 (`P4-B2` Railway deploy) requires explicit deploy authorization + production Variables + fresh Postgres; Stage 3 requires live-spend authorization/funding. **No push.**

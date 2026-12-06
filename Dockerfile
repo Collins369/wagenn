@@ -14,9 +14,15 @@ RUN bun install --frozen-lockfile --production
 # Application source and build-time configs (no secrets, no tests).
 COPY tsconfig.json drizzle.config.ts ./
 COPY src ./src
+# Committed Drizzle migrations + operational scripts. Migrations are applied at
+# container start (runtime), never at `docker build` (DB strategy is `db:migrate`).
+COPY drizzle ./drizzle
+COPY scripts ./scripts
 
 EXPOSE 3000
 
 USER bun
 
-CMD ["bun", "run", "src/index.ts"]
+# Healthcheck is driven by `railway.json` (`/health`). Migrations run at runtime
+# in start-prod.ts before the server boots.
+CMD ["bun", "run", "scripts/start-prod.ts"]

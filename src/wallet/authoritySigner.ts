@@ -22,6 +22,8 @@ import bs58 from "bs58";
 
 import {
   DEV_SAFETY_CAPS,
+  MARKET_CREATION_MAX_SOL_LAMPORTS,
+  MAX_AUTHORITY_SOL_LAMPORTS_PROD,
   MAX_TX_BYTES,
   type AppConfig,
 } from "../config";
@@ -159,20 +161,30 @@ export async function sendAuthorityTransaction(
   if (!config.authorityOpsEnabled) {
     throw new Error("AUTHORITY_OPS_ENABLED must be true for authority signing");
   }
-  if (!config.devSafetyCaps) {
-    // Fail closed: Phase 1 authority ops always run under dev caps.
-    throw new Error(
-      "Authority signing requires DEV_SAFETY_CAPS=true (refusing uncapped spend)",
-    );
-  }
+  // F1 (Phase 4): authority signing is permitted with dev caps OFF provided the
+  // per-op budget stays within the conservative production ceiling. The blanket
+  // dev-caps refusal was replaced; every other guard (whitelist, simulation,
+  // size, signatures, idempotency, velocity) still runs below.
   if (params.maxSolSpendLamports <= 0n) {
     throw new Error("Authority SOL spend budget must be positive");
   }
+  // Opt-in ceiling defaults to the dev wager cap (unchanged for existing callers).
   const authorityCeiling =
     params.maxAuthoritySolLamports ?? DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9;
-  if (params.maxSolSpendLamports > authorityCeiling) {
+  // Absolute per-op ceiling: dev still permits the measured market-creation
+  // budget (40M > the 30M wager cap); production is bounded by the prod ceiling.
+  const absoluteCeiling = config.devSafetyCaps
+    ? MARKET_CREATION_MAX_SOL_LAMPORTS
+    : MAX_AUTHORITY_SOL_LAMPORTS_PROD;
+  if (
+    params.maxSolSpendLamports > authorityCeiling ||
+    params.maxSolSpendLamports > absoluteCeiling
+  ) {
+    const cap = config.devSafetyCaps ? authorityCeiling : absoluteCeiling;
     throw new Error(
-      `Authority SOL spend budget exceeds the dev cap (${authorityCeiling}n lamports)`,
+      config.devSafetyCaps
+        ? `Authority SOL spend budget exceeds the dev cap (${cap}n lamports)`
+        : `Authority SOL spend budget exceeds the production authority cap (${cap}n lamports)`,
     );
   }
 
