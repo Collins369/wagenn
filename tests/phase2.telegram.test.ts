@@ -637,7 +637,7 @@ function quoteState(updatedAtMs = 1_000_000): PoolState {
 // ---------------------------------------------------------------------------
 
 describe("setMyCommands registers the Phase 3.5 command set", () => {
-  test("exactly 8 commands; ephemeral subset; no claim/withdraw/export", async () => {
+  test("exactly 9 commands; ephemeral subset; no claim/withdraw/export", async () => {
     const harness = makeHarness();
     await harness.bot.init();
 
@@ -655,12 +655,13 @@ describe("setMyCommands registers the Phase 3.5 command set", () => {
       "create",
       "help",
       "join",
+      "link",
       "portfolio",
       "resolve",
       "wager",
       "wallet",
     ]);
-    for (const name of ["wager", "wallet", "portfolio", "cap", "help"]) {
+    for (const name of ["wager", "wallet", "portfolio", "cap", "help", "link"]) {
       expect(byName.get(name)!.is_ephemeral).toBe(true);
     }
     for (const name of ["claim", "withdraw", "export"]) {

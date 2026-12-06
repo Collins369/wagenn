@@ -3,7 +3,7 @@
  *
  * Covers the hybrid public card + ephemeral ticket model, the production
  * preset ladder, shared USDC⇄SOL conversion (D6), the RESOLVED proof line,
- * command parity (exactly 8), retired `/withdraw`/`/claim`/`/export`, and a set
+ * command parity (exactly 9), retired `/withdraw`/`/claim`/`/export`, and a set
  * of D-number static invariants. Strictly $0/offline (no network/DB).
  */
 import { describe, expect, test } from "bun:test";
@@ -232,8 +232,8 @@ describe("proof line on RESOLVED cards", () => {
 // Command parity + retired commands (static)
 // ---------------------------------------------------------------------------
 
-describe("command parity (exactly 8) + retired commands", () => {
-  test("both menus expose the same 8; no withdraw/claim/export top-level", async () => {
+describe("command parity (exactly 9) + retired commands", () => {
+  test("both menus expose the same 9; no withdraw/claim/export top-level", async () => {
     const [dc, tg] = await Promise.all([
       readSrc("bots/discord.ts"),
       readSrc("bots/telegram.ts"),
@@ -247,6 +247,7 @@ describe("command parity (exactly 8) + retired commands", () => {
       "create",
       "resolve",
       "help",
+      "link",
     ];
     for (const n of names) {
       expect(dc).toContain(`setName("${n}")`);

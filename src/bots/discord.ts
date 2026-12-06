@@ -34,7 +34,7 @@ import {
   TextInputStyle,
 } from "discord.js";
 import { Routes } from "discord-api-types/v10";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 
 import {
   DEV_SAFETY_CAPS,
@@ -88,6 +88,7 @@ import {
   type ResolveSocialMarketParams,
   type ResolveSocialMarketResult,
 } from "./authorityOps";
+import { normalizeLinkCode, LinkCodeStore } from "./linkCodes";
 import {
   DiscordEditSkippedError,
   type DiscordCardApi,
@@ -190,6 +191,13 @@ export interface DiscordBotDeps {
   readonly scheduleDelete?: (fn: () => void, delayMs: number) => void;
   readonly operatorUserIds?: readonly string[];
   readonly nonceStore?: ConfirmNonceStore;
+  /** Shared Telegram→Discord link-code store (index passes one shared instance). */
+  readonly linkCodes?: LinkCodeStore;
+  /** Best-effort Telegram DM delivery (index wires via telegram.bot.api). */
+  readonly notifyTelegramUser?: (
+    tgId: bigint,
+    text: string,
+  ) => Promise<unknown> | unknown;
   /** Injected Discord client (tests / advanced wiring). */
   readonly client?: Client;
   /** Auto-login on `start()` (defaults to true when a token is configured). */
@@ -394,7 +402,16 @@ export function buildDiscordSlashCommands(): DiscordSlashCommand[] {
   const help = new SlashCommandBuilder()
     .setName("help")
     .setDescription("Show the command cheat-sheet");
-  return [wager, join, wallet, portfolio, cap, create, resolve, help].map(
+  const link = new SlashCommandBuilder()
+    .setName("link")
+    .setDescription("Link your Telegram account to this Discord account")
+    .addStringOption((option) =>
+      option
+        .setName("code")
+        .setDescription("Link code from the Wagenn Telegram bot (/link)")
+        .setRequired(false),
+    );
+  return [wager, join, wallet, portfolio, cap, create, resolve, help, link].map(
     (builder) => builder.toJSON() as unknown as DiscordSlashCommand,
   );
 }
@@ -484,27 +501,30 @@ export function buildWalletPanelButtons(): ActionRowBuilder<ButtonBuilder>[] {
 
 /**
  * Full-width ephemeral wallet control menu (Discord-only). All four options stay
- * visible.
+ * visible. State-invalid options cannot be greyed out (Discord has no per-option
+ * `disabled`), so they carry explanatory `description`s and are guarded by the
+ * handler:
+ *   - no wallet        ⇒ Export/Delete "Create a wallet first"
+ *   - has wallet       ⇒ Generate "Wallet already created"
+ *   - linked to TG     ⇒ Generate/Import/Delete "Linked to Telegram — unlink first"
  *
- * NOTE: discord.js 14.28.1 / the Discord API have no per-option `disabled`
- * field, so state-invalid options cannot be greyed out. The enforceable
- * equivalent is used instead: invalid options carry an explanatory
- * `description`, and the handler guards reject them (generate → shows the
- * existing panel; export/delete without a wallet → "No wallet is linked").
- *   - no wallet  ⇒ Export/Delete explain "Create a wallet first"
- *   - has wallet ⇒ Generate explains "Wallet already created"
+ * When `linkedToTelegram` the menu customId is suffixed `:linked` so the handler
+ * can enforce the linked guards without a DB read before `showModal`.
  */
 export function buildWalletMenu(
   hasWallet: boolean,
+  linkedToTelegram = false,
 ): ActionRowBuilder<StringSelectMenuBuilder> {
   const generate = new StringSelectMenuOptionBuilder()
     .setLabel("🆕 Generate Wallet")
     .setValue("generate");
-  if (hasWallet) generate.setDescription("Wallet already created");
+  if (linkedToTelegram) generate.setDescription("Linked to Telegram — manage there");
+  else if (hasWallet) generate.setDescription("Wallet already created");
 
   const importKey = new StringSelectMenuOptionBuilder()
     .setLabel("🔑 Import Private Key")
     .setValue("import");
+  if (linkedToTelegram) importKey.setDescription("Linked to Telegram — manage there");
 
   const exportKey = new StringSelectMenuOptionBuilder()
     .setLabel("📤 Export Private Key")
@@ -514,10 +534,11 @@ export function buildWalletMenu(
   const remove = new StringSelectMenuOptionBuilder()
     .setLabel("🗑️ Delete Wallet")
     .setValue("delete");
-  if (!hasWallet) remove.setDescription("Create a wallet first");
+  if (linkedToTelegram) remove.setDescription("Linked to Telegram — unlink first");
+  else if (!hasWallet) remove.setDescription("Create a wallet first");
 
   const menu = new StringSelectMenuBuilder()
-    .setCustomId("d:wallet:menu")
+    .setCustomId(linkedToTelegram ? "d:wallet:menu:linked" : "d:wallet:menu")
     .setPlaceholder("Manage your wallet")
     .setMinValues(1)
     .setMaxValues(1)
@@ -656,6 +677,7 @@ export function createDiscordCardApiFromClient(client: Client): DiscordCardApi {
 export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
   const now = deps.now ?? Date.now;
   const nonceStore = deps.nonceStore ?? new ConfirmNonceStore();
+  const linkCodes = deps.linkCodes ?? new LinkCodeStore();
   const logger = deps.logger;
   const client =
     deps.client ??
@@ -838,8 +860,9 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     await deferEphemeral(interaction);
     const user = await loadUser(interaction.user.id);
     const hasWallet = Boolean(user?.walletPubkey);
+    const linked = user?.tgId != null;
     // Full-width select menu replaces the action-button rows in BOTH states.
-    const components: unknown[] = [buildWalletMenu(hasWallet)];
+    const components: unknown[] = [buildWalletMenu(hasWallet, linked)];
     if (hasWallet) {
       // Keep the deposit-address copy affordance alongside the menu.
       components.push(
@@ -851,13 +874,10 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         ),
       );
     }
-    await replyEphemeral(
-      interaction,
-      hasWallet
-        ? `💼 **Wallet**\n\`${user?.walletPubkey}\``
-        : "No wallet yet. Create a new wallet or import an existing key.",
-      components,
-    );
+    const text = hasWallet
+      ? `💼 **Wallet**${linked ? "\n🔗 Linked to Telegram" : ""}\n\`${user?.walletPubkey}\``
+      : "No wallet yet. Create or import a wallet here, or link your Telegram wallet with `/link` (get a code via `/link` in the Telegram bot DM).";
+    await replyEphemeral(interaction, text, components);
   }
 
   // ---- /portfolio ---------------------------------------------------------
@@ -1064,8 +1084,252 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       "/cap <usd> — set your per-transaction cap\n" +
       "/create <spec> — create a market (operators)\n" +
       "/resolve <code> <YES|NO> — resolve a SOCIAL market (operators)\n" +
+      "/link [code] — link your Telegram account\n" +
       "/help — this help";
     await replyEphemeral(interaction, help);
+  }
+
+  // ---- /link (Telegram ⇄ Discord account linking) ------------------------
+
+  async function loadUserByTgId(tgId: bigint) {
+    try {
+      const rows = await deps.db
+        .select()
+        .from(users)
+        .where(eq(users.tgId, tgId))
+        .limit(1);
+      return rows[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  const DISCORD_UNLINK_TTL_MS = 60_000;
+  const discordUnlinkNonces = new Map<
+    string,
+    { rowId: string; discordId: bigint; expiresAtMs: number }
+  >();
+
+  function issueDiscordUnlinkNonce(rowId: string, discordId: bigint): string {
+    const nowMs = now();
+    // TTL hygiene: drop expired entries so they don't linger to capacity.
+    for (const [key, entry] of discordUnlinkNonces) {
+      if (nowMs >= entry.expiresAtMs) discordUnlinkNonces.delete(key);
+    }
+    if (discordUnlinkNonces.size >= 1_000) {
+      const oldest = discordUnlinkNonces.keys().next();
+      if (!oldest.done) discordUnlinkNonces.delete(oldest.value);
+    }
+    const nonce = Bun.randomUUIDv7();
+    discordUnlinkNonces.set(nonce, {
+      rowId,
+      discordId,
+      expiresAtMs: nowMs + DISCORD_UNLINK_TTL_MS,
+    });
+    return nonce;
+  }
+
+  function consumeDiscordUnlinkNonce(
+    nonce: string,
+    discordId: bigint,
+  ): string | null {
+    const entry = discordUnlinkNonces.get(nonce);
+    if (!entry) return null;
+    discordUnlinkNonces.delete(nonce);
+    if (now() >= entry.expiresAtMs) return null;
+    if (entry.discordId !== discordId) return null;
+    return entry.rowId;
+  }
+
+  async function handleDiscordUnlinkPrompt(
+    interaction: DiscordInteractionLike,
+  ): Promise<void> {
+    await deferEphemeral(interaction);
+    const caller = BigInt(interaction.user.id);
+    const callerRow = await loadUser(interaction.user.id);
+    if (!callerRow || callerRow.tgId == null) {
+      await replyEphemeral(interaction, "This Discord account is not linked to Telegram.");
+      return;
+    }
+    const nonce = issueDiscordUnlinkNonce(callerRow.id, caller);
+    await replyEphemeral(
+      interaction,
+      "⚠️ **Unlink Discord?**\nYour wallet, keys, and trade history are preserved.",
+      toDiscordComponents([
+        [
+          {
+            text: "⚠️ Confirm Unlink",
+            style: "danger",
+            callbackData: `d:link:unlinkyes:${nonce}`,
+          },
+          { text: "← Cancel", style: "primary", callbackData: "d:link:cancel" },
+        ],
+      ]),
+    );
+  }
+
+  async function handleDiscordUnlinkConfirm(
+    interaction: DiscordInteractionLike,
+    nonce: string,
+  ): Promise<void> {
+    await deferEphemeral(interaction);
+    const caller = BigInt(interaction.user.id);
+    const rowId = consumeDiscordUnlinkNonce(nonce, caller);
+    if (!rowId) {
+      await replyEphemeral(interaction, "This confirmation expired. Run `/link` again.");
+      return;
+    }
+    try {
+      await deps.db
+        .update(users)
+        .set({ discordId: null, updatedAt: new Date() })
+        .where(and(eq(users.id, rowId), eq(users.discordId, caller)));
+    } catch {
+      await replyEphemeral(interaction, "Unlinking failed. Please try again.");
+      return;
+    }
+    await replyEphemeral(
+      interaction,
+      "✅ Discord unlinked. Your wallet is unchanged.",
+    );
+  }
+
+  async function linkWithCode(
+    interaction: ChatInputLike,
+    rawCode: string,
+  ): Promise<void> {
+    const caller = BigInt(interaction.user.id);
+    const consumed = linkCodes.consume(normalizeLinkCode(rawCode));
+    if (!consumed) {
+      // Generic: never reveal whether a code exists.
+      await replyEphemeral(interaction, "Invalid or expired link code.");
+      return;
+    }
+    const tgId = consumed.tgUserId;
+    const target = await loadUserByTgId(tgId);
+    if (!target) {
+      await replyEphemeral(interaction, "Invalid or expired link code.");
+      return;
+    }
+    if (target.discordId != null && target.discordId !== caller) {
+      await replyEphemeral(
+        interaction,
+        "That Telegram account is already linked to another Discord account.",
+      );
+      return;
+    }
+    if (target.discordId === caller) {
+      await replyEphemeral(
+        interaction,
+        `✅ Already linked.\nShared wallet: \`${target.walletPubkey ?? "(no wallet yet)"}\``,
+      );
+      return;
+    }
+    // Explicit guard: the caller's Discord account is already linked to a
+    // DIFFERENT Telegram account (distinct from a genuine standalone row).
+    const callerRow = await loadUser(interaction.user.id);
+    const needsDetach = Boolean(callerRow && callerRow.id !== target.id);
+    if (callerRow && callerRow.id !== target.id) {
+      if (callerRow.tgId != null) {
+        await replyEphemeral(
+          interaction,
+          "This Discord account is already linked to a Telegram account. Unlink it first with `/link`.",
+        );
+        return;
+      }
+      // Genuine standalone row: never orphan keys.
+      const hasKeys = Boolean(
+        callerRow.walletPubkey ||
+          callerRow.encSecretKeyB64 ||
+          callerRow.encIvB64 ||
+          callerRow.encAuthTagB64,
+      );
+      if (hasKeys) {
+        await replyEphemeral(
+          interaction,
+          "You already have a standalone Discord wallet. Export and delete it first (via `/wallet`) before linking to Telegram.",
+        );
+        return;
+      }
+    }
+    // Detach (walletless standalone) + bind the canonical TG row. When the DB
+    // client exposes `transaction`, both run atomically so a failed bind rolls
+    // the detach back; otherwise they run sequentially (see handoff note).
+    const runMutation = async (exec: {
+      update: (table: typeof users) => any;
+    }): Promise<void> => {
+      if (needsDetach && callerRow) {
+        await exec
+          .update(users)
+          .set({ discordId: null, updatedAt: new Date() })
+          .where(and(eq(users.id, callerRow.id), eq(users.discordId, caller)));
+      }
+      // Bind the canonical Telegram row (CAS on discord_id IS NULL).
+      await exec
+        .update(users)
+        .set({ discordId: caller, updatedAt: new Date() })
+        .where(and(eq(users.id, target.id), isNull(users.discordId)));
+    };
+    try {
+      const txn = (deps.db as { transaction?: unknown }).transaction;
+      if (needsDetach && typeof txn === "function") {
+        await deps.db.transaction(async (tx) => runMutation(tx as never));
+      } else {
+        await runMutation(deps.db);
+      }
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code === "23505") {
+        await replyEphemeral(
+          interaction,
+          "That account is already linked. Please try again.",
+        );
+        return;
+      }
+      await replyEphemeral(interaction, "Linking failed. Please try again.");
+      return;
+    }
+    await replyEphemeral(
+      interaction,
+      `✅ **Linked to Telegram!**\nShared wallet: \`${target.walletPubkey ?? "(no wallet yet)"}\``,
+    );
+    try {
+      await deps.notifyTelegramUser?.(
+        tgId,
+        "✅ Discord linked successfully to your Wagenn wallet.",
+      );
+    } catch {
+      // Best-effort DM; never block on it.
+    }
+  }
+
+  async function handleLinkCommand(interaction: ChatInputLike): Promise<void> {
+    await deferEphemeral(interaction);
+    const rawCode = interaction.options.getString("code") ?? "";
+    if (rawCode.trim().length > 0) {
+      await linkWithCode(interaction, rawCode);
+      return;
+    }
+    const callerRow = await loadUser(interaction.user.id);
+    if (callerRow?.tgId != null) {
+      await replyEphemeral(
+        interaction,
+        `🔗 **Linked to Telegram**\nShared wallet: \`${callerRow.walletPubkey ?? "(no wallet yet)"}\``,
+        toDiscordComponents([
+          [
+            {
+              text: "🔓 Unlink Discord",
+              style: "danger",
+              callbackData: "d:link:unlink",
+            },
+          ],
+        ]),
+      );
+      return;
+    }
+    await replyEphemeral(
+      interaction,
+      "To link your Telegram and Discord accounts:\n1) In a DM with the Wagenn Telegram bot, run `/link` to get a code.\n2) Return here and run `/link code:CODE`.",
+    );
   }
 
   // ---- /join --------------------------------------------------------------
@@ -1430,6 +1694,13 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     }
     if (customId === "d:wallet:generate") {
       const user = await loadUser(interaction.user.id);
+      if (user?.tgId != null) {
+        await replyEphemeral(
+          interaction,
+          "🔗 Unavailable while linked to Telegram; unlink first or manage your wallet in Telegram.",
+        );
+        return;
+      }
       if (user?.walletPubkey) {
         await replyEphemeral(
           interaction,
@@ -1537,6 +1808,14 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         await replyEphemeral(interaction, "No wallet is linked to this account.");
         return;
       }
+      if (user.tgId != null) {
+        // Never delete the canonical Telegram-linked wallet from Discord.
+        await replyEphemeral(
+          interaction,
+          "🔗 This wallet is linked to Telegram. Unlink first (run `/link` → Unlink Discord) or manage it in Telegram.",
+        );
+        return;
+      }
       if (!deps.deleteWallet) {
         await replyEphemeral(interaction, "Wallet deletion is unavailable right now.");
         return;
@@ -1584,6 +1863,14 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         await replyEphemeral(interaction, "No wallet is linked to this account.");
         return;
       }
+      if (user.tgId != null) {
+        // Hard guard: the real delete handler must never delete a linked row.
+        await replyEphemeral(
+          interaction,
+          "🔗 This wallet is linked to Telegram. Unlink first before deleting.",
+        );
+        return;
+      }
       if (!deps.deleteWallet) {
         await replyEphemeral(interaction, "Wallet deletion is unavailable right now.");
         return;
@@ -1627,6 +1914,21 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     interaction: SelectMenuLike,
   ): Promise<void> {
     const choice = interaction.values[0] ?? "";
+    const linked = interaction.customId.endsWith(":linked");
+    if (linked && (choice === "generate" || choice === "import" || choice === "delete")) {
+      // Enforced from render-time linked state — no DB read before showModal.
+      const action =
+        choice === "delete"
+          ? "deleting"
+          : choice === "import"
+            ? "importing a wallet"
+            : "creating a wallet";
+      await replyEphemeral(
+        interaction,
+        `🔗 This wallet is linked to Telegram. Unlink first (run \`/link\` → Unlink Discord, or manage it in Telegram) before ${action}.`,
+      );
+      return;
+    }
     if (choice === "import") {
       // LOCKED: showModal IMMEDIATELY, before any deferReply/DB call.
       await interaction.showModal(buildImportKeyModal());
@@ -2308,6 +2610,9 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         case "help":
           await handleHelpCommand(interaction);
           return;
+        case "link":
+          await handleLinkCommand(interaction);
+          return;
         default:
           await replyEphemeral(interaction, "Unknown command.");
       }
@@ -2316,6 +2621,25 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       const customId = interaction.customId;
       if (customId.startsWith("d:wallet:")) {
         await handleWalletButton(interaction);
+        return;
+      }
+      if (customId.startsWith("d:link:")) {
+        if (customId === "d:link:unlink") {
+          await handleDiscordUnlinkPrompt(interaction);
+          return;
+        }
+        if (customId === "d:link:cancel") {
+          await replyEphemeral(interaction, "Cancelled.");
+          return;
+        }
+        if (customId.startsWith("d:link:unlinkyes:")) {
+          await handleDiscordUnlinkConfirm(
+            interaction,
+            customId.slice("d:link:unlinkyes:".length),
+          );
+          return;
+        }
+        await replyEphemeral(interaction, "This action is no longer available.");
         return;
       }
       if (customId === "d:ticket:cancel") {
@@ -2343,7 +2667,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       await handleCardButton(interaction, decoded);
     },
     async handleSelectMenu(interaction) {
-      if (interaction.customId === "d:wallet:menu") {
+      if (interaction.customId.startsWith("d:wallet:menu")) {
         await handleWalletMenuSelect(interaction);
         return;
       }

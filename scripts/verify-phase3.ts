@@ -576,7 +576,7 @@ async function checkPhase35Commands(): Promise<void> {
     dc = await read("src/bots/discord.ts");
     tg = await read("src/bots/telegram.ts");
   } catch (error) {
-    fail("phase3.5: 8-command parity", safeError(error));
+    fail("phase3.5: 9-command parity", safeError(error));
     return;
   }
   const names = [
@@ -588,6 +588,7 @@ async function checkPhase35Commands(): Promise<void> {
     "create",
     "resolve",
     "help",
+    "link",
   ];
   const missing = names.filter(
     (n) => !dc.includes(`setName("${n}")`) || !tg.includes(`bot.command("${n}"`),
@@ -598,12 +599,12 @@ async function checkPhase35Commands(): Promise<void> {
   );
   if (missing.length === 0 && banned.length === 0) {
     pass(
-      "phase3.5: 8-command parity",
-      "discord+telegram exact 8; no withdraw/claim/export top-level",
+      "phase3.5: 9-command parity",
+      "discord+telegram exact 9; no withdraw/claim/export top-level",
     );
   } else {
     fail(
-      "phase3.5: 8-command parity",
+      "phase3.5: 9-command parity",
       `missing=[${missing.join(",")}] banned=[${banned.join(",")}]`,
     );
   }

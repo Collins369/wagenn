@@ -83,6 +83,7 @@ import {
   registerDiscordCommands,
   type DiscordBotHandle,
 } from "./bots/discord";
+import { LinkCodeStore } from "./bots/linkCodes";
 import { PythResolver } from "./workers/pythResolver";
 import {
   renderCard,
@@ -572,11 +573,14 @@ export async function start(): Promise<StartedServer> {
   // The adapter is created right after the bot; the refresh closure uses it so
   // `telegram.ts` never calls `editMessageText` itself.
   let cardEditAdapter: CardEditAdapter | undefined;
+  // One shared link-code store across BOTH bots.
+  const linkCodes = new LinkCodeStore();
   const telegram = config.TG_BOT_TOKEN
     ? createTelegramBot(config, {
         db,
         logger: consoleLogger,
         operatorUserIds: operatorResolution.operatorUserIds,
+        linkCodes,
         connection,
         pmammClient: client,
         refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
@@ -797,6 +801,16 @@ export async function start(): Promise<StartedServer> {
         pmammClient: client,
         logger: consoleLogger,
         operatorUserIds: config.adminDiscordUserIds,
+        linkCodes,
+        // Best-effort Telegram DM confirmation for a successful /link.
+        notifyTelegramUser: async (tgId, text) => {
+          if (!telegram) return;
+          try {
+            await telegram.bot.api.sendMessage(String(tgId), text);
+          } catch {
+            // Best-effort; never block linking on DM delivery.
+          }
+        },
         createMarket: ({ raw }) => discordAuthority.createMarket({ raw }),
         resolveSocialMarket: async (request) => {
           const result = await resolveSocialMarket({

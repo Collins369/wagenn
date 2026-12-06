@@ -84,6 +84,7 @@ import {
   type ConfirmBinding,
   type ConfirmNonceMeta,
 } from "./confirmNonce";
+import { LinkCodeStore } from "./linkCodes";
 import { OperatorDisabledError } from "./authorityOps";
 import {
   resolveSocialMarket as defaultResolveSocialMarket,
@@ -174,6 +175,8 @@ export interface TelegramBotDeps {
     marketPda: string,
   ) => Promise<{ missingAtaCount: number; rentReimbUsdcE6: bigint }>;
   readonly nonceStore?: ConfirmNonceStore;
+  /** Shared Telegram→Discord link-code store (index passes one shared instance). */
+  readonly linkCodes?: LinkCodeStore;
   /** Explicit operator allowlist for /wager (in addition to ADMIN_TG_CHAT_ID). */
   readonly operatorUserIds?: Array<string | number | bigint>;
   /** Live SOL/USD (micro-USD) used to convert USDC↔SOL quote previews. */
@@ -314,6 +317,7 @@ export function createTelegramBot(
   const bot = new Bot(token);
   const now = deps.now ?? Date.now;
   const nonceStore = deps.nonceStore ?? new ConfirmNonceStore();
+  const linkCodes = deps.linkCodes ?? new LinkCodeStore();
   const logger = deps.logger;
 
   let ephemeralUnsupportedStreak = 0;
@@ -1224,11 +1228,20 @@ export function createTelegramBot(
       keyboard,
     );
 
+    // Conditional link nudge: derive linked state here (least invasive) so every
+    // WALLET_HOME / post-provision render stays in sync.
+    const fromId = ctx.from?.id;
+    const walletUser = fromId != null ? await loadUser(BigInt(fromId)) : null;
+    const subtitle =
+      walletUser?.discordId != null
+        ? "You can add funds to your wallet address."
+        : "Link your Discord with /link for a cross-platform experience.";
+
     await ctx.api.sendMessage(
       chatId,
       `🏦 <b>Wallet Card</b>\n<code>${escapeTelegramHtml(
         shortenAddress(walletPubkey),
-      )}</code>`,
+      )}</code>\n<i>${escapeTelegramHtml(subtitle)}</i>`,
       {
         parse_mode: "HTML",
         reply_markup: toInlineKeyboard([
@@ -2239,6 +2252,24 @@ export function createTelegramBot(
         return;
       }
       await answerQuiet(ctx);
+      // Account-link callbacks (own namespace, one answer already sent).
+      if (raw === "x:link:new") {
+        await handleLinkNewCode(ctx);
+        return;
+      }
+      if (raw === "x:link:cancel") {
+        await handleLinkCancel(ctx);
+        return;
+      }
+      if (raw === "x:link:unlink") {
+        await handleLinkUnlinkPrompt(ctx);
+        return;
+      }
+      const linkUnlinkYes = /^x:link:unlinkyes:(.+)$/.exec(raw);
+      if (linkUnlinkYes) {
+        await handleLinkUnlinkConfirm(ctx, linkUnlinkYes[1] ?? "");
+        return;
+      }
       const tktAsset = /^x:tktasset:([^:]+):([yn])$/.exec(raw);
       if (tktAsset) {
         await handleTicketAssetToggle(
@@ -3105,6 +3136,224 @@ export function createTelegramBot(
       .catch(() => undefined);
   }
 
+  // ---- /link (Telegram ⇄ Discord account linking) ------------------------
+
+  const LINK_UNLINK_TTL_MS = 60_000;
+  const linkUnlinkNonces = new Map<
+    string,
+    { tgId: bigint; expiresAtMs: number }
+  >();
+
+  function issueLinkUnlinkNonce(tgId: bigint): string {
+    const nowMs = now();
+    // TTL hygiene: drop expired entries so they don't linger to capacity.
+    for (const [key, entry] of linkUnlinkNonces) {
+      if (nowMs >= entry.expiresAtMs) linkUnlinkNonces.delete(key);
+    }
+    if (linkUnlinkNonces.size >= 1_000) {
+      const oldest = linkUnlinkNonces.keys().next();
+      if (!oldest.done) linkUnlinkNonces.delete(oldest.value);
+    }
+    const nonce = Bun.randomUUIDv7();
+    linkUnlinkNonces.set(nonce, {
+      tgId,
+      expiresAtMs: nowMs + LINK_UNLINK_TTL_MS,
+    });
+    return nonce;
+  }
+
+  function consumeLinkUnlinkNonce(nonce: string, tgId: bigint): boolean {
+    const entry = linkUnlinkNonces.get(nonce);
+    if (!entry) return false;
+    linkUnlinkNonces.delete(nonce);
+    if (now() >= entry.expiresAtMs) return false;
+    return entry.tgId === tgId;
+  }
+
+  function linkCodeMessage(code: string): string {
+    return (
+      `🔗 <b>Your Discord link code</b>\n<code>${escapeTelegramHtml(code)}</code>\n\n` +
+      `In Discord, run <code>/link code:${escapeTelegramHtml(code)}</code> within 5 minutes.`
+    );
+  }
+
+  function linkCodeKeyboard(): CardButton[][] {
+    return [
+      [
+        { text: "🔄 New Code", style: "primary", callbackData: "x:link:new" },
+        { text: "❌ Cancel", style: "danger", callbackData: "x:link:cancel" },
+      ],
+    ];
+  }
+
+  async function handleLinkCommand(ctx: Context): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    if (ctx.chat?.type !== "private" || ctx.chat?.id == null) {
+      // Codes are DM-only; nudge the caller privately.
+      await sendDm(
+        ctx,
+        "Open a private chat with me and run /link to get a Discord link code.",
+      );
+      return;
+    }
+    const tgId = BigInt(from.id);
+    const user = await loadUser(tgId);
+    if (!user?.walletPubkey) {
+      await ctx.reply("Open /wallet to create or import a wallet first.");
+      return;
+    }
+    if (user.discordId != null) {
+      await ctx.api.sendMessage(
+        ctx.chat.id,
+        "🔗 <b>Discord linked</b>\nYour Discord account is linked to this wallet. Unlink to use a different Discord account.",
+        {
+          parse_mode: "HTML",
+          reply_markup: toInlineKeyboard([
+            [
+              {
+                text: "🔓 Unlink Discord",
+                style: "danger",
+                callbackData: "x:link:unlink",
+              },
+            ],
+          ]),
+        },
+      );
+      return;
+    }
+    const code = linkCodes.issue(tgId);
+    await ctx.api.sendMessage(ctx.chat.id, linkCodeMessage(code), {
+      parse_mode: "HTML",
+      reply_markup: toInlineKeyboard(linkCodeKeyboard()),
+    });
+  }
+
+  async function handleLinkNewCode(ctx: Context): Promise<void> {
+    const from = ctx.from;
+    const chatId = ctx.chat?.id;
+    if (!from || chatId == null) return;
+    const tgId = BigInt(from.id);
+    const user = await loadUser(tgId);
+    if (!user?.walletPubkey) {
+      await ctx.reply("Open /wallet to create or import a wallet first.");
+      return;
+    }
+    if (user.discordId != null) {
+      await ctx.reply("Discord is already linked to this wallet.");
+      return;
+    }
+    const code = linkCodes.issue(tgId);
+    // Replace the previous link card (delete + resend; never edit cards here).
+    const message = ctx.callbackQuery?.message;
+    if (message) {
+      try {
+        await ctx.api.deleteMessage(chatId, message.message_id);
+      } catch {
+        // Already gone.
+      }
+    }
+    await ctx.api.sendMessage(chatId, linkCodeMessage(code), {
+      parse_mode: "HTML",
+      reply_markup: toInlineKeyboard(linkCodeKeyboard()),
+    });
+  }
+
+  async function handleLinkCancel(ctx: Context): Promise<void> {
+    const chatId = ctx.chat?.id;
+    const message = ctx.callbackQuery?.message;
+    if (chatId != null && message) {
+      try {
+        await ctx.api.deleteMessage(chatId, message.message_id);
+        return;
+      } catch {
+        // Fall through to a DM acknowledgement.
+      }
+    }
+    await sendDm(ctx, "Cancelled.");
+  }
+
+  async function handleLinkUnlinkPrompt(ctx: Context): Promise<void> {
+    const from = ctx.from;
+    const chatId = ctx.chat?.id;
+    if (!from || chatId == null) return;
+    const tgId = BigInt(from.id);
+    const user = await loadUser(tgId);
+    if (!user || user.discordId == null) {
+      await ctx.reply("No Discord account is linked.");
+      return;
+    }
+    const nonce = issueLinkUnlinkNonce(tgId);
+    const text =
+      "⚠️ <b>Unlink Discord?</b>\nYour wallet, keys, and trade history are preserved.";
+    const keyboard = toInlineKeyboard([
+      [
+        {
+          text: "⚠️ Confirm Unlink",
+          style: "danger",
+          callbackData: `x:link:unlinkyes:${nonce}`,
+        },
+        {
+          text: "← Cancel",
+          style: "primary",
+          callbackData: "x:link:cancel",
+        },
+      ],
+    ]);
+    // Replace the link card in place via delete + resend (no card editing here).
+    const message = ctx.callbackQuery?.message;
+    if (message) {
+      try {
+        await ctx.api.deleteMessage(chatId, message.message_id);
+      } catch {
+        // Already gone.
+      }
+    }
+    await ctx.api.sendMessage(chatId, text, {
+      parse_mode: "HTML",
+      reply_markup: keyboard,
+    });
+  }
+
+  async function handleLinkUnlinkConfirm(
+    ctx: Context,
+    nonce: string,
+  ): Promise<void> {
+    const from = ctx.from;
+    const chatId = ctx.chat?.id;
+    if (!from || chatId == null) return;
+    const tgId = BigInt(from.id);
+    if (!consumeLinkUnlinkNonce(nonce, tgId)) {
+      await ctx.reply("This confirmation expired. Run /link again.");
+      return;
+    }
+    if (!hasUpdate(deps.db)) {
+      await ctx.reply("Unlinking is unavailable right now.");
+      return;
+    }
+    try {
+      await deps.db
+        .update(users)
+        .set({ discordId: null, updatedAt: new Date() })
+        .where(eq(users.tgId, tgId));
+    } catch {
+      await ctx.reply("Unlinking failed. Please try again.");
+      return;
+    }
+    const message = ctx.callbackQuery?.message;
+    if (message) {
+      try {
+        await ctx.api.deleteMessage(chatId, message.message_id);
+      } catch {
+        // Already gone.
+      }
+    }
+    await ctx.api.sendMessage(
+      chatId,
+      "✅ Discord unlinked. Your wallet is unchanged.",
+    );
+  }
+
   async function handleHelpCommand(ctx: Context): Promise<void> {
     const help =
       "⚡ <b>Wagenn help</b>\n" +
@@ -3115,6 +3364,7 @@ export function createTelegramBot(
       "/cap &lt;usd&gt; — set your per-transaction cap\n" +
       "/create &lt;spec&gt; — create a market (operators)\n" +
       "/resolve &lt;code&gt; &lt;YES|NO&gt; — resolve a SOCIAL market (operators)\n" +
+      "/link — link your Discord account\n" +
       "/help — this help";
     if (ctx.chat?.type === "private") {
       await ctx.reply(help, { parse_mode: "HTML" });
@@ -3454,6 +3704,9 @@ export function createTelegramBot(
       case "help":
         await handleHelpCommand(ctx);
         return true;
+      case "link":
+        await handleLinkCommand(ctx);
+        return true;
       default:
         return false;
     }
@@ -3470,6 +3723,7 @@ export function createTelegramBot(
   bot.command("join", (ctx) => handleJoinCommand(ctx));
   bot.command("resolve", (ctx) => handleResolveCommand(ctx));
   bot.command("help", handleHelpCommand);
+  bot.command("link", handleLinkCommand);
   bot.on("message:text", async (ctx) => {
     const text = ctx.message?.text ?? "";
     if (text.startsWith("/")) {
@@ -3531,6 +3785,11 @@ export function createTelegramBot(
         {
           command: "help",
           description: "Show the command cheat-sheet",
+          is_ephemeral: true,
+        },
+        {
+          command: "link",
+          description: "Link your Discord account",
           is_ephemeral: true,
         },
       ]);

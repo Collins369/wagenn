@@ -397,7 +397,7 @@ function withRecording(bot: BotDeps): DiscordBotDeps {
 // ---------------------------------------------------------------------------
 
 describe("Discord slash commands", () => {
-  test("defines exactly the eight Phase 3.5 commands", () => {
+  test("defines exactly the nine Phase 3.5 commands", () => {
     const commands = buildDiscordSlashCommands();
     const names = commands.map((c) => c.name).sort();
     expect(names).toEqual([
@@ -405,6 +405,7 @@ describe("Discord slash commands", () => {
       "create",
       "help",
       "join",
+      "link",
       "portfolio",
       "resolve",
       "wager",
