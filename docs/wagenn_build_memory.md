@@ -374,3 +374,11 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - **`/wallet` full-width `StringSelectMenu`** (`d:wallet:menu`) in `src/bots/discord.ts`: Generate / Import / Export / Delete; import → immediate `showModal()` before any defer/DB; export/delete route into the existing 2-step warning/confirmation flows; address + Deposit copy retained. Platform limitation: discord.js 14.28.1 has no per-option `disabled`, so invalid options stay visible with explanatory descriptions + handler guards.
 - **Verification:** typecheck `0`; `bun test` **544 pass / 0 fail** (2,491 expects); `verify-phase3 --stage-a` **22/22**; zero drift on schema/`package.json`/`cardBroadcaster`; scans clean. Local commit (blueprint excluded); **no push**.
 - **Residual:** cosmetic padding is presentation-only; Discord live rendering and gateway select/modal behavior remain unverified at `$0` (Phase 4 live smoke).
+
+### 7. Terminal-Card Hygiene + `$0` Live Gateway Smoke (2026-12-06)
+- **Fix (`b6c5e78`):** `[🔗 Co-Host]` omitted on `LOCKED`/`RESOLVED`/`REFUNDED` in both builders; stale `c:<CODE>` handlers load the market and fail closed with an ephemeral "market is closed" message; `src/index.ts` now registers Discord guild commands at boot (guild-scoped PUT, secret-safe warning).
+- **Spend audit:** all on-chain paths fail closed/no-broadcast with flags false (wager executor `src/index.ts:255`; `sendGuardedTransaction` `manager.ts:2597` simulation-only; `/create`+`/resolve` authority gates; `/join cohost` fail; Pyth not started; withdrawal inert). `DEV_SAFETY_CAPS=false` preview renders the `$10–$100` ladder but cannot sign/broadcast.
+- **Live smoke (`$0`):** `/health` phase 3, `discordReady:true`, flags false; Discord guild commands exactly 8 + global 0; Telegram 8 with correct `is_ephemeral`; log scan clean; clean SIGTERM; `.env` untouched.
+- **Verification:** `typecheck` 0; `bun test` **556/556**; verifier **22/22**; zero drift on schema/`package.json`/`cardBroadcaster`.
+- **Tmux `$0`:** `cd /home/xion/wagenn && LIVE_TRADING_ENABLED=false AUTHORITY_OPS_ENABLED=false PYTH_RESOLVER_ENABLED=false bun run src/index.ts` (optional preview: add `DEV_SAFETY_CAPS=false`).
+- **Residual:** registration provenance inferred; preview is code-tier; live interactions not exercised; withdrawal dep inert but must inherit the live gate if wired later.
