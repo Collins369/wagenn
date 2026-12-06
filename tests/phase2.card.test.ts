@@ -898,7 +898,46 @@ describe("Telegram/Discord redesign contract", () => {
     expect(dc).not.toContain("<blockquote>");
   });
 
+  test("Discord blockquote uses an exact zero-width-space line and never a bare `>` line", () => {
+    for (const status of ["LIVE", "RESOLVED"] as const) {
+      const m = model({
+        status,
+        winningSide: status === "RESOLVED" ? "YES" : null,
+      });
+      const lines = renderDiscordMarketCard(m).embed.description.split("\n");
+      // The blank separator inside the blockquote is a zero-width space, which
+      // keeps the quote one continuous bar instead of a bare `>` terminator.
+      expect(lines).toContain("> \u200b");
+      expect(lines).not.toContain(">");
+      // Continuous blockquote: every line from the first to the last `>` line
+      // starts with `>`, with the ZWSP line immediately after the question.
+      const quoteIndexes = lines
+        .map((line, index) => ({ line, index }))
+        .filter((entry) => entry.line.startsWith(">"))
+        .map((entry) => entry.index);
+      expect(quoteIndexes.length).toBeGreaterThanOrEqual(3);
+      const first = Math.min(...quoteIndexes);
+      const last = Math.max(...quoteIndexes);
+      for (let i = first; i <= last; i += 1) {
+        expect(lines[i]!.startsWith(">")).toBe(true);
+        expect(lines[i]).not.toBe(">");
+      }
+      expect(lines[first + 1]).toBe("> \u200b");
+    }
+  });
+
   test("uppercase VOL:, no emojis before Ends:/Proof:, clickable wagenn brand link", () => {
+    // Ends: is checked on an ACTIVE card (terminal cards omit it below).
+    const active = renderMarketCard(model({ status: "LIVE" }));
+    const activeLines = active.split("\n");
+    expect(activeLines.some((line) => line.startsWith("├ VOL: <b>"))).toBe(true);
+    expect(active).not.toContain("├ Vol:");
+    expect(active).not.toContain("├ volume:");
+    const endsLine = activeLines.find((line) => line.startsWith("Ends:"))!;
+    expect(endsLine).toBeDefined();
+    expect(endsLine!.startsWith("Ends:")).toBe(true);
+    expect(endsLine!).not.toMatch(/^[\p{Extended_Pictographic}]/u);
+
     const resolved = renderMarketCard(
       model({
         status: "RESOLVED",
@@ -910,16 +949,13 @@ describe("Telegram/Discord redesign contract", () => {
     expect(lines.some((line) => line.startsWith("├ VOL: <b>"))).toBe(true);
     expect(resolved).not.toContain("├ Vol:");
     expect(resolved).not.toContain("├ volume:");
-
     const proofLine = lines.find((line) => line.startsWith("Proof:"))!;
     expect(proofLine).toBeDefined();
-    // Zero lead emojis: the Proof/Ends lines start with their literal labels.
+    // Zero lead emojis: the Proof line starts with its literal label.
     expect(proofLine!.startsWith("Proof:")).toBe(true);
     expect(proofLine!).not.toMatch(/^[\p{Extended_Pictographic}]/u);
-    const endsLine = lines.find((line) => line.startsWith("Ends:"))!;
-    expect(endsLine).toBeDefined();
-    expect(endsLine!.startsWith("Ends:")).toBe(true);
-    expect(endsLine!).not.toMatch(/^[\p{Extended_Pictographic}]/u);
+    // A terminal card has no Ends line at all.
+    expect(lines.some((line) => line.startsWith("Ends:"))).toBe(false);
 
     // Brand link is clickable on both platforms.
     expect(resolved).toContain(
@@ -927,6 +963,38 @@ describe("Telegram/Discord redesign contract", () => {
     );
     const dc = renderDiscordMarketCard(model()).embed.description;
     expect(dc).toContain(`Wager with [wagenn](${WAGENN_BRAND_URL})`);
+  });
+
+  test("terminal cards (LOCKED/RESOLVED/REFUNDED) omit Ends: on both platforms", () => {
+    const terminalStatuses = ["LOCKED", "RESOLVED", "REFUNDED"] as const;
+    for (const status of terminalStatuses) {
+      const m = model({
+        status,
+        winningSide: status === "RESOLVED" ? "YES" : null,
+        resolutionProofUrl: status === "RESOLVED" ? "https://solscan.io/tx/SIG" : null,
+        // A past expiry would render `Ends: Ended` if the line were still emitted.
+        expiryTs: NOW - 1n,
+      });
+      const tg = renderMarketCard(m);
+      expect(tg).not.toContain("Ends:");
+      expect(tg).not.toContain("Ends: Ended");
+      const dc = renderDiscordMarketCard(m).embed.description;
+      expect(dc).not.toContain("Ends:");
+      expect(dc).not.toContain("Ends: Ended");
+    }
+  });
+
+  test("active cards (FUNDING/THIN/LIVE) still render Ends: countdown on both platforms", () => {
+    const activeStatuses = ["FUNDING", "THIN", "LIVE"] as const;
+    for (const status of activeStatuses) {
+      const m = model({ status, expiryTs: NOW + 1_165_320n });
+      const tg = renderMarketCard(m);
+      expect(tg).toContain("Ends: 13d 11h 42m");
+      expect(tg).toMatch(/^Ends: \d+d \d+h \d+m$/m);
+      const dc = renderDiscordMarketCard(m).embed.description;
+      expect(dc).toContain("Ends: 13d 11h 42m");
+      expect(dc).toMatch(/^Ends: \d+d \d+h \d+m$/m);
+    }
   });
 
   test("RESOLVED: winner line + key-free labelled proof link; betting/Co-Host suppressed", () => {

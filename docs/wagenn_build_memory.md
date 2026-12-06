@@ -487,3 +487,9 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 7. Status & Next Action
 - **Status:** `PASS` at `$0`.
 - Local commit on `main` (excluding `docs/TASK.md`; no push). Next: review/push/deploy, then `$0` live card smoke before production promotion.
+
+### 8. Post-Closeout Polish — Terminal `Ends:` + Discord Quote (2026-12-06)
+- Terminal cards (`LOCKED`/`RESOLVED`/`REFUNDED`) now omit `Ends:` entirely on both Telegram and Discord; active `FUNDING`/`THIN`/`LIVE` retain the countdown. Resolved footer order is Proof → Wager.
+- Discord blockquote blank line is `> \u200b` (zero-width space) so one continuous quote bar renders; no bare `>` line is emitted.
+- Tests: **663 pass / 0 fail** (4,122 expects, 19 files); verifier **22/22**; typecheck **0**; frozen files untouched; `.env` never read (`--no-env-file`).
+- Commit `fix(ui): hide Ends on terminal market cards`; local only, no push. Tests live in `tests/phase2.card.test.ts`.

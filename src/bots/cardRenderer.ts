@@ -50,7 +50,7 @@ export interface MarketCardModel {
   readonly cohostName?: string | null;
   /** True when this group's `join_tier === "CO_HOST"` (hides Co-Host button). */
   readonly isCohosted?: boolean;
-  /** Public Solscan/Hermes proof shown after `Ends:` on a RESOLVED card. */
+  /** Public Solscan/Hermes proof (Solscan tx or Pyth Hermes) on a RESOLVED card. */
   readonly resolutionProofUrl?: string | null;
 }
 
@@ -481,6 +481,7 @@ function renderMarketBody(model: MarketCardModel): string {
   // spec: hot is suppressed on LOCKED/RESOLVED/REFUNDED on BOTH platforms.)
   const hot =
     isHotMarket(model) && !isTerminalStatus(model.status) ? " 🔥" : "";
+  const terminal = isTerminalStatus(model.status);
   const proof = resolutionProof(model.resolutionProofUrl);
 
   const quoteLines = [`<b>${escapeHtml(model.question)}</b>`, ""];
@@ -509,7 +510,9 @@ function renderMarketBody(model: MarketCardModel): string {
           `Proof: <a href="${escapeHtml(proof.url)}">${escapeHtml(proof.label)}</a>`,
         ]
       : []),
-    `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
+    ...(terminal
+      ? []
+      : [`Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`]),
     `Wager with <a href="${WAGENN_BRAND_URL}">wagenn</a>`,
   ].join("\n");
 }
@@ -1094,9 +1097,15 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
   const bps = clampBps(model.yesPriceBps);
   const yesPct = Math.round(bps / 100);
   const noPct = 100 - yesPct;
+  const terminal = isTerminalStatus(model.status);
   const proof = resolutionProof(model.resolutionProofUrl);
 
-  const quoteLines = [`> **${escapeMarkdown(model.question)}**`, ">"];
+  // Use a zero-width space after `>` so the blockquote stays one continuous bar
+  // instead of terminating on a bare (empty) quote line.
+  const quoteLines = [
+    `> **${escapeMarkdown(model.question)}**`,
+    `> \u200b`,
+  ];
   if (model.status === "RESOLVED" && model.winningSide) {
     quoteLines.push(`> 🏆 Winner: **${escapeMarkdown(model.winningSide)}**`);
   }
@@ -1119,7 +1128,9 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
           `Proof: [${escapeMarkdown(proof.label)}](${escapeMarkdown(proof.url)})`,
         ]
       : []),
-    `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
+    ...(terminal
+      ? []
+      : [`Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`]),
     `Wager with [wagenn](${WAGENN_BRAND_URL})`,
   ].join("\n");
 }
