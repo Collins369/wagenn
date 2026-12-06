@@ -900,6 +900,80 @@ export function renderCard(
   };
 }
 
+/**
+ * Discord-ONLY public card buttons with visually balanced labels.
+ *
+ * Telegram keeps the byte-identical `buildCardButtons` labels (`🟢 YES`/`🔴 NO`);
+ * this variant is used only by `renderDiscordMarketCard`/Discord edits. It uses
+ * minimal en-space (`\u2002`) padding so the shorter labels in each row render
+ * at a visually uniform width. Terminal suppression, `o:` ticket-trigger
+ * callbacks, Portfolio/Refresh, and the Co-Host rule mirror `buildCardButtons`.
+ */
+export function buildDiscordCardButtons(
+  model: MarketCardModel,
+): CardButton[][] {
+  const EN = "\u2002";
+  const bettingOpen = !isTerminalStatus(model.status);
+  const rows: CardButton[][] = [];
+
+  if (bettingOpen) {
+    rows.push([
+      {
+        // "Buy YES" is one glyph longer than "Buy NO"; one trailing en-space on
+        // YES and two on NO balance the pair.
+        text: `🟢 Buy YES${EN}`,
+        style: "success",
+        callbackData: encodeCallbackData({
+          type: "ticket",
+          shortCode: model.shortCode,
+          side: "YES",
+        }),
+      },
+      {
+        text: `🔴 Buy NO${EN}${EN}`,
+        style: "danger",
+        callbackData: encodeCallbackData({
+          type: "ticket",
+          shortCode: model.shortCode,
+          side: "NO",
+        }),
+      },
+    ]);
+  }
+
+  rows.push([
+    {
+      text: "📊 Portfolio",
+      callbackData: encodeCallbackData({
+        type: "portfolio",
+        shortCode: model.shortCode,
+      }),
+    },
+    {
+      // "Refresh" is two glyphs shorter than "Portfolio"; pad to balance.
+      text: `🔄 Refresh${EN}${EN}`,
+      callbackData: encodeCallbackData({
+        type: "refresh",
+        shortCode: model.shortCode,
+      }),
+    },
+  ]);
+  // Hide the Co-Host button once this group is already a Co-Host.
+  if (!model.isCohosted) {
+    rows.push([
+      {
+        text: "🔗 Co-Host",
+        style: "primary",
+        callbackData: encodeCallbackData({
+          type: "cohost",
+          shortCode: model.shortCode,
+        }),
+      },
+    ]);
+  }
+  return rows;
+}
+
 // ---------------------------------------------------------------------------
 // Discord market card (embed + components)
 // ---------------------------------------------------------------------------
@@ -960,8 +1034,8 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
 
 /**
  * Render a Discord market card: a single embed (markdown-safe, no HTML entity
- * artifacts) plus component rows reused from `buildCardButtons` (which already
- * hides `[ 🔗 Co-Host ]` when `isCohosted` and omits any `Asset: USDC` button).
+ * artifacts) plus Discord-only component rows from `buildDiscordCardButtons`
+ * (balanced labels; hides `[ 🔗 Co-Host ]` when `isCohosted`; no Asset button).
  */
 export function renderDiscordMarketCard(
   model: MarketCardModel,
@@ -972,6 +1046,6 @@ export function renderDiscordMarketCard(
       description: renderDiscordMarketBody(model),
       color: DISCORD_CARD_COLOR,
     },
-    rows: buildCardButtons(model),
+    rows: buildDiscordCardButtons(model),
   };
 }

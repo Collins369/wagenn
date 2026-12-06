@@ -482,6 +482,49 @@ export function buildWalletPanelButtons(): ActionRowBuilder<ButtonBuilder>[] {
   ];
 }
 
+/**
+ * Full-width ephemeral wallet control menu (Discord-only). All four options stay
+ * visible.
+ *
+ * NOTE: discord.js 14.28.1 / the Discord API have no per-option `disabled`
+ * field, so state-invalid options cannot be greyed out. The enforceable
+ * equivalent is used instead: invalid options carry an explanatory
+ * `description`, and the handler guards reject them (generate → shows the
+ * existing panel; export/delete without a wallet → "No wallet is linked").
+ *   - no wallet  ⇒ Export/Delete explain "Create a wallet first"
+ *   - has wallet ⇒ Generate explains "Wallet already created"
+ */
+export function buildWalletMenu(
+  hasWallet: boolean,
+): ActionRowBuilder<StringSelectMenuBuilder> {
+  const generate = new StringSelectMenuOptionBuilder()
+    .setLabel("🆕 Generate Wallet")
+    .setValue("generate");
+  if (hasWallet) generate.setDescription("Wallet already created");
+
+  const importKey = new StringSelectMenuOptionBuilder()
+    .setLabel("🔑 Import Private Key")
+    .setValue("import");
+
+  const exportKey = new StringSelectMenuOptionBuilder()
+    .setLabel("📤 Export Private Key")
+    .setValue("export");
+  if (!hasWallet) exportKey.setDescription("Create a wallet first");
+
+  const remove = new StringSelectMenuOptionBuilder()
+    .setLabel("🗑️ Delete Wallet")
+    .setValue("delete");
+  if (!hasWallet) remove.setDescription("Create a wallet first");
+
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId("d:wallet:menu")
+    .setPlaceholder("Manage your wallet")
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(generate, importKey, exportKey, remove);
+  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
+}
+
 // ---------------------------------------------------------------------------
 // Card API from a live client
 // ---------------------------------------------------------------------------
@@ -794,18 +837,26 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     // Guardrail #3: defer ephemeral BEFORE the user DB lookup, then editReply.
     await deferEphemeral(interaction);
     const user = await loadUser(interaction.user.id);
-    if (!user?.walletPubkey) {
-      await replyEphemeral(
-        interaction,
-        "No wallet yet. Create a new wallet or import an existing key.",
-        buildNoWalletButtons(),
+    const hasWallet = Boolean(user?.walletPubkey);
+    // Full-width select menu replaces the action-button rows in BOTH states.
+    const components: unknown[] = [buildWalletMenu(hasWallet)];
+    if (hasWallet) {
+      // Keep the deposit-address copy affordance alongside the menu.
+      components.push(
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId("d:wallet:deposit")
+            .setLabel("📥 Deposit Address")
+            .setStyle(ButtonStyle.Secondary),
+        ),
       );
-      return;
     }
     await replyEphemeral(
       interaction,
-      `💼 **Wallet**\n\`${user.walletPubkey}\``,
-      buildWalletPanelButtons(),
+      hasWallet
+        ? `💼 **Wallet**\n\`${user?.walletPubkey}\``
+        : "No wallet yet. Create a new wallet or import an existing key.",
+      components,
     );
   }
 
@@ -1365,8 +1416,13 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
 
   async function handleWalletButton(
     interaction: ButtonLike,
+    forcedAction?: "generate" | "export" | "delete",
   ): Promise<void> {
-    const customId = interaction.customId;
+    // The select menu reuses this exact handler by forcing the action id so
+    // the generate/export/delete paths stay byte-identical to the button flow.
+    const customId = forcedAction
+      ? `d:wallet:${forcedAction}`
+      : interaction.customId;
     if (customId === "d:wallet:import") {
       // LOCKED: showModal IMMEDIATELY, BEFORE any DB/RPC, NEVER after defer.
       await interaction.showModal(buildImportKeyModal());
@@ -1557,6 +1613,27 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     }
     if (customId === "d:wallet:cancel") {
       await replyEphemeral(interaction, "Cancelled.");
+      return;
+    }
+    await replyEphemeral(interaction, "This action is no longer available.");
+  }
+
+  /**
+   * Route a full-width `/wallet` select-menu choice. `import` shows the Modal
+   * IMMEDIATELY (before any defer/DB call); the other actions reuse the exact
+   * existing button handler paths so behavior is identical.
+   */
+  async function handleWalletMenuSelect(
+    interaction: SelectMenuLike,
+  ): Promise<void> {
+    const choice = interaction.values[0] ?? "";
+    if (choice === "import") {
+      // LOCKED: showModal IMMEDIATELY, before any deferReply/DB call.
+      await interaction.showModal(buildImportKeyModal());
+      return;
+    }
+    if (choice === "generate" || choice === "export" || choice === "delete") {
+      await handleWalletButton(interaction, choice);
       return;
     }
     await replyEphemeral(interaction, "This action is no longer available.");
@@ -2223,6 +2300,10 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       await handleCardButton(interaction, decoded);
     },
     async handleSelectMenu(interaction) {
+      if (interaction.customId === "d:wallet:menu") {
+        await handleWalletMenuSelect(interaction);
+        return;
+      }
       if (interaction.customId.startsWith(TICKET_SELECT_PREFIX)) {
         await handleTicketSelect(interaction);
         return;

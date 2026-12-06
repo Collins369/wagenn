@@ -1012,3 +1012,151 @@ describe("D16 — Discord /join decimal USDC amount", () => {
     ).toBe(5_500_000n);
   });
 });
+
+// ---------------------------------------------------------------------------
+// /wallet panel — full-width select menu (both states)
+// ---------------------------------------------------------------------------
+
+describe("/wallet panel — full-width select menu", () => {
+  function panelComponents(interaction: FakeInteraction): any[] {
+    const payload = interaction.editReplyCalls.at(-1)!;
+    return (payload.components as Array<{ toJSON: () => any }>).map((r) =>
+      r.toJSON(),
+    );
+  }
+
+  test("no-wallet renders the menu and no old action-button row", async () => {
+    const { db } = makeDb();
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "wallet",
+      options: makeOptions({}),
+    });
+    await handle.handlers.handleCommand(interaction as never);
+    expect(String(interaction.editReplyCalls.at(-1)!.content)).toMatch(
+      /No wallet yet/i,
+    );
+    const comps = panelComponents(interaction).flatMap((r) => r.components);
+    expect(comps.find((c) => c.type === 3)?.custom_id).toBe("d:wallet:menu");
+    const buttonIds = comps.filter((c) => c.type === 2).map((c) => c.custom_id);
+    expect(buttonIds).not.toContain("d:wallet:generate");
+    expect(buttonIds).not.toContain("d:wallet:export");
+    expect(buttonIds).not.toContain("d:wallet:delete");
+  });
+
+  test("wallet state renders menu + Deposit copy + address", async () => {
+    const { db } = makeDb([[userRow()]]);
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "wallet",
+      options: makeOptions({}),
+    });
+    await handle.handlers.handleCommand(interaction as never);
+    expect(String(interaction.editReplyCalls.at(-1)!.content)).toContain(
+      WALLET_PUBKEY,
+    );
+    const comps = panelComponents(interaction).flatMap((r) => r.components);
+    expect(comps.find((c) => c.type === 3)?.custom_id).toBe("d:wallet:menu");
+    const deposit = comps.find(
+      (c) => c.type === 2 && c.custom_id === "d:wallet:deposit",
+    );
+    expect(deposit).toBeDefined();
+    expect(String(deposit!.label)).toMatch(/Deposit/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wallet select-menu routing
+// ---------------------------------------------------------------------------
+
+describe("wallet select-menu routing", () => {
+  test("import calls showModal immediately, before any defer/DB", async () => {
+    const selectEvents: string[] = [];
+    const { db } = makeDb([], { recordSelect: selectEvents });
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      customId: "d:wallet:menu",
+      values: ["import"],
+    });
+    await handle.handlers.handleSelectMenu(interaction as never);
+    expect(interaction.showModalCalls.length).toBe(1);
+    expect(interaction.events).toEqual(["showModal"]);
+    expect(interaction.deferCalls).toEqual([]);
+    expect(selectEvents).toEqual([]);
+    expect(bot.provisionCalls).toEqual([]);
+  });
+
+  test("generate reaches the provision (GENERATE) flow", async () => {
+    const { db } = makeDb();
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      customId: "d:wallet:menu",
+      values: ["generate"],
+    });
+    await handle.handlers.handleSelectMenu(interaction as never);
+    expect(bot.provisionCalls.length).toBe(1);
+    expect((bot.provisionCalls[0] as Record<string, unknown>).mode).toBe(
+      "GENERATE",
+    );
+  });
+
+  test("export reaches the D11 warning step (no key yet)", async () => {
+    const { db } = makeDb([[userRow()]]);
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      customId: "d:wallet:menu",
+      values: ["export"],
+    });
+    await handle.handlers.handleSelectMenu(interaction as never);
+    const content = String(interaction.editReplyCalls.at(-1)!.content ?? "");
+    expect(content).toMatch(/Export Warning/i);
+    expect(content).not.toContain("EXPORTED_SECRET_VALUE");
+  });
+
+  test("delete reaches the 2-step balance+nonce confirmation", async () => {
+    const { db } = makeDb([[userRow()]]);
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      customId: "d:wallet:menu",
+      values: ["delete"],
+    });
+    await handle.handlers.handleSelectMenu(interaction as never);
+    const content = String(interaction.editReplyCalls.at(-1)!.content ?? "");
+    expect(content).toMatch(/Delete Wallet/i);
+    expect(content).toMatch(/irreversible|balance/i);
+  });
+
+  test("no-wallet delete is guarded with an ephemeral error", async () => {
+    const { db } = makeDb();
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      customId: "d:wallet:menu",
+      values: ["delete"],
+    });
+    await handle.handlers.handleSelectMenu(interaction as never);
+    expect(String(interaction.editReplyCalls.at(-1)!.content ?? "")).toMatch(
+      /No wallet/i,
+    );
+  });
+
+  test("unknown selection is guarded with an ephemeral error", async () => {
+    const { db } = makeDb();
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      customId: "d:wallet:menu",
+      values: ["bogus"],
+    });
+    await handle.handlers.handleSelectMenu(interaction as never);
+    expect(String(interaction.replyCalls.at(-1)!.content ?? "")).toMatch(
+      /no longer available/i,
+    );
+  });
+});

@@ -368,3 +368,9 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - **Residual coverage:** D2/D3/D4/D5/D7/D10/D15/D17 are static/source-asserted (not full behavioral); live Discord modal/select/`channel.send` and TG `editEphemeralMessageText` behavior remain unverified at `$0` — Phase 4 live smoke should exercise them. Proof cache is single-process in-memory.
 - **Status:** **Phase 3.5 = `PASS`** (`$0`). Local commit staged excluding `docs/wagenn_blueprint.md`; **no push**.
 - **Smallest Next Action:** Phase 4 — Railway Hobby deploy (App Sleeping OFF), `DEV_SAFETY_CAPS=false` launch flip, live mainnet traction push, then live UX smoke of the new tickets.
+
+### 6. Post-Closeout Discord Visual Polish (2026-12-06)
+- **Discord-only `buildDiscordCardButtons`** (`src/bots/cardRenderer.ts`): Row 1 `🟢 Buy YES` / `🔴 Buy NO` + non-collapsing `\u2002` padding; Row 2 `📊 Portfolio` / `🔄 Refresh` (padded); Row 3 `🔗 Co-Host` iff `!isCohosted`; terminal suppression unchanged; Telegram `buildCardButtons` labels byte-identical.
+- **`/wallet` full-width `StringSelectMenu`** (`d:wallet:menu`) in `src/bots/discord.ts`: Generate / Import / Export / Delete; import → immediate `showModal()` before any defer/DB; export/delete route into the existing 2-step warning/confirmation flows; address + Deposit copy retained. Platform limitation: discord.js 14.28.1 has no per-option `disabled`, so invalid options stay visible with explanatory descriptions + handler guards.
+- **Verification:** typecheck `0`; `bun test` **544 pass / 0 fail** (2,491 expects); `verify-phase3 --stage-a` **22/22**; zero drift on schema/`package.json`/`cardBroadcaster`; scans clean. Local commit (blueprint excluded); **no push**.
+- **Residual:** cosmetic padding is presentation-only; Discord live rendering and gateway select/modal behavior remain unverified at `$0` (Phase 4 live smoke).

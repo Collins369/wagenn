@@ -191,7 +191,7 @@ describe("RESOLVED card renders a winner badge and hides betting (both platforms
       const labels = card.rows.flat().map((b) => b.text);
       expect(labels.some((l) => l.includes("🟢") || l.includes("🔴"))).toBe(false);
       expect(labels).toContain("📊 Portfolio");
-      expect(labels).toContain("🔄 Refresh");
+      expect(labels).toContain("🔄 Refresh\u2002\u2002");
     });
   }
 });

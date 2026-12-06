@@ -172,3 +172,9 @@ Phase 3 Stage A delivered and independently verified the full offline/`$0`-spend
 - **Proof cache** is single-process in-memory (multi-instance deployments need a shared store).
 - **Interpretation notes:** Co-Host button keeps the existing "show only when not already CO_HOST" semantics; terminal cards keep `[🔄 Refresh]` alongside `[📊 Portfolio]`.
 - **Next:** Phase 4 — Railway Hobby deploy (App Sleeping OFF), `DEV_SAFETY_CAPS=false` launch flip, live mainnet traction; no git push yet.
+
+### 8.5 Discord Visual Uniformity Polish (2026-12-06) — `PASS` at `$0`
+- **Discord-only `buildDiscordCardButtons`:** Row 1 `🟢 Buy YES` / `🔴 Buy NO` with non-collapsing en-space (`\u2002`) padding; Row 2 `📊 Portfolio` / `🔄 Refresh` (padded); Row 3 `🔗 Co-Host` only when not already co-hosted; terminal suppression unchanged; **Telegram labels remain byte-identical** (`🟢 YES`/`🔴 NO`).
+- **`/wallet` full-width `StringSelectMenu` (`d:wallet:menu`):** all four options visible — `🆕 Generate Wallet`, `🔑 Import Private Key` (immediate `showModal()` before any defer/DB), `📤 Export Private Key` (2-step warning → 30s `||KEY||`), `🗑️ Delete Wallet` (2-step balances + 60s nonce); wallet address + Deposit copy retained; both no-wallet and wallet states render the menu.
+- **Platform limitation (honest):** discord.js 14.28.1 `StringSelectMenuOptionBuilder` has no per-option `disabled`; state-invalid options remain visible with explanatory descriptions and handler-level guards (no-wallet export/delete rejected; duplicate generate rejected). Not a security bypass.
+- **Verification:** `bun run typecheck` exit `0`; `bun test` **544 pass / 0 fail** (2,491 expects, 15 files); `verify-phase3.ts --stage-a` **22/22 PASS**; zero drift on `src/db/schema.ts`, `package.json`, `src/workers/cardBroadcaster.ts`; secret/blast-radius scans clean; `.env` untouched; blueprint preserved.

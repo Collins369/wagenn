@@ -10,12 +10,14 @@ import { describe, expect, test } from "bun:test";
 
 import {
   buildCardButtons,
+  buildDiscordCardButtons,
   decodeCallbackData,
   encodeCallbackData,
   renderCard,
   renderDiscordMarketCard,
   type MarketCardModel,
 } from "../src/bots/cardRenderer";
+import { buildWalletMenu } from "../src/bots/discord";
 import { getQuickBetPresets } from "../src/core/canonical";
 import {
   computeSolPresets,
@@ -97,7 +99,10 @@ describe("public card carries uniform o: ticket triggers (both platforms)", () =
       { type: "ticket", shortCode: "WGN-AB12", side: "NO" },
     ]);
     const dc = renderDiscordMarketCard(model());
-    expect(dc.rows[0]!.map((b) => b.text)).toEqual(["🟢 YES", "🔴 NO"]);
+    expect(dc.rows[0]!.map((b) => b.text)).toEqual([
+      "🟢 Buy YES\u2002",
+      "🔴 Buy NO\u2002\u2002",
+    ]);
     for (const b of dc.rows[0]!) expect(b.callbackData!.startsWith("o:")).toBe(true);
   });
 });
@@ -308,5 +313,110 @@ describe("Phase 3.5 D-invariant static checks", () => {
     ]) {
       expect(dc).toContain(key);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Discord visual uniformity — buildDiscordCardButtons
+// ---------------------------------------------------------------------------
+
+describe("buildDiscordCardButtons — visual uniformity", () => {
+  test("exact Row 1/2 labels with en-space padding; Row 3 Co-Host", () => {
+    const rows = buildDiscordCardButtons(model());
+    expect(rows[0]!.map((b) => b.text)).toEqual([
+      "🟢 Buy YES\u2002",
+      "🔴 Buy NO\u2002\u2002",
+    ]);
+    expect(rows[1]!.map((b) => b.text)).toEqual([
+      "📊 Portfolio",
+      "🔄 Refresh\u2002\u2002",
+    ]);
+    expect(rows[2]!.map((b) => b.text)).toEqual(["🔗 Co-Host"]);
+    // Explicit padding bytes.
+    expect(rows[0]![0]!.text.endsWith("\u2002")).toBe(true);
+    expect(rows[0]![0]!.text.endsWith("\u2002\u2002")).toBe(false);
+    expect(rows[0]![1]!.text.endsWith("\u2002\u2002")).toBe(true);
+    expect(rows[1]![1]!.text.endsWith("\u2002\u2002")).toBe(true);
+    // ticket triggers preserved
+    for (const b of rows[0]!) expect(b.callbackData!.startsWith("o:")).toBe(true);
+    // Discord label ceiling
+    for (const b of rows.flat()) expect([...b.text].length).toBeLessThanOrEqual(80);
+  });
+
+  test("Row 3 hidden when isCohosted", () => {
+    const rows = buildDiscordCardButtons(model({ isCohosted: true }));
+    expect(rows.length).toBe(2);
+    expect(rows.flat().some((b) => /Co-Host/.test(b.text))).toBe(false);
+  });
+
+  test("terminal hides Buy YES/NO but keeps Portfolio/Refresh (padded)", () => {
+    const rows = buildDiscordCardButtons(
+      model({ status: "RESOLVED", winningSide: "YES" }),
+    );
+    const labels = rows.flat().map((b) => b.text);
+    expect(
+      labels.some((l) => l.includes("Buy YES") || l.includes("Buy NO")),
+    ).toBe(false);
+    expect(labels).toContain("📊 Portfolio");
+    expect(labels).toContain("🔄 Refresh\u2002\u2002");
+  });
+
+  test("Telegram buildCardButtons labels are unchanged", () => {
+    expect(buildCardButtons(model())[0]!.map((b) => b.text)).toEqual([
+      "🟢 YES",
+      "🔴 NO",
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wallet select menu — buildWalletMenu
+// ---------------------------------------------------------------------------
+
+describe("buildWalletMenu — select menu contract", () => {
+  const menuOf = (row: unknown): any => {
+    const json = (row as { toJSON: () => any }).toJSON();
+    expect(json.components.length).toBe(1);
+    return json.components[0];
+  };
+
+  test("customId d:wallet:menu, single select, min/max 1, four options", () => {
+    const menu = menuOf(buildWalletMenu(false));
+    expect(menu.custom_id).toBe("d:wallet:menu");
+    expect(menu.type).toBe(3);
+    expect(menu.min_values).toBe(1);
+    expect(menu.max_values).toBe(1);
+    expect(menu.options.map((o: any) => o.label)).toEqual([
+      "🆕 Generate Wallet",
+      "🔑 Import Private Key",
+      "📤 Export Private Key",
+      "🗑️ Delete Wallet",
+    ]);
+    expect(menu.options.map((o: any) => o.value)).toEqual([
+      "generate",
+      "import",
+      "export",
+      "delete",
+    ]);
+  });
+
+  test("no-wallet: export/delete explain 'Create a wallet first'; generate clean", () => {
+    const menu = menuOf(buildWalletMenu(false));
+    const byVal = new Map<string, any>(
+      menu.options.map((o: any) => [o.value, o] as [string, any]),
+    );
+    expect(byVal.get("export").description).toBe("Create a wallet first");
+    expect(byVal.get("delete").description).toBe("Create a wallet first");
+    expect(byVal.get("generate").description ?? "").toBe("");
+  });
+
+  test("has-wallet: generate explains 'Wallet already created'; export/delete clear", () => {
+    const menu = menuOf(buildWalletMenu(true));
+    const byVal = new Map<string, any>(
+      menu.options.map((o: any) => [o.value, o] as [string, any]),
+    );
+    expect(byVal.get("generate").description).toBe("Wallet already created");
+    expect(byVal.get("export").description ?? "").toBe("");
+    expect(byVal.get("delete").description ?? "").toBe("");
   });
 });
