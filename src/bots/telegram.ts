@@ -29,11 +29,18 @@ import type { Connection } from "@solana/web3.js";
 
 import {
   DEV_SAFETY_CAPS,
+  MIN_PRODUCTION_WAGER_USDC_E6,
   SAFETY_LIMITS,
   resolveOperatorUserIds,
   type AppConfig,
 } from "../config";
 import type { Database } from "../db";
+import { getQuickBetPresets } from "../core/canonical";
+import {
+  computeSolPresets,
+  convertAmountPure,
+  minWagerFloorUsdcE6,
+} from "./assetConvert";
 import {
   groupSyndications,
   lpPositions,
@@ -108,6 +115,7 @@ export interface MarketLookup {
   readonly winningSide?: "YES" | "NO" | null;
   readonly resolver?: CardResolver;
   readonly chatCount?: number;
+  readonly resolutionProofUrl?: string | null;
 }
 
 export interface TelegramWagerRequest {
@@ -527,26 +535,14 @@ export function createTelegramBot(
   ): Promise<bigint> {
     if (from === to) return amount;
     const solUsdE6 = await resolveSolUsdE6();
-    if (to === "SOL") {
-      // micro-USDC (+ any first-market ATA rent) -> lamports with +3% buffer so
-      // even at 200 bps slippage the post-Jupiter output clears ($1.00 + ataRent).
-      if (solUsdE6 && solUsdE6 > 0n) {
-        const targetUsdcE6 = amount + (extraUsdcE6 > 0n ? extraUsdcE6 : 0n);
-        const bufferedUsdcE6 = (targetUsdcE6 * 10_300n + 9_999n) / 10_000n;
-        let lamports = (bufferedUsdcE6 * 1_000_000_000n + solUsdE6 - 1n) / solUsdE6;
-        if (lamports < 10_000_000n) lamports = 10_000_000n;
-        if (config.devSafetyCaps && lamports > 30_000_000n) {
-          lamports = 30_000_000n;
-        }
-        return lamports;
-      }
-      return 20_000_000n;
-    }
-    // lamports -> micro-USDC
-    if (solUsdE6 && solUsdE6 > 0n) {
-      return (amount * solUsdE6) / 1_000_000_000n;
-    }
-    return 2_000_000n;
+    return convertAmountPure({
+      amount,
+      from,
+      to,
+      solUsdE6,
+      extraUsdcE6,
+      devSafetyCaps: config.devSafetyCaps,
+    });
   }
 
   function toCardModel(
@@ -569,6 +565,7 @@ export function createTelegramBot(
       presetAsset: "USDC",
       asset: "USDC",
       winningSide: market.winningSide ?? null,
+      resolutionProofUrl: market.resolutionProofUrl ?? null,
     };
   }
 
@@ -808,6 +805,7 @@ export function createTelegramBot(
           row.marketType === "PRICE_PYTH"
             ? { kind: "AUTO" }
             : { kind: "ADMIN", handle: row.resolverHandle ?? "" },
+        resolutionProofUrl: row.resolutionProofUrl ?? null,
       };
     } catch {
       return null;
@@ -1036,6 +1034,96 @@ export function createTelegramBot(
       : address;
   }
 
+  // ---- hybrid stake-ticket ephemeral state (Phase 3.5) --------------------
+  interface TicketEphemeralEntry {
+    readonly chatId: number | string;
+    readonly receiverUserId: number;
+    readonly ephemeralMessageId: number;
+    readonly shortCode: string;
+    readonly side: "YES" | "NO";
+    readonly expiresAtMs: number;
+  }
+  const TICKET_EPHEMERAL_TTL_MS = 300_000;
+  const ticketEphemerals = new Map<string, TicketEphemeralEntry>();
+
+  function ticketKey(
+    userId: number,
+    chatId: number | string,
+    code: string,
+    side: string,
+  ): string {
+    return `${userId}:${chatId}:${code}:${side}`;
+  }
+
+  function rememberTicket(entry: TicketEphemeralEntry): void {
+    if (ticketEphemerals.size >= 2_000) {
+      const oldest = ticketEphemerals.keys().next();
+      if (!oldest.done) ticketEphemerals.delete(oldest.value);
+    }
+    ticketEphemerals.set(
+      ticketKey(
+        entry.receiverUserId,
+        entry.chatId,
+        entry.shortCode,
+        entry.side,
+      ),
+      entry,
+    );
+  }
+
+  function takeTicket(
+    userId: number,
+    chatId: number | string,
+    code: string,
+    side: string,
+  ): TicketEphemeralEntry | null {
+    const key = ticketKey(userId, chatId, code, side);
+    const entry = ticketEphemerals.get(key);
+    if (!entry) return null;
+    ticketEphemerals.delete(key);
+    if (now() >= entry.expiresAtMs) return null;
+    return entry;
+  }
+
+  /**
+   * Edit an EPHEMERAL message in place via `editEphemeralMessageText`; returns
+   * false so the caller can fall back to delete + resend when the API/context
+   * does not permit an in-place edit.
+   */
+  async function editEphemeralInPlace(
+    chatId: number | string,
+    receiverUserId: number,
+    ephemeralMessageId: number,
+    text: string,
+    buttons?: CardButton[][],
+  ): Promise<boolean> {
+    const api = bot.api as unknown as {
+      editEphemeralMessageText?: (
+        chat: number | string,
+        receiver: number,
+        messageId: number,
+        text: string,
+        other?: { parse_mode?: string; reply_markup?: InlineKeyboardMarkup },
+      ) => Promise<unknown>;
+    };
+    if (typeof api.editEphemeralMessageText !== "function") return false;
+    try {
+      await api.editEphemeralMessageText(
+        chatId,
+        receiverUserId,
+        ephemeralMessageId,
+        text,
+        {
+          parse_mode: "HTML",
+          ...(buttons ? { reply_markup: toInlineKeyboard(buttons) } : {}),
+        },
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Live Postgres binding check (guarded for `db: {}` unit harnesses). */
   async function resolveBoundWalletPubkey(
     userId: number,
@@ -1105,13 +1193,17 @@ export function createTelegramBot(
         { text: "💼 Wallet", style: "primary" },
         { text: "📊 Portfolio" },
       ],
-      [{ text: "📤 Withdraw" }, { text: "⚙️ Cap" }],
+      [{ text: "⚙️ Cap" }],
       [
         { text: "🔑 Export Key" },
         { text: "🗑 Delete", style: "danger" },
       ],
     ]);
-    await sendReplyTray(ctx, "✅ Wallet ready.", keyboard);
+    await sendReplyTray(
+      ctx,
+      "✅ Wallet ready. Export your key anytime to manage funds in Phantom/Solflare.",
+      keyboard,
+    );
 
     await ctx.api.sendMessage(
       chatId,
@@ -1495,16 +1587,6 @@ export function createTelegramBot(
         }
         await handlePortfolioCommand(ctx);
         return true;
-      case "📤 Withdraw":
-        if (!wallet) {
-          await sendNoWalletTray(ctx);
-          return true;
-        }
-        await sendDm(
-          ctx,
-          "Send /withdraw <USDC|SOL> <amount> <destination> in this DM.",
-        );
-        return true;
       case "⚙️ Cap":
         if (!wallet) {
           await sendNoWalletTray(ctx);
@@ -1590,44 +1672,6 @@ export function createTelegramBot(
           : "❌ Import failed. Please check the key and try again.",
       );
     }
-  }
-
-  async function exportKey(ctx: Context): Promise<void> {
-    if (ctx.chat?.type !== "private" || ctx.chat.id == null) {
-      await sendDm(ctx, "Open a private chat with me to manage your wallet.");
-      return;
-    }
-    const from = ctx.from;
-    if (!from) return;
-
-    let text: string;
-    try {
-      if (deps.loadKeyExport) {
-        text = (await deps.loadKeyExport()).text;
-      } else {
-        if (!hasSelect(deps.db)) {
-          await sendDm(ctx, "Key export is unavailable right now.");
-          return;
-        }
-        const user = await loadUser(BigInt(from.id));
-        if (!user) {
-          await sendDm(ctx, "No wallet is linked to this account yet.");
-          return;
-        }
-        text = await exportUserSecretKeyBase58(
-          deps.db,
-          config,
-          user.id,
-        );
-      }
-    } catch {
-      await sendDm(ctx, "Key export is unavailable right now.");
-      return;
-    }
-
-    // P2.5-B3: spoiler-only key message (no `<code>`), Copy/Delete buttons,
-    // 30s auto-delete.
-    await sendSpoileredExportMessage(ctx, text);
   }
 
   // ---- DM import (strictly private) --------------------------------------
@@ -1768,9 +1812,7 @@ export function createTelegramBot(
     }
     // H3: honour the encoded asset, then the user's saved default asset.
     const user = await loadUser(BigInt(from.id));
-    const userAsset: "USDC" | "SOL" =
-      user?.defaultAsset === "SOL" ? "SOL" : "USDC";
-    const asset = payload.asset ?? userAsset;
+    const asset = payload.asset ?? resolveUserAsset(user);
 
     const binding: ConfirmBinding = {
       platform: "TELEGRAM",
@@ -1781,6 +1823,39 @@ export function createTelegramBot(
       amountRaw,
       quoteTs: now(),
     };
+
+    // Preset tap inside an ephemeral ticket → edit it in place into the quote.
+    const chatId = ctx.chat?.id;
+    if (chatId != null) {
+      const ticket = takeTicket(
+        from.id,
+        chatId,
+        payload.shortCode,
+        payload.side,
+      );
+      if (ticket) {
+        const market = await loadMarket(payload.shortCode);
+        await markActivity(ctx, market?.marketPda ?? null);
+        const preview = await buildWagerPreview(binding, market);
+        const nonce = nonceStore.issue(binding);
+        const edited = await editEphemeralInPlace(
+          ticket.chatId,
+          ticket.receiverUserId,
+          ticket.ephemeralMessageId,
+          `Confirm wager?\n${escapeTelegramHtml(preview)}`,
+          confirmKeyboard(nonce, asset),
+        );
+        if (edited) {
+          nonceStore.attachMeta(nonce, {
+            ephemeralMessageId: ticket.ephemeralMessageId,
+            receiverUserId: ticket.receiverUserId,
+            chatId: ticket.chatId,
+          });
+          return;
+        }
+      }
+    }
+
     await issueConfirmQuote(ctx, binding);
   }
 
@@ -1909,6 +1984,42 @@ export function createTelegramBot(
         : undefined;
 
     const market = await loadMarket(binding.shortCode);
+    // D9: re-validate side/amount/bounds/floor/asset against fresh state before
+    // any execution, so a stale ticket can never submit an invalid wager.
+    const freshUser = await loadUser(binding.userId);
+    if (!freshUser?.id) {
+      await showAlert(ctx, "Open /wallet in DM to create a wallet first.");
+      return;
+    }
+    if (!market) {
+      await showAlert(ctx, "Market unavailable right now.");
+      return;
+    }
+    if (
+      market.status === "RESOLVED" ||
+      market.status === "REFUNDED" ||
+      market.status === "LOCKED"
+    ) {
+      await showAlert(ctx, "This market is no longer accepting wagers.");
+      return;
+    }
+    const refloor =
+      binding.asset === "USDC"
+        ? minWagerFloorUsdcE6(config.devSafetyCaps)
+        : config.devSafetyCaps
+          ? SAFETY_LIMITS.MIN_WAGER_LAMPORTS
+          : 1n;
+    if (binding.amountRaw < refloor) {
+      await showAlert(ctx, "Wager amount is below the minimum.");
+      return;
+    }
+    if (
+      binding.asset === "USDC" &&
+      binding.amountRaw > freshUser.maxTxUsdcE6
+    ) {
+      await showAlert(ctx, "Wager exceeds your per-transaction cap.");
+      return;
+    }
     let result: { ok: boolean; message?: string };
     try {
       // 6) Execute and log a structured, non-PII outcome.
@@ -2087,6 +2198,24 @@ export function createTelegramBot(
     // `w:DELETE`, which the card codec must keep rejecting).
     if (typeof raw === "string" && raw.startsWith("x:")) {
       await answerQuiet(ctx);
+      if (raw === "x:tktcancel") {
+        await showAlert(ctx, "Cancelled.");
+        return;
+      }
+      const tkt = /^x:tkt:([^:]+):([yn])$/.exec(raw);
+      if (tkt) {
+        await handleTicketCustom(ctx, tkt[1] ?? "", tkt[2] === "y" ? "YES" : "NO");
+        return;
+      }
+      const tktBack = /^x:tktback:([^:]+):([yn])$/.exec(raw);
+      if (tktBack) {
+        await handleTicketBack(
+          ctx,
+          tktBack[1] ?? "",
+          tktBack[2] === "y" ? "YES" : "NO",
+        );
+        return;
+      }
       await handleWalletLifecycleCallback(ctx, raw);
       return;
     }
@@ -2128,14 +2257,17 @@ export function createTelegramBot(
       case "cohost":
         await handleCohostCallback(ctx, decoded.shortCode);
         return;
+      case "ticket":
+        await handleTicketCallback(ctx, decoded);
+        return;
       case "portfolio":
         await handleGroupPortfolioCallback(ctx, decoded.shortCode);
         return;
       case "position":
-        await showAlert(ctx, "Open /portfolio in DM to manage positions.");
+        await showAlert(ctx, "Automated exits & claims are coming soon.");
         return;
       case "claim":
-        await showAlert(ctx, "Use /claim in DM to claim winnings.");
+        await showAlert(ctx, "Automated exits & claims are coming soon.");
         return;
       case "wallet":
         await handleWalletAction(ctx, decoded.action);
@@ -2189,7 +2321,7 @@ export function createTelegramBot(
       case "WITHDRAW":
         await sendDm(
           ctx,
-          "Use /withdraw <USDC|SOL> <amount> <destination> in this DM.",
+          "Export your key anytime to manage funds in Phantom/Solflare.",
         );
         return;
       case "DEPOSIT":
@@ -2353,80 +2485,6 @@ export function createTelegramBot(
     };
   }
 
-  async function loadClaimSummary(
-    userId: string,
-  ): Promise<{ text: string; buttons: CardButton[][] }> {
-    const buttons: CardButton[][] = [];
-    if (!hasSelect(deps.db)) {
-      return { text: "Claims are unavailable right now.", buttons };
-    }
-    try {
-      const rows = await deps.db
-        .select({
-          marketPda: trades.marketPda,
-          action: trades.action,
-          shortCode: markets.shortCode,
-          winningSide: markets.winningSide,
-        })
-        .from(trades)
-        .innerJoin(markets, eq(trades.marketPda, markets.marketPda))
-        .where(
-          and(
-            eq(trades.userId, userId),
-            eq(markets.status, "RESOLVED"),
-          ),
-        )
-        .limit(20);
-      const seen = new Set<string>();
-      const lines: string[] = [];
-      for (const row of rows) {
-        if (!row.winningSide) continue;
-        const boughtYes =
-          row.action === "BUY_YES" || row.action === "COMMIT_YES";
-        const boughtNo =
-          row.action === "BUY_NO" || row.action === "COMMIT_NO";
-        const won =
-          (boughtYes && row.winningSide === "YES") ||
-          (boughtNo && row.winningSide === "NO");
-        if (!won || seen.has(row.shortCode)) continue;
-        seen.add(row.shortCode);
-        lines.push(`• ${row.shortCode} · ${row.winningSide} won`);
-        if (config.liveTradingEnabled) {
-          buttons.push([
-            {
-              text: `🏆 Claim USDC ${row.shortCode}`,
-              callbackData: encodeCallbackData({
-                type: "claim",
-                shortCode: row.shortCode,
-                asset: "USDC",
-              }),
-            },
-            {
-              text: `🏆 Claim SOL ${row.shortCode}`,
-              callbackData: encodeCallbackData({
-                type: "claim",
-                shortCode: row.shortCode,
-                asset: "SOL",
-              }),
-            },
-          ]);
-        }
-      }
-      if (lines.length === 0) {
-        return { text: "Nothing to claim right now.", buttons };
-      }
-      const gate = config.liveTradingEnabled
-        ? ""
-        : "\n\nClaims open once live trading is enabled.";
-      return {
-        text: `<b>Claimable winnings</b>\n${lines.join("\n")}${gate}`,
-        buttons,
-      };
-    } catch {
-      return { text: "Claims are unavailable right now.", buttons };
-    }
-  }
-
   // ---- command handlers ---------------------------------------------------
 
   async function handleWalletCommand(ctx: Context): Promise<void> {
@@ -2452,6 +2510,19 @@ export function createTelegramBot(
     clearImportPrompt();
     const from = ctx.from;
     if (!from) return;
+    // D17: `start=setup_<code>` deep-link parsing.
+    const payload =
+      typeof ctx.match === "string" ? ctx.match.trim() : "";
+    const setup = /^setup_(.+)$/.exec(payload);
+    if (setup?.[1]) {
+      const code = setup[1].trim();
+      const market = await loadMarket(code);
+      await ctx.reply(
+        market
+          ? `Market ${code}: place a wager with /wager ${code} yes <amount>, or /join ${code} to post the card.`
+          : `Unknown market code: ${code}.`,
+      );
+    }
     const wallet = await resolveBoundWalletPubkey(from.id);
     if (wallet) await sendWalletHome(ctx, wallet);
     else await sendNoWalletTray(ctx);
@@ -2468,7 +2539,8 @@ export function createTelegramBot(
     return allowlist.some((candidate) => String(candidate) === id);
   }
 
-  async function handleWagerCommand(
+  /** Operator-only market creation (`/create <spec>`). */
+  async function handleCreateCommand(
     ctx: Context,
     rawArgs?: string,
   ): Promise<void> {
@@ -2476,7 +2548,7 @@ export function createTelegramBot(
     // H4: explicit operator authorization gate BEFORE any authority call.
     if (!isAuthorizedOperator(ctx)) {
       await ctx.reply(
-        "Market creation is unavailable: only a configured operator may use /wager.",
+        "Market creation is unavailable: only a configured operator may use /create.",
       );
       return;
     }
@@ -2496,6 +2568,364 @@ export function createTelegramBot(
         return;
       }
       await ctx.reply("Market creation is unavailable right now.");
+    }
+  }
+
+  function resolveUserAsset(
+    user: { defaultAsset?: string | null } | null,
+  ): "USDC" | "SOL" {
+    return user?.defaultAsset === "SOL" ? "SOL" : "USDC";
+  }
+
+  /** Send the confirmation quote for a slash-command invocation. */
+  async function issueConfirmQuoteForCommand(
+    ctx: Context,
+    binding: ConfirmBinding,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from || ctx.chat == null) return;
+    const market = await loadMarket(binding.shortCode);
+    await markActivity(ctx, market?.marketPda ?? null);
+    const preview = await buildWagerPreview(binding, market);
+    const nonce = nonceStore.issue(binding);
+    const text = `Confirm wager?\n${preview}`;
+    const buttons = confirmKeyboard(nonce, binding.asset);
+    if (ctx.chat.type === "private") {
+      await ctx.api.sendMessage(ctx.chat.id, text, {
+        parse_mode: "HTML",
+        reply_markup: toInlineKeyboard(buttons),
+      });
+      nonceStore.attachMeta(nonce, { chatId: ctx.chat.id });
+      return;
+    }
+    try {
+      const msg = await ctx.api.sendMessage(ctx.chat.id, text, {
+        parse_mode: "HTML",
+        reply_markup: toInlineKeyboard(buttons),
+        ephemeral_message_parameters: { receiver_user_id: from.id },
+      } as never);
+      const eid = (msg as { ephemeral_message_id?: number }).ephemeral_message_id;
+      nonceStore.attachMeta(nonce, {
+        ephemeralMessageId: typeof eid === "number" ? eid : undefined,
+        receiverUserId: from.id,
+        chatId: ctx.chat.id,
+      });
+    } catch {
+      await sendDm(ctx, text.replace(/<[^>]+>/g, ""));
+    }
+    // Best-effort delete of the invoking group command message.
+    if (ctx.message) {
+      try {
+        await ctx.api.deleteMessage(ctx.chat.id, ctx.message.message_id);
+      } catch {
+        // Deleting the invoking message is optional.
+      }
+    }
+  }
+
+  /** `/wager <code> <yes|no> <amount> [usdc|sol]` — hybrid ticket entry. */
+  async function handleWagerCommand(
+    ctx: Context,
+    rawArgs?: string,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    const raw = rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
+    const tokens = raw.trim().split(/\s+/).filter(Boolean);
+    const code = tokens[0] ?? "";
+    const sideRaw = (tokens[1] ?? "").toLowerCase();
+    if (!code || (sideRaw !== "yes" && sideRaw !== "no") || !tokens[2]) {
+      await ctx.reply("Usage: /wager <code> <yes|no> <amount> [usdc|sol]");
+      return;
+    }
+    const side: "YES" | "NO" = sideRaw === "yes" ? "YES" : "NO";
+    const market = await loadMarket(code);
+    if (!market) {
+      await ctx.reply("Unknown market code.");
+      return;
+    }
+    const user = await loadUser(BigInt(from.id));
+    if (!user?.id) {
+      await ctx.reply("Open /wallet in DM to create a wallet first.");
+      return;
+    }
+    const assetToken = (tokens[3] ?? "").toLowerCase();
+    const asset: "USDC" | "SOL" =
+      assetToken === "sol"
+        ? "SOL"
+        : assetToken === "usdc"
+          ? "USDC"
+          : resolveUserAsset(user);
+    const amountRaw = parseMinorUnits(
+      tokens[2] ?? "",
+      asset === "USDC" ? 6 : 9,
+    );
+    if (!amountRaw) {
+      await ctx.reply(
+        asset === "USDC"
+          ? "Enter a positive USDC amount (max 6 decimals)."
+          : "Enter a positive SOL amount (max 9 decimals).",
+      );
+      return;
+    }
+    const devCaps = config.devSafetyCaps;
+    if (asset === "USDC") {
+      const floor = minWagerFloorUsdcE6(devCaps);
+      if (amountRaw < floor) {
+        await ctx.reply(`USDC wagers must be at least ${formatUsdc(floor)}.`);
+        return;
+      }
+      if (devCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_USDC_E6) {
+        await ctx.reply("USDC wagers are capped at $2.00 in dev mode.");
+        return;
+      }
+      if (amountRaw > user.maxTxUsdcE6) {
+        await ctx.reply(
+          `That exceeds your per-transaction cap (${formatUsdc(user.maxTxUsdcE6)}).`,
+        );
+        return;
+      }
+    } else {
+      if (devCaps && amountRaw < SAFETY_LIMITS.MIN_WAGER_LAMPORTS) {
+        await ctx.reply("SOL wagers must be at least 0.01 SOL.");
+        return;
+      }
+      if (devCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9) {
+        await ctx.reply("SOL wagers are capped at 0.03 SOL in dev mode.");
+        return;
+      }
+      if (!devCaps) {
+        const solUsdE6 = await resolveSolUsdE6();
+        if (solUsdE6 && solUsdE6 > 0n) {
+          const usdE6 = (amountRaw * solUsdE6) / 1_000_000_000n;
+          if (usdE6 < MIN_PRODUCTION_WAGER_USDC_E6) {
+            await ctx.reply("SOL wagers must be worth at least $10.");
+            return;
+          }
+        }
+      }
+    }
+    const binding: ConfirmBinding = {
+      platform: "TELEGRAM",
+      userId: BigInt(from.id),
+      shortCode: code,
+      side,
+      asset,
+      amountRaw,
+      quoteTs: now(),
+    };
+    await issueConfirmQuoteForCommand(ctx, binding);
+  }
+
+  /** Build the ephemeral stake-ticket view (market/side/balance + presets). */
+  async function buildTicketView(
+    ctx: Context,
+    shortCode: string,
+    side: "YES" | "NO",
+  ): Promise<{ text: string; rows: CardButton[][] } | null> {
+    const from = ctx.from;
+    const market = await loadMarket(shortCode);
+    if (!from || !market) return null;
+    if (
+      market.status === "RESOLVED" ||
+      market.status === "REFUNDED" ||
+      market.status === "LOCKED"
+    ) {
+      return null;
+    }
+    const user = await loadUser(BigInt(from.id));
+    const asset = resolveUserAsset(user);
+    const solUsdE6 = asset === "SOL" ? await resolveSolUsdE6() : null;
+
+    let balanceLine = "";
+    if (user?.walletPubkey && deps.loadWalletBalances) {
+      try {
+        const b = await deps.loadWalletBalances(user.walletPubkey);
+        balanceLine = `\nBalance: ${formatMinorUnits("USDC", b.usdcE6)} USDC · ${formatMinorUnits("SOL", b.lamports)} SOL`;
+      } catch {
+        balanceLine = "";
+      }
+    }
+
+    const presets =
+      asset === "SOL"
+        ? computeSolPresets(solUsdE6, config.devSafetyCaps).map((p) => ({
+            amountRaw: p.lamports,
+            label: p.label,
+          }))
+        : getQuickBetPresets(market.poolUsdcE6, config.devSafetyCaps).map(
+            (p) => ({ amountRaw: p.amountUsdcE6, label: p.label }),
+          );
+
+    const rows: CardButton[][] = [];
+    for (let i = 0; i < presets.length; i += 2) {
+      rows.push(
+        presets.slice(i, i + 2).map((preset) => ({
+          text: preset.label,
+          callbackData:
+            asset === "SOL"
+              ? encodeCallbackData({
+                  type: "bet",
+                  shortCode,
+                  side,
+                  asset: "SOL",
+                  amountLamports: preset.amountRaw,
+                })
+              : encodeCallbackData({
+                  type: "bet",
+                  shortCode,
+                  side,
+                  asset: "USDC",
+                  amountUsdcE6: preset.amountRaw,
+                }),
+        })),
+      );
+    }
+    rows.push([
+      {
+        text: "✏️ Custom",
+        style: "primary",
+        callbackData: `x:tkt:${shortCode}:${side === "YES" ? "y" : "n"}`,
+      },
+      { text: "❌ Cancel", style: "danger", callbackData: "x:tktcancel" },
+    ]);
+
+    const text =
+      `🎟 <b>Stake ticket</b>\n${escapeTelegramHtml(market.question)}\n` +
+      `Side: <b>${side}</b> · Asset: ${asset}${balanceLine}\nPick an amount:`;
+    return { text, rows };
+  }
+
+  /** Public-card `o:` ticket trigger → ephemeral stake picker. */
+  async function handleTicketCallback(
+    ctx: Context,
+    payload: { shortCode: string; side: "YES" | "NO" },
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    const view = await buildTicketView(ctx, payload.shortCode, payload.side);
+    if (!view) {
+      await showAlert(ctx, "This market is no longer accepting wagers.");
+      return;
+    }
+    const sent = await sendEphemeral(ctx, view.text, view.rows);
+    if (
+      sent?.ephemeralMessageId != null &&
+      ctx.chat?.id != null
+    ) {
+      rememberTicket({
+        chatId: ctx.chat.id,
+        receiverUserId: from.id,
+        ephemeralMessageId: sent.ephemeralMessageId,
+        shortCode: payload.shortCode,
+        side: payload.side,
+        expiresAtMs: now() + TICKET_EPHEMERAL_TTL_MS,
+      });
+    }
+  }
+
+  /** `✏️ Custom` → in-place tap-to-copy command template + Back/Cancel. */
+  async function handleTicketCustom(
+    ctx: Context,
+    shortCode: string,
+    side: "YES" | "NO",
+  ): Promise<void> {
+    const from = ctx.from;
+    const chatId = ctx.chat?.id;
+    if (!from || chatId == null) return;
+    const example = config.devSafetyCaps ? "1" : "10";
+    const template = `/wager ${shortCode} ${side.toLowerCase()} ${example}`;
+    const rows: CardButton[][] = [
+      [
+        {
+          text: "📋 Copy command",
+          style: "primary",
+          copyText: { text: template },
+        },
+      ],
+      [
+        {
+          text: "← Back",
+          callbackData: `x:tktback:${shortCode}:${side === "YES" ? "y" : "n"}`,
+        },
+        { text: "❌ Cancel", style: "danger", callbackData: "x:tktcancel" },
+      ],
+    ];
+    const text =
+      `✏️ <b>Custom wager</b>\nTap to copy, then edit the amount and send:\n<code>${escapeTelegramHtml(template)}</code>`;
+    const ticket = takeTicket(from.id, chatId, shortCode, side);
+    if (
+      ticket &&
+      (await editEphemeralInPlace(
+        ticket.chatId,
+        ticket.receiverUserId,
+        ticket.ephemeralMessageId,
+        text,
+        rows,
+      ))
+    ) {
+      rememberTicket(ticket);
+      return;
+    }
+    await sendEphemeral(ctx, text, rows);
+  }
+
+  /** `← Back` → re-render the ticket in place (or send a fresh one). */
+  async function handleTicketBack(
+    ctx: Context,
+    shortCode: string,
+    side: "YES" | "NO",
+  ): Promise<void> {
+    const from = ctx.from;
+    const chatId = ctx.chat?.id;
+    if (!from || chatId == null) return;
+    const view = await buildTicketView(ctx, shortCode, side);
+    if (!view) {
+      await showAlert(ctx, "This market is no longer accepting wagers.");
+      return;
+    }
+    const ticket = takeTicket(from.id, chatId, shortCode, side);
+    if (
+      ticket &&
+      (await editEphemeralInPlace(
+        ticket.chatId,
+        ticket.receiverUserId,
+        ticket.ephemeralMessageId,
+        view.text,
+        view.rows,
+      ))
+    ) {
+      rememberTicket(ticket);
+      return;
+    }
+    const sent = await sendEphemeral(ctx, view.text, view.rows);
+    if (sent?.ephemeralMessageId != null) {
+      rememberTicket({
+        chatId,
+        receiverUserId: from.id,
+        ephemeralMessageId: sent.ephemeralMessageId,
+        shortCode,
+        side,
+        expiresAtMs: now() + TICKET_EPHEMERAL_TTL_MS,
+      });
+    }
+  }
+
+  async function handleHelpCommand(ctx: Context): Promise<void> {
+    const help =
+      "⚡ <b>Wagenn help</b>\n" +
+      "/wager &lt;code&gt; &lt;yes|no&gt; &lt;amount&gt; — place a wager (min $10)\n" +
+      "/join &lt;code&gt; — post a market card in this chat\n" +
+      "/wallet — create/import/manage your wallet\n" +
+      "/portfolio — view positions &amp; balances\n" +
+      "/cap &lt;usd&gt; — set your per-transaction cap\n" +
+      "/create &lt;spec&gt; — create a market (operators)\n" +
+      "/resolve &lt;code&gt; &lt;YES|NO&gt; — resolve a SOCIAL market (operators)\n" +
+      "/help — this help";
+    if (ctx.chat?.type === "private") {
+      await ctx.reply(help, { parse_mode: "HTML" });
+    } else {
+      await sendDm(ctx, help.replace(/<[^>]+>/g, ""));
     }
   }
 
@@ -2719,7 +3149,7 @@ export function createTelegramBot(
 
     if (result.ok) {
       const proof = result.signature
-        ? `\nhttps://solscan.io/tx/${result.signature}`
+        ? `\nTx: https://solscan.io/tx/${result.signature}`
         : "";
       await ctx.reply(
         `✅ Resolved ${result.shortCode} as ${result.winningSide}.${proof}`,
@@ -2727,85 +3157,6 @@ export function createTelegramBot(
       return;
     }
     await ctx.reply(result.message);
-  }
-
-  async function handleWithdrawCommand(
-    ctx: Context,
-    rawArgs?: string,
-  ): Promise<void> {
-    if (ctx.chat?.type !== "private" || !ctx.from) {
-      // Never execute or collect withdrawal details in a group chat.
-      await sendDm(
-        ctx,
-        "Open /withdraw in a private chat with me to move funds safely.",
-      );
-      return;
-    }
-    const raw =
-      rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
-    const tokens = raw.trim().split(/\s+/).filter(Boolean);
-    if (tokens.length < 3) {
-      await ctx.reply(
-        "Usage: /withdraw <USDC|SOL> <amount> <destination>",
-      );
-      return;
-    }
-    const assetToken = (tokens[0] ?? "").toUpperCase();
-    if (assetToken !== "USDC" && assetToken !== "SOL") {
-      await ctx.reply("Asset must be USDC or SOL.");
-      return;
-    }
-    const asset: "USDC" | "SOL" = assetToken;
-    const amountRaw = parseMinorUnits(
-      tokens[1] ?? "",
-      asset === "USDC" ? 6 : 9,
-    );
-    if (!amountRaw) {
-      await ctx.reply(
-        asset === "USDC"
-          ? "Enter a positive USDC amount (maximum 6 decimals)."
-          : "Enter a positive SOL amount (maximum 9 decimals).",
-      );
-      return;
-    }
-    const destination = tokens[2] ?? "";
-    const user = await loadUser(BigInt(ctx.from.id));
-    if (!user) {
-      await ctx.reply("Open /wallet in DM to create or import a wallet first.");
-      return;
-    }
-    if (!deps.executeWithdrawal) {
-      await ctx.reply("Withdrawals are unavailable right now.");
-      return;
-    }
-
-    let result: { executed: boolean; signature?: string | null; reason?: string };
-    try {
-      result = await deps.executeWithdrawal({
-        userId: user.id,
-        asset,
-        amountRaw,
-        destination,
-        idempotencyKey: `withdraw:${ctx.update.update_id}:${ctx.message?.message_id ?? ""}`,
-      });
-    } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "withdrawal rejected";
-      await ctx.reply(`Withdrawal rejected: ${reason.slice(0, 180)}`);
-      return;
-    }
-
-    if (result.executed && result.signature) {
-      await ctx.reply(
-        `✅ Withdrawal submitted: ${formatMinorUnits(asset, amountRaw)} ${asset} (${result.signature.slice(0, 8)}…).`,
-      );
-      return;
-    }
-    await ctx.reply(
-      result.reason
-        ? `Withdrawal not executed: ${result.reason.slice(0, 180)}`
-        : "Withdrawal was not executed.",
-    );
   }
 
   async function handlePortfolioCommand(ctx: Context): Promise<void> {
@@ -2819,27 +3170,6 @@ export function createTelegramBot(
       return;
     }
     const summary = await loadPortfolioSummary(user);
-    const keyboard =
-      summary.buttons.length > 0
-        ? toInlineKeyboard(summary.buttons)
-        : undefined;
-    await ctx.reply(summary.text, {
-      parse_mode: "HTML",
-      ...(keyboard ? { reply_markup: keyboard } : {}),
-    });
-  }
-
-  async function handleClaimCommand(ctx: Context): Promise<void> {
-    if (ctx.chat?.type !== "private" || !ctx.from) {
-      await sendDm(ctx, "Open /claim in a private chat with me.");
-      return;
-    }
-    const user = await loadUser(BigInt(ctx.from.id));
-    if (!user) {
-      await ctx.reply("Open /wallet in DM to create or import a wallet first.");
-      return;
-    }
-    const summary = await loadClaimSummary(user.id);
     const keyboard =
       summary.buttons.length > 0
         ? toInlineKeyboard(summary.buttons)
@@ -2886,10 +3216,6 @@ export function createTelegramBot(
     }
   }
 
-  async function handleExportCommand(ctx: Context): Promise<void> {
-    await exportKey(ctx);
-  }
-
   /**
    * Text-command fallback for transports/tests whose updates omit the
    * `bot_command` entity. Real Telegram updates match `bot.command` first, so
@@ -2916,17 +3242,11 @@ export function createTelegramBot(
       case "portfolio":
         await handlePortfolioCommand(ctx);
         return true;
-      case "claim":
-        await handleClaimCommand(ctx);
-        return true;
       case "cap":
         await handleCapCommand(ctx, args);
         return true;
-      case "withdraw":
-        await handleWithdrawCommand(ctx, args);
-        return true;
-      case "export":
-        await handleExportCommand(ctx);
+      case "create":
+        await handleCreateCommand(ctx, args);
         return true;
       case "wager":
         await handleWagerCommand(ctx, args);
@@ -2936,6 +3256,9 @@ export function createTelegramBot(
         return true;
       case "resolve":
         await handleResolveCommand(ctx, args);
+        return true;
+      case "help":
+        await handleHelpCommand(ctx);
         return true;
       default:
         return false;
@@ -2947,13 +3270,12 @@ export function createTelegramBot(
   bot.command("start", handleStartCommand);
   bot.command("wallet", handleWalletCommand);
   bot.command("portfolio", handlePortfolioCommand);
-  bot.command("claim", handleClaimCommand);
   bot.command("cap", (ctx) => handleCapCommand(ctx));
-  bot.command("withdraw", (ctx) => handleWithdrawCommand(ctx));
-  bot.command("export", handleExportCommand);
+  bot.command("create", (ctx) => handleCreateCommand(ctx));
   bot.command("wager", (ctx) => handleWagerCommand(ctx));
   bot.command("join", (ctx) => handleJoinCommand(ctx));
   bot.command("resolve", (ctx) => handleResolveCommand(ctx));
+  bot.command("help", handleHelpCommand);
   bot.on("message:text", async (ctx) => {
     const text = ctx.message?.text ?? "";
     if (text.startsWith("/")) {
@@ -2990,25 +3312,33 @@ export function createTelegramBot(
     try {
       await bot.api.setMyCommands([
         {
+          command: "wager",
+          description: "Place a wager (min $10)",
+          is_ephemeral: true,
+        },
+        { command: "join", description: "Post a market card by code" },
+        {
           command: "wallet",
           description: "Open your private wallet",
           is_ephemeral: true,
         },
         {
           command: "portfolio",
-          description: "View positions and cash out",
+          description: "View positions & balances",
           is_ephemeral: true,
         },
         {
-          command: "claim",
-          description: "Claim winnings",
+          command: "cap",
+          description: "Set your per-transaction USDC cap",
           is_ephemeral: true,
         },
-        { command: "cap", description: "Set your per-transaction USDC cap" },
-        { command: "withdraw", description: "Withdraw USDC or SOL to an address" },
-        { command: "wager", description: "Create a market (operator)" },
-        { command: "join", description: "Join a market by code" },
+        { command: "create", description: "Create a market (operator)" },
         { command: "resolve", description: "Resolve a market (operator)" },
+        {
+          command: "help",
+          description: "Show the command cheat-sheet",
+          is_ephemeral: true,
+        },
       ]);
     } catch {
       // Network failure is non-fatal; commands can be registered later.

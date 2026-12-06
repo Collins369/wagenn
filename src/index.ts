@@ -12,7 +12,7 @@
  */
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
 import { Connection, PublicKey } from "@solana/web3.js";
-import { eq } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
 import { webhookCallback } from "grammy";
 
 import {
@@ -25,6 +25,7 @@ import {
 } from "./config";
 import { closeDb, getDb } from "./db";
 import { users } from "./db/schema";
+import { markets } from "./db/schema";
 import {
   createPmammClient,
   executeDepositLiquidity,
@@ -97,6 +98,14 @@ import {
 const SERVICE_NAME = "wagenn";
 const SERVICE_VERSION = "0.0.0";
 
+/**
+ * In-memory market → public resolution proof URL. Hydrated at boot from
+ * `markets.resolution_proof_url` and updated on every successful resolve, so
+ * `renderTargetCard` can render `Proof:` lines during broadcaster edits without
+ * touching `cardBroadcaster.ts` or the schema.
+ */
+const resolutionProofCache = new Map<string, string>();
+
 function formatLogMeta(meta: unknown): string {
   if (meta === undefined || meta === null) return "";
   try {
@@ -166,6 +175,7 @@ function renderTargetCard(
     creatorName: target.creatorName ?? "Wagenn",
     cohostName: target.cohostName ?? null,
     isCohosted: target.isCohosted ?? false,
+    resolutionProofUrl: resolutionProofCache.get(target.marketPda) ?? null,
   };
   const rendered = renderCard(model, target.platform);
   if (target.platform === "DISCORD") {
@@ -480,6 +490,35 @@ export async function start(): Promise<StartedServer> {
   const genesisHash = await assertMainnetGenesis(connection);
   const db = getDb();
 
+  // Hydrate the in-memory resolution-proof cache so broadcaster edits render
+  // `Proof:` lines for already-RESOLVED markets.
+  try {
+    const resolved = await db
+      .select({
+        marketPda: markets.marketPda,
+        resolutionProofUrl: markets.resolutionProofUrl,
+      })
+      .from(markets)
+      .where(
+        and(
+          eq(markets.status, "RESOLVED"),
+          isNotNull(markets.resolutionProofUrl),
+        ),
+      );
+    for (const row of resolved) {
+      if (row.resolutionProofUrl) {
+        resolutionProofCache.set(row.marketPda, row.resolutionProofUrl);
+      }
+    }
+    if (resolved.length > 0) {
+      console.log(
+        `[${SERVICE_NAME}] resolutionProofCache hydrated with ${resolved.length} proof(s)`,
+      );
+    }
+  } catch {
+    console.warn(`[${SERVICE_NAME}] resolutionProofCache hydration skipped`);
+  }
+
   // H4 hardening: resolve operators up front and surface any fail-closed warning.
   const operatorResolution = resolveOperatorUserIds(config);
   for (const warning of operatorResolution.warnings) {
@@ -564,8 +603,8 @@ export async function start(): Promise<StartedServer> {
           client,
           platform: "TELEGRAM",
         }),
-        resolveSocialMarket: (request) =>
-          resolveSocialMarket({
+        resolveSocialMarket: async (request) => {
+          const result = await resolveSocialMarket({
             db,
             config,
             connection,
@@ -575,7 +614,12 @@ export async function start(): Promise<StartedServer> {
             shortCode: request.shortCode,
             winningSide: request.winningSide,
             client,
-          }),
+          });
+          if (result.ok && result.resolutionProofUrl) {
+            resolutionProofCache.set(result.marketPda, result.resolutionProofUrl);
+          }
+          return result;
+        },
         estimateAtaSetup: async (tgUserId, marketPda) => {
           const user = await getUserByPlatformIdentity(db, {
             platform: "TELEGRAM",
@@ -743,6 +787,7 @@ export async function start(): Promise<StartedServer> {
   // 3b) Discord bot (only when a token is configured). Uses only the
   // non-privileged Guilds intent; handlers are fully injectable.
   const discordAuthority = createTelegramAuthorityOps({ config, connection });
+  let discordCardAdapter: CardEditAdapter | undefined;
   const discord: DiscordBotHandle | null = config.DISCORD_BOT_TOKEN
     ? createDiscordBot({
         config,
@@ -752,8 +797,8 @@ export async function start(): Promise<StartedServer> {
         logger: consoleLogger,
         operatorUserIds: config.adminDiscordUserIds,
         createMarket: ({ raw }) => discordAuthority.createMarket({ raw }),
-        resolveSocialMarket: (request) =>
-          resolveSocialMarket({
+        resolveSocialMarket: async (request) => {
+          const result = await resolveSocialMarket({
             db,
             config,
             connection,
@@ -763,7 +808,12 @@ export async function start(): Promise<StartedServer> {
             shortCode: request.shortCode,
             winningSide: request.winningSide,
             client,
-          }),
+          });
+          if (result.ok && result.resolutionProofUrl) {
+            resolutionProofCache.set(result.marketPda, result.resolutionProofUrl);
+          }
+          return result;
+        },
         executeWager: createTelegramWagerExecutor({
           config,
           connection,
@@ -810,6 +860,128 @@ export async function start(): Promise<StartedServer> {
             return null;
           }
         },
+        estimateAtaSetup: async (discordUserId, marketPda) => {
+          const user = await getUserByPlatformIdentity(db, {
+            platform: "DISCORD",
+            platformUserId: BigInt(discordUserId),
+          });
+          if (!user?.walletPubkey) {
+            return { missingAtaCount: 0, reimbUsdcE6: 0n };
+          }
+          const market = await client.fetchMarket(new PublicKey(marketPda));
+          if (!market) {
+            return { missingAtaCount: 0, reimbUsdcE6: 0n };
+          }
+          const userPk = new PublicKey(user.walletPubkey);
+          const yesAta = getAssociatedTokenAddressSync(market.yesMint, userPk);
+          const noAta = getAssociatedTokenAddressSync(market.noMint, userPk);
+          const [yesInfo, noInfo] = await Promise.all([
+            connection.getAccountInfo(yesAta),
+            connection.getAccountInfo(noAta),
+          ]);
+          const missingAtaCount = ((yesInfo === null ? 1 : 0) +
+            (noInfo === null ? 1 : 0)) as 0 | 1 | 2;
+          if (missingAtaCount === 0) {
+            return { missingAtaCount: 0, reimbUsdcE6: 0n };
+          }
+          const [ataRentLamports, solUsdE6] = await Promise.all([
+            getDynamicRentLamports(connection, ACCOUNT_SIZES.ATA),
+            deriveSolUsdE6(config),
+          ]);
+          const reimbUsdcE6 = calculateRentReimbursementUsdcE6({
+            missing: { ataCount: missingAtaCount },
+            rentLamportsBySize: { s165: ataRentLamports },
+            solUsdE6,
+          });
+          return { missingAtaCount, reimbUsdcE6 };
+        },
+        // D4: wire the Tier-1 Co-Host liquidity deposit into Discord.
+        depositLiquidity: async (request) => {
+          if (!config.liveTradingEnabled) {
+            return {
+              executed: false,
+              signature: null,
+              reason: "LIVE_TRADING_ENABLED is false",
+            };
+          }
+          let user;
+          try {
+            const rows = await db
+              .select()
+              .from(users)
+              .where(eq(users.id, request.userId))
+              .limit(1);
+            user = rows[0] ?? null;
+          } catch {
+            user = null;
+          }
+          if (!user) {
+            return {
+              executed: false,
+              signature: null,
+              reason: "No wallet linked to this account",
+            };
+          }
+          let relayer;
+          try {
+            relayer = loadRelayerKeypair(config);
+          } catch {
+            return {
+              executed: false,
+              signature: null,
+              reason: "Relayer is unavailable",
+            };
+          }
+          try {
+            const holder = user;
+            return await withUserWalletKeypair(
+              db,
+              config,
+              holder.id,
+              async (wallet) =>
+                executeDepositLiquidity({
+                  connection,
+                  config,
+                  db,
+                  user: {
+                    userId: holder.id,
+                    wallet,
+                    userMaxTxUsdcE6: holder.maxTxUsdcE6,
+                  },
+                  relayer,
+                  marketPda: request.marketPda,
+                  amountUsdcE6: request.amountUsdcE6,
+                  sourceChatId: request.chatId,
+                  idempotencyKey:
+                    request.idempotencyKey ??
+                    `dc:cohost:${request.userId}:${Bun.randomUUIDv7()}`,
+                }),
+            );
+          } finally {
+            relayer.secretKey.fill(0);
+          }
+        },
+        // D5: on-demand live card refresh via the Discord broadcaster adapter.
+        refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
+          if (!discordCardAdapter) throw new Error("card adapter not ready");
+          const description =
+            (rendered.embed as { description?: string } | undefined)
+              ?.description ?? "";
+          await discordCardAdapter.editCard(
+            {
+              marketPda,
+              platform: "DISCORD",
+              chatId,
+              cardMessageId: messageId,
+              lastRenderedBps: null,
+              lastActivityAt: Date.now(),
+              lastEditedAtMs: null,
+              isDirty: false,
+            },
+            description,
+            rendered.rows,
+          );
+        },
         liveTradingEnabled: config.liveTradingEnabled,
       })
     : null;
@@ -821,6 +993,12 @@ export async function start(): Promise<StartedServer> {
     connection,
     logger: consoleLogger,
     onMarketResolved: (event) => {
+      if (event.signature) {
+        resolutionProofCache.set(
+          event.marketPda,
+          `https://solscan.io/tx/${event.signature}`,
+        );
+      }
       console.log(
         `[${SERVICE_NAME}] pyth resolved ${event.shortCode} → ${event.winningSide}${
           event.signature ? ` (${event.signature.slice(0, 8)}…)` : " (simulated)"
@@ -836,9 +1014,10 @@ export async function start(): Promise<StartedServer> {
   const adapters: CardEditAdapter[] = [];
   if (cardEditAdapter) adapters.push(cardEditAdapter);
   if (discord) {
-    adapters.push(
-      createDiscordCardAdapter(createDiscordCardApiFromClient(discord.client)),
+    discordCardAdapter = createDiscordCardAdapter(
+      createDiscordCardApiFromClient(discord.client),
     );
+    adapters.push(discordCardAdapter);
   }
   const broadcaster = new CardBroadcaster({
     loadTargets: () => repository.listDirty(),

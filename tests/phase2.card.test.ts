@@ -36,6 +36,7 @@ import {
   type ButtonStyle,
 } from "../src/bots/cardRenderer";
 import { ConfirmNonceStore } from "../src/bots/confirmNonce";
+import { getQuickBetPresets } from "../src/core/canonical";
 
 // ---------------------------------------------------------------------------
 // Card model
@@ -288,7 +289,7 @@ describe("formatOddsBar", () => {
 // ---------------------------------------------------------------------------
 
 describe("quick-bet preset clamping", () => {
-  test("USDC dev-capped deep pool shows $1 YES/NO only", () => {
+  test("public card YES/NO are uniform o: ticket triggers (no amounts)", () => {
     const rows = buildCardButtons(
       model({
         devSafetyCaps: true,
@@ -297,13 +298,23 @@ describe("quick-bet preset clamping", () => {
         poolUsdcE6: 1_000_000_000n,
       }),
     );
-    expect(rows[0]!.map((button) => button.text)).toEqual([
-      "🟢 YES $1",
-      "🔴 NO $1",
+    expect(rows[0]!.map((button) => button.text)).toEqual(["🟢 YES", "🔴 NO"]);
+    expect(rows[0]!.map((button) => decodeCallbackData(button.callbackData))).toEqual([
+      { type: "ticket", shortCode: "WGN-AB12", side: "YES" },
+      { type: "ticket", shortCode: "WGN-AB12", side: "NO" },
     ]);
   });
 
-  test("SOL dev-capped deep pool shows 0.01 SOL YES/NO only", () => {
+  test("dev deep pool presets are $1/$2 (amounts live in the ticket)", () => {
+    const presets = getQuickBetPresets(1_000_000_000n, true);
+    expect(presets.map((preset) => preset.amountUsdcE6)).toEqual([
+      1_000_000n,
+      2_000_000n,
+    ]);
+    expect(presets.map((preset) => preset.label)).toEqual(["$1", "$2"]);
+  });
+
+  test("SOL dev deep pool: public card triggers are asset-agnostic o: tickets", () => {
     const rows = buildCardButtons(
       model({
         devSafetyCaps: true,
@@ -312,24 +323,20 @@ describe("quick-bet preset clamping", () => {
         poolUsdcE6: 1_000_000_000n,
       }),
     );
-    expect(rows[0]!.map((button) => button.text)).toEqual([
-      "🟢 YES 0.01",
-      "🔴 NO 0.01",
-    ]);
+    expect(rows[0]!.map((button) => button.text)).toEqual(["🟢 YES", "🔴 NO"]);
+    for (const button of rows[0]!) {
+      expect(button.callbackData!.startsWith("o:")).toBe(true);
+    }
   });
 
-  test("thin pool hides presets larger than 25% of the book", () => {
-    const rows = buildCardButtons(
-      model({
-        devSafetyCaps: false,
-        presetAsset: "USDC",
-        asset: "USDC",
-        poolUsdcE6: 4_000_000n, // 25% = $1.00
-      }),
-    );
-    expect(rows[0]!.map((button) => button.text)).toEqual([
-      "🟢 YES $1",
-      "🔴 NO $1",
+  test("production thin pool hides presets >25% but retains the $10 floor", () => {
+    // $200 pool => 25% cap = $50: $10/$25/$50 survive, $100 hidden.
+    expect(
+      getQuickBetPresets(200_000_000n, false).map((p) => p.amountUsdcE6),
+    ).toEqual([10_000_000n, 25_000_000n, 50_000_000n]);
+    // $4 pool => every production preset exceeds 25%; the $10 floor remains.
+    expect(getQuickBetPresets(4_000_000n, false)).toEqual([
+      { label: "$10", amountUsdcE6: 10_000_000n },
     ]);
   });
 });
@@ -667,12 +674,16 @@ describe("formatPortfolioText", () => {
 describe("buildCardButtons — exact refined rows/labels/styles", () => {
   const VALID_STYLES: ButtonStyle[] = ["primary", "success", "danger"];
 
-  test("Row 1 YES/NO, Row 2 Portfolio/Refresh, Row 3 Co-Host; no Asset", () => {
+  test("Row 1 YES/NO ticket triggers, Row 2 Portfolio/Refresh, Row 3 Co-Host; no Asset", () => {
     const rows = buildCardButtons(model({ asset: "USDC" }));
     expect(rows.map((row) => row.map((button) => button.text))).toEqual([
-      ["🟢 YES $1", "🔴 NO $1"],
+      ["🟢 YES", "🔴 NO"],
       ["📊 Portfolio", "🔄 Refresh"],
       ["🔗 Co-Host"],
+    ]);
+    expect(rows[0]!.map((button) => decodeCallbackData(button.callbackData))).toEqual([
+      { type: "ticket", shortCode: "WGN-AB12", side: "YES" },
+      { type: "ticket", shortCode: "WGN-AB12", side: "NO" },
     ]);
     expect(rows.flat().some((button) => /Asset/i.test(button.text))).toBe(false);
     for (const row of rows) {

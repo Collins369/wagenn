@@ -336,3 +336,35 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - **Closed findings:** `L3`, `L4`, `D1`, `D2`, `D3` all `CLOSED`. No open in-scope Stage B defect remains.
 - **Non-gating notes:** post-settlement actual-spend enforcement still relies on the truthful declared budget (40M lamports); `<100 bps` HOT moves still do not flush (existing delta gate).
 - **Smallest Next Action:** begin **Phase 4** — Railway Hobby production deploy (App Sleeping OFF), `DEV_SAFETY_CAPS=false` public launch flip, and live mainnet traction push; no git push performed yet.
+
+---
+
+## [2026-12-06] Phase 3.5 — Unified TG ↔ Discord UX, Hybrid Stake Ticket, Command Parity & D1–D17 Remediation (`PASS` at `$0`)
+
+### 1. Objective & Scope
+- **Sources of Truth:** `docs/wagenn_blueprint.md` (v2.2 + user-authored v2.3 Phase 6), `docs/TASK.md`, `docs/reports/phase_3_report.md` §8.
+- **Guardrails:** strict `$0` (`LIVE_TRADING_ENABLED=false`, `AUTHORITY_OPS_ENABLED=false`, `PYTH_RESOLVER_ENABLED=false`); `.env` never read/touched; zero drift on `src/db/schema.ts`, `package.json`, `src/workers/cardBroadcaster.ts`; `docs/wagenn_blueprint.md` preserved (user-authored v2.3 Phase 6 X-spec, excluded from commit).
+- **Grounding (`arch-worker`, read-only, zero `SKILL_DRIFT`):** `editEphemeralMessageText` exists in grammY 1.48/@grammyjs/types 5.2 (api-level `chat_id/receiver_user_id/ephemeral_message_id`, delete+resend fallback; ids may be reused); `BotCommand.is_ephemeral` supported; exact wiring map for codec/presets/nonce/deps; Discord `StringSelectMenuBuilder`/`select.showModal()`/`isFromMessage().update()` semantics.
+
+### 2. Implementation & Files Changed
+- **Modified:** `src/config.ts` (`MIN_PRODUCTION_WAGER_USDC_E6=10_000_000n`, production preset ladder), `src/core/canonical.ts` (production `$10–$100` presets, dev `$1–$2` unchanged), `src/bots/cardRenderer.ts` (`resolutionProofUrl`, `o:` ticket-trigger codec, uniform `[🟢 YES]/[🔴 NO]` public buttons, `Proof:` lines), `src/bots/telegram.ts` (`/create`, user `/wager`, ephemeral stake picker/custom template, `/help`, `/start setup_<code>`, 8-command menu, removed `/withdraw`/`/claim`/`/export`, D9 revalidation, D7 default asset), `src/bots/discord.ts` (8 slash commands incl. `/cap`, `/create`, `/help`; `StringSelectMenu` ticket + immediate custom modal; public `/join` card + real id (D1); enriched model (D2); non-downgrading join SQL (D3); confirm precheck/receipt (D8), revalidation (D9), 2-step delete (D10), export warning (D11), refresh debounce (D5)), `src/index.ts` (resolutionProofCache hydrate/wire; Discord `depositLiquidity`/`refreshCardNow`/`estimateAtaSetup` (D4/D5)), `scripts/verify-phase3.ts` (+4 checks), `tests/phase2.card.test.ts`, `tests/phase2.telegram.test.ts`, `tests/phase3.discord.test.ts`.
+- **Created:** `src/bots/assetConvert.ts` (shared USDC↔SOL conversion + `computeSolPresets` + floor helper, D6), `tests/phase3_5.regression.test.ts` (14 tests).
+- **Protected/Untouched (proven):** `src/db/schema.ts`, `package.json`, `src/workers/cardBroadcaster.ts`, `.env`; blueprint user change preserved.
+
+### 3. Key Decisions
+- **Public card vs ticket:** public YES/NO buttons emit new `o:<CODE>:<y|n>` triggers (never overloads compact `b:` or toggle `t:`); preset amounts live in the ephemeral ticket via existing `b:` grammar.
+- **Proof line without broadcaster edits:** `index.ts` in-memory `resolutionProofCache` hydrated at boot from `markets.resolution_proof_url`, updated on resolve success + PythResolver `onMarketResolved`, read by `renderTargetCard`.
+- **Production SOL presets:** pure `computeSolPresets(solUsdE6, devSafetyCaps)` in `assetConvert.ts`; bots supply live `getSolUsdE6` (dev keeps 0.01/0.02/0.03 SOL).
+- **Interpretations:** Co-Host button keeps existing "show only when not already CO_HOST"; terminal cards keep Portfolio + Refresh.
+
+### 4. Verification (Final Tree, `$0`)
+- `bun run typecheck` → exit **`0`**
+- `bun test` → **529 pass / 0 fail**, 2,434 assertions, 15 files (20 intentional contract deltas updated; 14 new Phase 3.5 regressions)
+- `LIVE_TRADING_ENABLED=false AUTHORITY_OPS_ENABLED=false PYTH_RESOLVER_ENABLED=false bun run scripts/verify-phase3.ts --stage-a` → **22 PASS / 0 FAIL / 0 SKIP**
+- `git diff --exit-code src/db/schema.ts package.json src/workers/cardBroadcaster.ts` → **`0`**
+- Blast-radius & secret/PII scans → **0 hits**; `.env` ignored/untracked
+
+### 5. Residuals & Next Action
+- **Residual coverage:** D2/D3/D4/D5/D7/D10/D15/D17 are static/source-asserted (not full behavioral); live Discord modal/select/`channel.send` and TG `editEphemeralMessageText` behavior remain unverified at `$0` — Phase 4 live smoke should exercise them. Proof cache is single-process in-memory.
+- **Status:** **Phase 3.5 = `PASS`** (`$0`). Local commit staged excluding `docs/wagenn_blueprint.md`; **no push**.
+- **Smallest Next Action:** Phase 4 — Railway Hobby deploy (App Sleeping OFF), `DEV_SAFETY_CAPS=false` launch flip, live mainnet traction push, then live UX smoke of the new tickets.

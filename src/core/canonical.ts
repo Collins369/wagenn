@@ -9,6 +9,8 @@ import type { SwapDirection } from "@pm-amm/sdk";
 import {
   CREATOR_FEE_SPLIT_BPS,
   DEV_SAFETY_CAPS,
+  MIN_PRODUCTION_WAGER_USDC_E6,
+  PRODUCTION_USDC_PRESETS_E6,
   SAFETY_LIMITS,
 } from "../config";
 
@@ -276,32 +278,55 @@ const BASE_QUICK_BET_PRESETS: readonly bigint[] = [
 ];
 
 /**
- * Preset wager buttons for a market. Under `DEV_SAFETY_CAPS=true` presets are
- * capped at $2.00. Presets larger than 25% of a thin pool are hidden so a single
- * tap cannot dominate the book. Always returns at least the $1.00 floor.
+ * Preset wager buttons for a market.
+ *
+ * - Dev (`DEV_SAFETY_CAPS=true`): presets are capped at $2.00 and always
+ *   include the $1.00 canary floor (unchanged Phase 1–3 behavior).
+ * - Production (`DEV_SAFETY_CAPS=false`): the $10/$25/$50/$100 ladder filtered
+ *   to ≤25% of the pool, always retaining the $10 floor.
+ *
+ * Presets larger than 25% of a thin pool are hidden so a single tap cannot
+ * dominate the book.
  */
 export function getQuickBetPresets(
   poolUsdcE6: bigint,
   devSafetyCaps: boolean,
 ): QuickBetPreset[] {
-  const max = devSafetyCaps ? DEV_SAFETY_CAPS.MAX_WAGER_USDC_E6 : null;
   const poolCap = poolUsdcE6 > 0n ? (poolUsdcE6 * 2_500n) / 10_000n : 0n;
   const presets: QuickBetPreset[] = [];
 
-  for (const amount of BASE_QUICK_BET_PRESETS) {
-    if (amount < SAFETY_LIMITS.MIN_WAGER_USDC_E6) continue;
-    if (max !== null && amount > max) continue;
+  if (devSafetyCaps) {
+    const max = DEV_SAFETY_CAPS.MAX_WAGER_USDC_E6;
+    for (const amount of BASE_QUICK_BET_PRESETS) {
+      if (amount < SAFETY_LIMITS.MIN_WAGER_USDC_E6) continue;
+      if (amount > max) continue;
+      if (poolCap > 0n && amount > poolCap) continue;
+      presets.push({
+        label: `$${Number(amount) / 1_000_000}`,
+        amountUsdcE6: amount,
+      });
+    }
+    if (presets.length === 0) {
+      presets.push({
+        label: `$${Number(SAFETY_LIMITS.MIN_WAGER_USDC_E6) / 1_000_000}`,
+        amountUsdcE6: SAFETY_LIMITS.MIN_WAGER_USDC_E6,
+      });
+    }
+    return presets;
+  }
+
+  // Production ladder: $10 / $25 / $50 / $100, bounded by pool depth.
+  for (const amount of PRODUCTION_USDC_PRESETS_E6) {
     if (poolCap > 0n && amount > poolCap) continue;
     presets.push({
       label: `$${Number(amount) / 1_000_000}`,
       amountUsdcE6: amount,
     });
   }
-
   if (presets.length === 0) {
     presets.push({
-      label: `$${Number(SAFETY_LIMITS.MIN_WAGER_USDC_E6) / 1_000_000}`,
-      amountUsdcE6: SAFETY_LIMITS.MIN_WAGER_USDC_E6,
+      label: `$${Number(MIN_PRODUCTION_WAGER_USDC_E6) / 1_000_000}`,
+      amountUsdcE6: MIN_PRODUCTION_WAGER_USDC_E6,
     });
   }
   return presets;

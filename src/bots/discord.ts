@@ -28,15 +28,28 @@ import {
   ModalBuilder,
   REST,
   SlashCommandBuilder,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
 import { Routes } from "discord-api-types/v10";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 
-import { DEV_SAFETY_CAPS, SAFETY_LIMITS, type AppConfig } from "../config";
+import {
+  DEV_SAFETY_CAPS,
+  MIN_PRODUCTION_WAGER_USDC_E6,
+  SAFETY_LIMITS,
+  type AppConfig,
+} from "../config";
 import type { Database } from "../db";
-import { groupSyndications, markets, trades } from "../db/schema";
+import { groupSyndications, markets, trades, users } from "../db/schema";
+import { getQuickBetPresets } from "../core/canonical";
+import {
+  computeSolPresets,
+  convertAmountPure,
+  minWagerFloorUsdcE6,
+} from "./assetConvert";
 import {
   getPoolState,
   isPoolStale,
@@ -58,6 +71,7 @@ import {
   encodeCallbackData,
   formatPortfolioText,
   renderDiscordMarketCard,
+  resolveUsernameHandle,
   type CallbackPayload,
   type CardButton,
   type MarketCardModel,
@@ -101,6 +115,7 @@ export interface DiscordMarketLookup {
   readonly expiryTs?: bigint;
   readonly winningSide?: "YES" | "NO" | null;
   readonly chatCount?: number;
+  readonly resolutionProofUrl?: string | null;
   readonly creatorName?: string | null;
   readonly cohostName?: string | null;
   readonly isCohosted?: boolean;
@@ -119,7 +134,11 @@ export interface DiscordWagerRequest {
 interface DiscordInteractionLike {
   readonly user: { readonly id: string; readonly username?: string };
   readonly channelId?: string | null;
-  readonly channel?: { readonly id: string; readonly type?: number } | null;
+  readonly channel?: {
+    readonly id: string;
+    readonly type?: number;
+    send?(payload: unknown): Promise<{ id?: string }>;
+  } | null;
   deferred?: boolean;
   replied?: boolean;
   deferReply(options?: unknown): Promise<unknown>;
@@ -128,6 +147,12 @@ interface DiscordInteractionLike {
   followUp?(options?: unknown): Promise<unknown>;
   deleteReply?(): Promise<unknown>;
   showModal(modal: unknown): Promise<unknown>;
+  /** The message a component interaction is attached to (card message id). */
+  readonly message?: { readonly id?: string } | null;
+  /** StringSelectMenu payload values + in-place update. */
+  readonly values?: readonly string[];
+  update?(payload: unknown): Promise<unknown>;
+  isFromMessage?(): boolean;
 }
 
 interface ChatInputLike extends DiscordInteractionLike {
@@ -141,6 +166,11 @@ interface ChatInputLike extends DiscordInteractionLike {
 
 interface ButtonLike extends DiscordInteractionLike {
   readonly customId: string;
+}
+
+interface SelectMenuLike extends DiscordInteractionLike {
+  readonly customId: string;
+  readonly values: readonly string[];
 }
 
 interface ModalSubmitLike extends DiscordInteractionLike {
@@ -218,6 +248,7 @@ export interface DiscordBotDeps {
 export interface DiscordHandlers {
   handleCommand(interaction: ChatInputLike): Promise<void>;
   handleButton(interaction: ButtonLike): Promise<void>;
+  handleSelectMenu(interaction: SelectMenuLike): Promise<void>;
   handleModal(interaction: ModalSubmitLike): Promise<void>;
 }
 
@@ -274,20 +305,40 @@ export interface DiscordSlashCommand {
   options?: Array<Record<string, unknown>>;
 }
 
-/** Build the five slash command definitions (`/wager /join /wallet /portfolio /resolve`). */
+/** Build the eight slash command definitions (parity with Telegram). */
 export function buildDiscordSlashCommands(): DiscordSlashCommand[] {
   const wager = new SlashCommandBuilder()
     .setName("wager")
-    .setDescription("Create a market (operator only)")
+    .setDescription("Place a wager (min $10)")
+    .addStringOption((option) =>
+      option.setName("code").setDescription("Market code").setRequired(true),
+    )
     .addStringOption((option) =>
       option
-        .setName("raw")
-        .setDescription("PRICE_PYTH <asset> <op> <strike> <YYYY-MM-DD>")
-        .setRequired(false),
+        .setName("side")
+        .setDescription("YES or NO")
+        .setRequired(true)
+        .addChoices({ name: "YES", value: "yes" }, { name: "NO", value: "no" }),
+    )
+    .addStringOption((option) =>
+      option
+        .setName("amount")
+        .setDescription("Amount (e.g. 25 or 0.05)")
+        .setRequired(true),
+    )
+    .addStringOption((option) =>
+      option
+        .setName("asset")
+        .setDescription("USDC or SOL (defaults to your preference)")
+        .setRequired(false)
+        .addChoices(
+          { name: "USDC", value: "usdc" },
+          { name: "SOL", value: "sol" },
+        ),
     );
   const join = new SlashCommandBuilder()
     .setName("join")
-    .setDescription("Join a market by code")
+    .setDescription("Post a market card by code")
     .addStringOption((option) =>
       option.setName("code").setDescription("Market code").setRequired(true),
     )
@@ -297,10 +348,10 @@ export function buildDiscordSlashCommands(): DiscordSlashCommand[] {
         .setDescription("Join as a Co-Host (liquidity)")
         .setRequired(false),
     )
-    .addIntegerOption((option) =>
+    .addStringOption((option) =>
       option
         .setName("amount")
-        .setDescription("Co-Host amount in whole USDC")
+        .setDescription("Co-Host amount in USDC (e.g. 5 or 5.50)")
         .setRequired(false),
     );
   const wallet = new SlashCommandBuilder()
@@ -309,6 +360,21 @@ export function buildDiscordSlashCommands(): DiscordSlashCommand[] {
   const portfolio = new SlashCommandBuilder()
     .setName("portfolio")
     .setDescription("View positions and balances");
+  const cap = new SlashCommandBuilder()
+    .setName("cap")
+    .setDescription("Set your per-transaction USDC cap")
+    .addStringOption((option) =>
+      option.setName("usd").setDescription("Cap in USD (e.g. 25)").setRequired(true),
+    );
+  const create = new SlashCommandBuilder()
+    .setName("create")
+    .setDescription("Create a market (operator only)")
+    .addStringOption((option) =>
+      option
+        .setName("raw")
+        .setDescription("PRICE_PYTH <asset> <op> <strike> <YYYY-MM-DD>")
+        .setRequired(false),
+    );
   const resolve = new SlashCommandBuilder()
     .setName("resolve")
     .setDescription("Resolve a SOCIAL market (operator only)")
@@ -325,7 +391,10 @@ export function buildDiscordSlashCommands(): DiscordSlashCommand[] {
           { name: "NO", value: "NO" },
         ),
     );
-  return [wager, join, wallet, portfolio, resolve].map(
+  const help = new SlashCommandBuilder()
+    .setName("help")
+    .setDescription("Show the command cheat-sheet");
+  return [wager, join, wallet, portfolio, cap, create, resolve, help].map(
     (builder) => builder.toJSON() as unknown as DiscordSlashCommand,
   );
 }
@@ -559,6 +628,19 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     (timer as { unref?: () => void }).unref?.();
   }
 
+  /** Strict decimal → integer minor units (no float math). */
+  function parseMinorUnits(raw: string, decimals: number): bigint | null {
+    const cleaned = raw.replace(/[$,\s]/g, "");
+    const match = /^(\d+)(?:\.(\d+))?$/.exec(cleaned);
+    if (!match) return null;
+    const fraction = match[2] ?? "";
+    if (fraction.length > decimals) return null;
+    const scale = 10n ** BigInt(decimals);
+    const frac = BigInt(fraction.padEnd(decimals, "0") || "0");
+    const value = BigInt(match[1] ?? "0") * scale + frac;
+    return value > 0n ? value : null;
+  }
+
   function ephemeralDeferred(interaction: DiscordInteractionLike): boolean {
     return interaction.deferred === true || interaction.replied === true;
   }
@@ -624,6 +706,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         uniqueTraders: row.uniqueTraders,
         expiryTs: row.expiryTs,
         winningSide: row.winningSide ?? null,
+        resolutionProofUrl: row.resolutionProofUrl ?? null,
       };
     } catch {
       return null;
@@ -740,9 +823,9 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     );
   }
 
-  // ---- /wager -------------------------------------------------------------
+  // ---- /create (operator-only) -------------------------------------------
 
-  async function handleWagerCommand(
+  async function handleCreateCommand(
     interaction: ChatInputLike,
   ): Promise<void> {
     await deferEphemeral(interaction);
@@ -750,7 +833,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     if (!operatorIds.map(String).includes(interaction.user.id)) {
       await replyEphemeral(
         interaction,
-        "Market creation is unavailable: only a configured operator may use /wager.",
+        "Market creation is unavailable: only a configured operator may use /create.",
       );
       return;
     }
@@ -773,7 +856,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       await deps.createMarket({
         raw,
         platformUserId: interaction.user.id,
-        idempotencyKey: `dc:wager:${now()}`,
+        idempotencyKey: `dc:create:${now()}`,
       });
       await replyEphemeral(interaction, "Market creation submitted.");
     } catch (error) {
@@ -788,13 +871,159 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     }
   }
 
+  // ---- /wager (all users) -------------------------------------------------
+
+  function resolveUserAsset(user: { defaultAsset?: string | null } | null): "USDC" | "SOL" {
+    return user?.defaultAsset === "SOL" ? "SOL" : "USDC";
+  }
+
+  async function handleWagerCommand(interaction: ChatInputLike): Promise<void> {
+    await deferEphemeral(interaction);
+    const code = interaction.options.getString("code") ?? "";
+    const sideRaw = (interaction.options.getString("side") ?? "").toLowerCase();
+    const amountText = interaction.options.getString("amount") ?? "";
+    if (!code || (sideRaw !== "yes" && sideRaw !== "no") || !amountText) {
+      await replyEphemeral(
+        interaction,
+        "Usage: /wager <code> <yes|no> <amount> [usdc|sol]",
+      );
+      return;
+    }
+    const side: "YES" | "NO" = sideRaw === "yes" ? "YES" : "NO";
+    const market = await loadMarket(code);
+    if (!market) {
+      await replyEphemeral(interaction, "Unknown market code.");
+      return;
+    }
+    const user = await loadUser(interaction.user.id);
+    if (!user?.id) {
+      await replyEphemeral(interaction, "Open /wallet to create a wallet first.");
+      return;
+    }
+    const assetToken = (interaction.options.getString("asset") ?? "").toLowerCase();
+    const asset: "USDC" | "SOL" =
+      assetToken === "sol"
+        ? "SOL"
+        : assetToken === "usdc"
+          ? "USDC"
+          : resolveUserAsset(user);
+    const amountRaw = parseMinorUnits(amountText, asset === "USDC" ? 6 : 9);
+    if (!amountRaw) {
+      await replyEphemeral(
+        interaction,
+        asset === "USDC"
+          ? "Enter a positive USDC amount (max 6 decimals)."
+          : "Enter a positive SOL amount (max 9 decimals).",
+      );
+      return;
+    }
+    const validate = await validateWagerAmount(asset, amountRaw, user);
+    if (validate) {
+      await replyEphemeral(interaction, validate);
+      return;
+    }
+    const binding: ConfirmBinding = {
+      platform: "DISCORD",
+      userId: BigInt(interaction.user.id),
+      shortCode: code,
+      side,
+      asset,
+      amountRaw,
+      quoteTs: now(),
+    };
+    await issueConfirmQuote(interaction, binding);
+  }
+
+  /** Shared floor/cap validation; returns an error message or null. */
+  async function validateWagerAmount(
+    asset: "USDC" | "SOL",
+    amountRaw: bigint,
+    user: { maxTxUsdcE6?: bigint | null } | null,
+  ): Promise<string | null> {
+    const devCaps = deps.config.devSafetyCaps;
+    if (asset === "USDC") {
+      const floor = minWagerFloorUsdcE6(devCaps);
+      if (amountRaw < floor) return `USDC wagers must be at least $${Number(floor) / 1_000_000}.`;
+      if (devCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_USDC_E6) {
+        return "USDC wagers are capped at $2.00 in dev mode.";
+      }
+      if (user?.maxTxUsdcE6 && amountRaw > user.maxTxUsdcE6) {
+        return "That exceeds your per-transaction cap.";
+      }
+      return null;
+    }
+    if (devCaps && amountRaw < SAFETY_LIMITS.MIN_WAGER_LAMPORTS) {
+      return "SOL wagers must be at least 0.01 SOL.";
+    }
+    if (devCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9) {
+      return "SOL wagers are capped at 0.03 SOL in dev mode.";
+    }
+    if (!devCaps) {
+      const solUsdE6 = deps.getSolUsdE6 ? await deps.getSolUsdE6() : 0n;
+      if (solUsdE6 > 0n) {
+        const usdE6 = (amountRaw * solUsdE6) / 1_000_000_000n;
+        if (usdE6 < MIN_PRODUCTION_WAGER_USDC_E6) {
+          return "SOL wagers must be worth at least $10.";
+        }
+      }
+    }
+    return null;
+  }
+
+  // ---- /cap ---------------------------------------------------------------
+
+  async function handleCapCommand(interaction: ChatInputLike): Promise<void> {
+    await deferEphemeral(interaction);
+    const raw = interaction.options.getString("usd") ?? "";
+    const parsed = parseMinorUnits(raw, 6);
+    if (!parsed) {
+      await replyEphemeral(interaction, "Usage: /cap <usd> (for example /cap 25)");
+      return;
+    }
+    if (parsed < SAFETY_LIMITS.MIN_WAGER_USDC_E6) {
+      await replyEphemeral(interaction, "Your per-transaction cap must be at least $1.00.");
+      return;
+    }
+    const cap = parsed > 1_000_000_000n ? 1_000_000_000n : parsed;
+    try {
+      await deps.db
+        .update(users)
+        .set({ maxTxUsdcE6: cap, updatedAt: new Date(now()) })
+        .where(eq(users.discordId, BigInt(interaction.user.id)));
+      await replyEphemeral(
+        interaction,
+        `✅ Per-transaction cap set to $${Number(cap) / 1_000_000}.`,
+      );
+    } catch {
+      await replyEphemeral(interaction, "Cap update failed. Please try again.");
+    }
+  }
+
+  // ---- /help --------------------------------------------------------------
+
+  async function handleHelpCommand(
+    interaction: DiscordInteractionLike,
+  ): Promise<void> {
+    const help =
+      "⚡ **Wagenn help**\n" +
+      "/wager <code> <yes|no> <amount> — place a wager (min $10)\n" +
+      "/join <code> — post a market card here\n" +
+      "/wallet — create/import/manage your wallet\n" +
+      "/portfolio — view positions & balances\n" +
+      "/cap <usd> — set your per-transaction cap\n" +
+      "/create <spec> — create a market (operators)\n" +
+      "/resolve <code> <YES|NO> — resolve a SOCIAL market (operators)\n" +
+      "/help — this help";
+    await replyEphemeral(interaction, help);
+  }
+
   // ---- /join --------------------------------------------------------------
 
   async function handleJoinCommand(interaction: ChatInputLike): Promise<void> {
     await deferEphemeral(interaction);
     const code = interaction.options.getString("code") ?? "";
     const wantsCohost = interaction.options.getBoolean("cohost") ?? false;
-    const amountWhole = interaction.options.getInteger("amount");
+    const amountText = interaction.options.getString("amount");
     if (!code) {
       await replyEphemeral(interaction, "Usage: /join <code> [cohost] [amount]");
       return;
@@ -812,10 +1041,21 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
 
     let joinTier: "CO_HOST" | "MIRROR" = "MIRROR";
     let adminFeeUnlocked = false;
+    let lpDepositedUsdcE6 = 0n;
     let statusNote = "";
     if (wantsCohost) {
-      const amountUsdcE6 =
-        amountWhole != null ? BigInt(Math.max(0, amountWhole)) * 1_000_000n : 1_000_000n;
+      // D16: accept decimal USDC (6dp) exactly like Telegram.
+      const defaultAmount = deps.config.devSafetyCaps ? 1_000_000n : 25_000_000n;
+      const amountUsdcE6 = amountText
+        ? parseMinorUnits(amountText, 6)
+        : defaultAmount;
+      if (!amountUsdcE6) {
+        await replyEphemeral(
+          interaction,
+          "Co-Host amount must be a positive USDC value (max 6 decimals).",
+        );
+        return;
+      }
       if (amountUsdcE6 < SAFETY_LIMITS.MIN_WAGER_USDC_E6) {
         await replyEphemeral(interaction, "Co-Host liquidity must be at least $1.00 USDC.");
         return;
@@ -849,6 +1089,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         if (deposit.executed && deposit.signature) {
           joinTier = "CO_HOST";
           adminFeeUnlocked = true;
+          lpDepositedUsdcE6 = amountUsdcE6;
         } else {
           statusNote =
             "Co-Host deposit was not executed; joined as a mirror instead.";
@@ -858,20 +1099,39 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       }
     }
 
-    // Post the shared Discord card and persist the syndication target.
-    const model = buildDiscordModel(market, channelId);
+    const model = await buildDiscordModel(market, channelId);
     const card = renderDiscordMarketCard(model);
+
+    // D1: post a PUBLIC channel card (channel.send) and persist its real id;
+    // the interaction reply is only an ephemeral status/confirmation.
     let messageId: string | null = null;
-    try {
-      const sent = (await interaction.editReply({
-        content: "",
-        embeds: [card.embed],
-        components: toDiscordComponents(card.rows),
-      })) as { id?: string } | undefined;
-      messageId = sent?.id ?? null;
-    } catch {
-      messageId = null;
+    let postedPublic = false;
+    const channel = interaction.channel;
+    if (channel && typeof channel.send === "function") {
+      try {
+        const sent = await channel.send({
+          embeds: [card.embed],
+          components: toDiscordComponents(card.rows),
+        });
+        messageId = sent?.id ?? null;
+        postedPublic = true;
+      } catch {
+        messageId = null;
+      }
     }
+    if (!postedPublic) {
+      try {
+        const sent = (await interaction.editReply({
+          content: "",
+          embeds: [card.embed],
+          components: toDiscordComponents(card.rows),
+        })) as { id?: string } | undefined;
+        messageId = sent?.id ?? null;
+      } catch {
+        messageId = null;
+      }
+    }
+
     try {
       await deps.db
         .insert(groupSyndications)
@@ -881,6 +1141,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
           chatId: channelId,
           joinTier,
           adminFeeUnlocked,
+          lpDepositedUsdcE6,
           cardMessageId: messageId,
           cardCreatedAt: messageId ? new Date(now()) : null,
           lastRenderedBps: model.yesPriceBps,
@@ -894,8 +1155,10 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
             groupSyndications.chatId,
           ],
           set: {
-            joinTier,
-            adminFeeUnlocked,
+            // D3: never downgrade ORIGIN/CO_HOST → MIRROR; accumulate LP.
+            joinTier: sql`case when ${groupSyndications.joinTier} in ('ORIGIN','CO_HOST') then ${groupSyndications.joinTier} else excluded.join_tier end`,
+            adminFeeUnlocked: sql`${groupSyndications.adminFeeUnlocked} or excluded.admin_fee_unlocked`,
+            lpDepositedUsdcE6: sql`${groupSyndications.lpDepositedUsdcE6} + excluded.lp_deposited_usdc_e6`,
             ...(messageId
               ? {
                   cardMessageId: messageId,
@@ -910,16 +1173,84 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     } catch {
       // Syndication persistence is best-effort; the card still posted.
     }
-    if (statusNote) {
-      await replyEphemeral(interaction, statusNote);
+
+    if (postedPublic) {
+      await replyEphemeral(
+        interaction,
+        statusNote ||
+          `✅ Posted ${market.shortCode} card${joinTier === "CO_HOST" ? " as Co-Host" : ""}.`,
+      );
     }
   }
 
-  function buildDiscordModel(
+  async function buildDiscordModel(
     market: DiscordMarketLookup,
-    _channelId: string,
-  ): MarketCardModel {
+    channelId: string,
+  ): Promise<MarketCardModel> {
     const state = getPoolState(market.marketPda);
+    let creatorName: string | null = market.creatorName ?? "Wagenn";
+    let cohostName: string | null = market.cohostName ?? null;
+    let isCohosted = market.isCohosted ?? false;
+    let mirrors = market.chatCount ?? 0;
+    let resolver: MarketCardModel["resolver"] = { kind: "AUTO" };
+    let proofUrl: string | null = market.resolutionProofUrl ?? null;
+    try {
+      const rows = await deps.db
+        .select({
+          creatorUsername: users.username,
+          marketType: markets.marketType,
+          resolverHandle: markets.resolverHandle,
+          resolutionProofUrl: markets.resolutionProofUrl,
+        })
+        .from(markets)
+        .leftJoin(users, eq(markets.creatorUserId, users.id))
+        .where(eq(markets.marketPda, market.marketPda))
+        .limit(1);
+      const row = rows[0];
+      if (row) {
+        creatorName = resolveUsernameHandle(row.creatorUsername ?? null) ?? "Wagenn";
+        resolver =
+          row.marketType === "PRICE_PYTH"
+            ? { kind: "AUTO" }
+            : { kind: "ADMIN", handle: row.resolverHandle ?? "" };
+        if (row.resolutionProofUrl) proofUrl = row.resolutionProofUrl;
+      }
+      const countRows = await deps.db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(groupSyndications)
+        .where(eq(groupSyndications.marketPda, market.marketPda));
+      mirrors = countRows[0]?.count ?? mirrors;
+      if (channelId) {
+        const syn = await deps.db
+          .select({
+            joinTier: groupSyndications.joinTier,
+            adminUserId: groupSyndications.adminUserId,
+          })
+          .from(groupSyndications)
+          .where(
+            and(
+              eq(groupSyndications.marketPda, market.marketPda),
+              eq(groupSyndications.platform, "DISCORD"),
+              eq(groupSyndications.chatId, channelId),
+            ),
+          )
+          .limit(1);
+        const s = syn[0];
+        isCohosted =
+          s?.joinTier === "CO_HOST" ||
+          (s?.joinTier === "ORIGIN" && s?.adminUserId != null);
+        if (isCohosted && s?.adminUserId) {
+          const admin = await deps.db
+            .select({ username: users.username })
+            .from(users)
+            .where(eq(users.id, s.adminUserId))
+            .limit(1);
+          cohostName = resolveUsernameHandle(admin[0]?.username ?? null);
+        }
+      }
+    } catch {
+      // Fall back to defaults / unclaimed.
+    }
     return {
       shortCode: market.shortCode,
       question: market.question,
@@ -928,16 +1259,17 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       poolUsdcE6: market.poolUsdcE6,
       volumeUsdcE6: market.volumeUsdcE6 ?? 0n,
       uniqueTraders: market.uniqueTraders ?? 0,
-      chatCount: market.chatCount ?? 0,
+      chatCount: mirrors,
       expiryTs: market.expiryTs ?? BigInt(Math.floor(now() / 1000)),
-      resolver: { kind: "AUTO" },
+      resolver,
       devSafetyCaps: deps.config.devSafetyCaps,
       presetAsset: "USDC",
       asset: "USDC",
       winningSide: market.winningSide ?? null,
-      creatorName: market.creatorName ?? "Wagenn",
-      cohostName: market.cohostName ?? null,
-      isCohosted: market.isCohosted ?? false,
+      creatorName,
+      cohostName,
+      isCohosted,
+      resolutionProofUrl: proofUrl,
     };
   }
 
@@ -1069,8 +1401,47 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     if (customId === "d:wallet:export") {
       await deferEphemeral(interaction);
       const user = await loadUser(interaction.user.id);
-      if (!user?.id) {
+      if (!user?.id || !user.walletPubkey) {
         await replyEphemeral(interaction, "No wallet is linked to this account.");
+        return;
+      }
+      // D11: warning confirmation step BEFORE the spoiler export (mirrors TG).
+      const nonce = issueWalletNonce(
+        interaction.user.id,
+        user.walletPubkey,
+        "export",
+      );
+      await replyEphemeral(
+        interaction,
+        "⚠️ **Export Warning**\nAnyone with this key controls your funds. The key is shown once (spoiler) and auto-deleted after 30 seconds. Export only in private.",
+        toDiscordComponents([
+          [
+            {
+              text: "✅ Reveal Key (30s)",
+              style: "success",
+              callbackData: `d:wallet:exportyes:${nonce}`,
+            },
+            { text: "← Cancel", style: "danger", callbackData: "d:wallet:cancel" },
+          ],
+        ]),
+      );
+      return;
+    }
+    if (customId.startsWith("d:wallet:exportyes:")) {
+      const nonce = customId.slice("d:wallet:exportyes:".length);
+      await deferEphemeral(interaction);
+      const user = await loadUser(interaction.user.id);
+      if (!user?.id || !user.walletPubkey) {
+        await replyEphemeral(interaction, "No wallet is linked to this account.");
+        return;
+      }
+      if (
+        !consumeWalletNonce(nonce, interaction.user.id, user.walletPubkey, "export")
+      ) {
+        await replyEphemeral(
+          interaction,
+          "This export confirmation expired. Tap Export Key again.",
+        );
         return;
       }
       let key: string;
@@ -1114,6 +1485,62 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         await replyEphemeral(interaction, "Wallet deletion is unavailable right now.");
         return;
       }
+      // D10: 2-step confirmation with live balances + 60s nonce (mirrors TG).
+      let balanceText = "Balance unavailable";
+      if (deps.loadWalletBalances) {
+        try {
+          const b = await deps.loadWalletBalances(user.walletPubkey);
+          balanceText = `${(Number(b.usdcE6) / 1_000_000).toFixed(2)} USDC · ${(Number(b.lamports) / 1_000_000_000).toFixed(3)} SOL`;
+        } catch {
+          // Keep the honest "unavailable" label.
+        }
+      }
+      const nonce = issueWalletNonce(
+        interaction.user.id,
+        user.walletPubkey,
+        "delete",
+      );
+      await replyEphemeral(
+        interaction,
+        `🗑 **Delete Wallet**\nLive balance: ${balanceText}\nExport your key first — deletion is irreversible and funds become inaccessible.`,
+        toDiscordComponents([
+          [
+            {
+              text: "⚠️ Confirm Delete",
+              style: "danger",
+              callbackData: `d:wallet:deleteyes:${nonce}`,
+            },
+            {
+              text: "← Cancel",
+              style: "primary",
+              callbackData: "d:wallet:cancel",
+            },
+          ],
+        ]),
+      );
+      return;
+    }
+    if (customId.startsWith("d:wallet:deleteyes:")) {
+      const nonce = customId.slice("d:wallet:deleteyes:".length);
+      await deferEphemeral(interaction);
+      const user = await loadUser(interaction.user.id);
+      if (!user?.id || !user.walletPubkey) {
+        await replyEphemeral(interaction, "No wallet is linked to this account.");
+        return;
+      }
+      if (!deps.deleteWallet) {
+        await replyEphemeral(interaction, "Wallet deletion is unavailable right now.");
+        return;
+      }
+      if (
+        !consumeWalletNonce(nonce, interaction.user.id, user.walletPubkey, "delete")
+      ) {
+        await replyEphemeral(
+          interaction,
+          "This delete confirmation expired. Tap Delete Wallet again.",
+        );
+        return;
+      }
       try {
         await deps.deleteWallet({
           platformUserId: interaction.user.id,
@@ -1128,46 +1555,286 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       }
       return;
     }
+    if (customId === "d:wallet:cancel") {
+      await replyEphemeral(interaction, "Cancelled.");
+      return;
+    }
     await replyEphemeral(interaction, "This action is no longer available.");
   }
 
-  // ---- card buttons (bet / refresh / cohost / portfolio) ------------------
+  // ---- hybrid stake ticket (public `o:` card trigger) ---------------------
 
-  async function issueConfirmQuote(
-    interaction: ButtonLike,
-    binding: ConfirmBinding,
-  ): Promise<void> {
-    const market = await loadMarket(binding.shortCode);
-    const preview = await buildQuotePreview(binding, market);
-    const nonce = nonceStore.issue(binding);
-    const buttons = [
+  const TICKET_SELECT_PREFIX = "d:ticket:";
+  const TICKET_MODAL_PREFIX = "d:modal:ticket:";
+  const TICKET_MODAL_AMOUNT = "d:modal:ticket:amount";
+
+  function confirmButtons(
+    nonce: string,
+    asset: "USDC" | "SOL",
+  ): CardButton[][] {
+    return [
       [
         {
           text: "✅ Confirm",
-          style: "success" as const,
+          style: "success",
           callbackData: encodeCallbackData({ type: "confirm", nonce }),
         },
         {
           text: "❌ Cancel",
-          style: "danger" as const,
+          style: "danger",
           callbackData: encodeCallbackData({ type: "cancel", nonce }),
         },
       ],
       [
         {
           text:
-            binding.asset === "USDC"
-              ? "🔁 Switch to SOL"
-              : "🔁 Switch to USDC",
-          style: "primary" as const,
+            asset === "USDC" ? "⇄ Switch to SOL" : "⇄ Switch to USDC",
+          style: "primary",
           callbackData: encodeCallbackData({ type: "toggle", shortCode: nonce }),
         },
       ],
     ];
+  }
+
+  function buildTicketSelect(
+    shortCode: string,
+    side: "YES" | "NO",
+    asset: "USDC" | "SOL",
+    presets: Array<{ amountRaw: bigint; label: string }>,
+  ): ActionRowBuilder<StringSelectMenuBuilder> {
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId(
+        `${TICKET_SELECT_PREFIX}${shortCode}:${side === "YES" ? "y" : "n"}`,
+      )
+      .setPlaceholder("Pick a wager amount");
+    for (const preset of presets) {
+      menu.addOptions(
+        new StringSelectMenuOptionBuilder()
+          .setLabel(preset.label)
+          .setValue(`p:${asset}:${preset.amountRaw.toString()}`),
+      );
+    }
+    menu.addOptions(
+      new StringSelectMenuOptionBuilder()
+        .setLabel("✏️ Custom amount")
+        .setValue("custom"),
+    );
+    return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu);
+  }
+
+  function buildTicketAmountModal(
+    shortCode: string,
+    side: "YES" | "NO",
+  ): ModalBuilder {
+    const input = new TextInputBuilder()
+      .setCustomId(TICKET_MODAL_AMOUNT)
+      .setLabel("Amount")
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true)
+      .setMaxLength(24);
+    return new ModalBuilder()
+      .setCustomId(
+        `${TICKET_MODAL_PREFIX}${shortCode}:${side === "YES" ? "y" : "n"}`,
+      )
+      .setTitle("Custom wager amount")
+      .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
+  }
+
+  async function handleTicketButton(
+    interaction: ButtonLike,
+    shortCode: string,
+    side: "YES" | "NO",
+  ): Promise<void> {
+    await deferEphemeral(interaction);
+    const market = await loadMarket(shortCode);
+    if (!market) {
+      await replyEphemeral(interaction, "Market not found.");
+      return;
+    }
+    if (
+      market.status === "RESOLVED" ||
+      market.status === "REFUNDED" ||
+      market.status === "LOCKED"
+    ) {
+      await replyEphemeral(interaction, "This market is no longer accepting wagers.");
+      return;
+    }
+    const user = await loadUser(interaction.user.id);
+    const asset = resolveUserAsset(user);
+    let solUsdE6 = 0n;
+    if (asset === "SOL" && deps.getSolUsdE6) {
+      try {
+        solUsdE6 = await deps.getSolUsdE6();
+      } catch {
+        solUsdE6 = 0n;
+      }
+    }
+    const presets =
+      asset === "SOL"
+        ? computeSolPresets(solUsdE6, deps.config.devSafetyCaps).map((p) => ({
+            amountRaw: p.lamports,
+            label: p.label,
+          }))
+        : getQuickBetPresets(market.poolUsdcE6, deps.config.devSafetyCaps).map(
+            (p) => ({ amountRaw: p.amountUsdcE6, label: p.label }),
+          );
+    const rows = [
+      buildTicketSelect(shortCode, side, asset, presets),
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId("d:ticket:cancel")
+          .setLabel("❌ Cancel")
+          .setStyle(ButtonStyle.Danger),
+      ),
+    ];
+    await interaction.editReply({
+      content: `🎟 **Stake ticket**\n${market.question}\nSide: **${side}** · Asset: ${asset}`,
+      components: rows,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  async function completeTicketQuote(
+    interaction: SelectMenuLike | ModalSubmitLike,
+    shortCode: string,
+    side: "YES" | "NO",
+    asset: "USDC" | "SOL",
+    amountRaw: bigint,
+    inPlace: boolean,
+  ): Promise<void> {
+    const user = await loadUser(interaction.user.id);
+    const err = await validateWagerAmount(asset, amountRaw, user);
+    if (err) {
+      await replyEphemeral(interaction, err);
+      return;
+    }
+    const binding: ConfirmBinding = {
+      platform: "DISCORD",
+      userId: BigInt(interaction.user.id),
+      shortCode,
+      side,
+      asset,
+      amountRaw,
+      quoteTs: now(),
+    };
+    const market = await loadMarket(shortCode);
+    const preview = await buildQuotePreview(binding, market);
+    const nonce = nonceStore.issue(binding);
+    const payload = {
+      content: `Confirm wager?\n${preview}`,
+      components: toDiscordComponents(confirmButtons(nonce, asset)),
+      flags: MessageFlags.Ephemeral,
+    };
+    if (inPlace && typeof interaction.update === "function") {
+      await interaction.update(payload);
+      return;
+    }
+    await deferEphemeral(interaction);
+    await interaction.editReply(payload);
+  }
+
+  async function handleTicketSelect(
+    interaction: SelectMenuLike,
+  ): Promise<void> {
+    const match = /^d:ticket:([^:]+):([yn])$/.exec(interaction.customId);
+    if (!match) return;
+    const code = match[1] ?? "";
+    const side: "YES" | "NO" = match[2] === "y" ? "YES" : "NO";
+    const value = interaction.values[0] ?? "";
+    if (value === "custom") {
+      await interaction.showModal(buildTicketAmountModal(code, side));
+      return;
+    }
+    const parsed = /^p:(USDC|SOL):(\d+)$/.exec(value);
+    if (!parsed) return;
+    const asset = (parsed[1] ?? "USDC") as "USDC" | "SOL";
+    const amountRaw = BigInt(parsed[2] ?? "0");
+    await completeTicketQuote(interaction, code, side, asset, amountRaw, true);
+  }
+
+  /** Handle the custom-amount modal; returns true when it was a ticket modal. */
+  async function handleTicketModal(interaction: ModalSubmitLike): Promise<boolean> {
+    if (!interaction.customId.startsWith(TICKET_MODAL_PREFIX)) return false;
+    const match = /^d:modal:ticket:([^:]+):([yn])$/.exec(interaction.customId);
+    if (!match) return true;
+    const code = match[1] ?? "";
+    const side: "YES" | "NO" = match[2] === "y" ? "YES" : "NO";
+    const raw = interaction.fields.getTextInputValue(TICKET_MODAL_AMOUNT);
+    const user = await loadUser(interaction.user.id);
+    const asset = resolveUserAsset(user);
+    const amountRaw = parseMinorUnits(raw, asset === "USDC" ? 6 : 9);
+    if (!amountRaw) {
+      await replyEphemeral(interaction, "Enter a positive amount.");
+      return true;
+    }
+    const fromMessage =
+      typeof interaction.isFromMessage === "function"
+        ? interaction.isFromMessage()
+        : false;
+    await completeTicketQuote(interaction, code, side, asset, amountRaw, fromMessage);
+    return true;
+  }
+
+  // ---- wallet action nonces (delete/export confirmation) ------------------
+
+  interface WalletNonceEntry {
+    readonly userId: string;
+    readonly walletPubkey: string;
+    readonly kind: "delete" | "export";
+    readonly expiresAtMs: number;
+  }
+  const WALLET_NONCE_TTL_MS = 60_000;
+  const walletNonces = new Map<string, WalletNonceEntry>();
+
+  function issueWalletNonce(
+    userId: string,
+    walletPubkey: string,
+    kind: "delete" | "export",
+  ): string {
+    if (walletNonces.size >= 1_000) {
+      const oldest = walletNonces.keys().next();
+      if (!oldest.done) walletNonces.delete(oldest.value);
+    }
+    const nonce = Bun.randomUUIDv7();
+    walletNonces.set(nonce, {
+      userId,
+      walletPubkey,
+      kind,
+      expiresAtMs: now() + WALLET_NONCE_TTL_MS,
+    });
+    return nonce;
+  }
+
+  function consumeWalletNonce(
+    nonce: string,
+    userId: string,
+    walletPubkey: string,
+    kind: "delete" | "export",
+  ): boolean {
+    const entry = walletNonces.get(nonce);
+    if (!entry) return false;
+    walletNonces.delete(nonce);
+    if (now() >= entry.expiresAtMs) return false;
+    return (
+      entry.userId === userId &&
+      entry.walletPubkey === walletPubkey &&
+      entry.kind === kind
+    );
+  }
+
+  // ---- card buttons (bet / refresh / cohost / portfolio) ------------------
+
+  async function issueConfirmQuote(
+    interaction: DiscordInteractionLike,
+    binding: ConfirmBinding,
+  ): Promise<void> {
+    const market = await loadMarket(binding.shortCode);
+    const preview = await buildQuotePreview(binding, market);
+    const nonce = nonceStore.issue(binding);
     await deferEphemeral(interaction);
     await interaction.editReply({
       content: `Confirm wager?\n${preview}`,
-      components: toDiscordComponents(buttons),
+      components: toDiscordComponents(confirmButtons(nonce, binding.asset)),
       flags: MessageFlags.Ephemeral,
     });
   }
@@ -1246,13 +1913,23 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     payload: CallbackPayload,
   ): Promise<void> {
     switch (payload.type) {
+      case "ticket": {
+        await handleTicketButton(interaction, payload.shortCode, payload.side);
+        return;
+      }
       case "bet": {
         const amountRaw = payload.amountUsdcE6 ?? payload.amountLamports;
         if (amountRaw === undefined || amountRaw <= 0n) {
           await replyEphemeral(interaction, "That wager amount is invalid.");
           return;
         }
-        const asset = payload.asset ?? "USDC";
+        const user = await loadUser(interaction.user.id);
+        const asset = payload.asset ?? resolveUserAsset(user);
+        const err = await validateWagerAmount(asset, amountRaw, user);
+        if (err) {
+          await replyEphemeral(interaction, err);
+          return;
+        }
         const binding: ConfirmBinding = {
           platform: "DISCORD",
           userId: BigInt(interaction.user.id),
@@ -1267,34 +1944,88 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       }
       case "confirm": {
         const entry = nonceStore.peek(payload.nonce);
-        if (interaction.deleteReply) {
-          await interaction.deleteReply().catch(() => undefined);
-        }
         if (
           !entry ||
           entry.binding.platform !== "DISCORD" ||
           entry.binding.userId !== BigInt(interaction.user.id)
         ) {
+          await replyEphemeral(
+            interaction,
+            "This confirmation expired. Tap the card again.",
+          );
           return;
         }
-        const consumed = nonceStore.consume(payload.nonce, entry.binding);
-        if (!consumed) return;
-        if (!deps.executeWager) {
+        const binding = entry.binding;
+        // D8: availability pre-check BEFORE consuming the nonce.
+        const unavailable = deps.executeWager
+          ? deps.liveTradingEnabled === false
+            ? "Live trading is disabled."
+            : null
+          : "Trading is not enabled in this build.";
+        if (unavailable) {
+          await replyEphemeral(interaction, unavailable);
           return;
         }
-        const market = await loadMarket(entry.binding.shortCode);
+        // D9: re-validate against fresh state.
+        const market = await loadMarket(binding.shortCode);
+        const freshUser = await loadUser(interaction.user.id);
+        if (!freshUser?.id || !market) {
+          await replyEphemeral(interaction, "This wager is no longer available.");
+          return;
+        }
+        if (
+          market.status === "RESOLVED" ||
+          market.status === "REFUNDED" ||
+          market.status === "LOCKED"
+        ) {
+          await replyEphemeral(interaction, "This market is no longer accepting wagers.");
+          return;
+        }
+        const revalidate = await validateWagerAmount(
+          binding.asset,
+          binding.amountRaw,
+          freshUser,
+        );
+        if (revalidate) {
+          await replyEphemeral(interaction, revalidate);
+          return;
+        }
+        const consumed = nonceStore.consume(payload.nonce, binding);
+        if (!consumed) {
+          await replyEphemeral(interaction, "This confirmation was already used.");
+          return;
+        }
+        // D8: remove the ticket/quote ephemeral, show "Submitting…", then post
+        // an ephemeral receipt (tx link on success / error on failure).
+        if (interaction.deleteReply) {
+          await interaction.deleteReply().catch(() => undefined);
+        }
+        if (interaction.followUp) {
+          await interaction
+            .followUp({ content: "Submitting…", flags: MessageFlags.Ephemeral })
+            .catch(() => undefined);
+        }
+        let result: { ok: boolean; message?: string };
         try {
-          await deps.executeWager({
+          result = await deps.executeWager!({
             userId: interaction.user.id,
-            marketPda: market?.marketPda,
-            side: entry.binding.side,
-            asset: entry.binding.asset,
-            amountRaw: entry.binding.amountRaw,
+            marketPda: market.marketPda,
+            side: binding.side,
+            asset: binding.asset,
+            amountRaw: binding.amountRaw,
             sourceChatId:
               interaction.channelId ?? interaction.channel?.id ?? undefined,
           });
         } catch {
-          // Never log raw trade errors here.
+          result = { ok: false, message: "Wager failed. Please try again." };
+        }
+        const receipt =
+          result.message ??
+          (result.ok ? "Wager submitted." : "Wager not submitted.");
+        if (interaction.followUp) {
+          await interaction
+            .followUp({ content: receipt, flags: MessageFlags.Ephemeral })
+            .catch(() => undefined);
         }
         return;
       }
@@ -1314,10 +2045,43 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         if (entry) {
           const nextAsset: "USDC" | "SOL" =
             entry.binding.asset === "USDC" ? "SOL" : "USDC";
+          // D6: reuse Telegram's exact conversion (+3% buffer + ATA rent).
+          let extraUsdcE6 = 0n;
+          if (nextAsset === "SOL" && deps.estimateAtaSetup) {
+            try {
+              const market = await loadMarket(entry.binding.shortCode);
+              if (market) {
+                const est = await deps.estimateAtaSetup(
+                  entry.binding.userId.toString(),
+                  market.marketPda,
+                );
+                extraUsdcE6 = est.reimbUsdcE6;
+              }
+            } catch {
+              // Best-effort ATA rent inclusion.
+            }
+          }
+          let solUsdE6: bigint | null = null;
+          if (deps.getSolUsdE6) {
+            try {
+              solUsdE6 = await deps.getSolUsdE6();
+            } catch {
+              solUsdE6 = null;
+            }
+          }
+          const nextAmount = convertAmountPure({
+            amount: entry.binding.amountRaw,
+            from: entry.binding.asset,
+            to: nextAsset,
+            solUsdE6,
+            extraUsdcE6,
+            devSafetyCaps: deps.config.devSafetyCaps,
+          });
           nonceStore.release(payload.shortCode);
           await issueConfirmQuote(interaction, {
             ...entry.binding,
             asset: nextAsset,
+            amountRaw: nextAmount,
             quoteTs: now(),
           });
           return;
@@ -1350,11 +2114,25 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     }
   }
 
+  const REFRESH_DEBOUNCE_MS = 3_000;
+  const refreshCooldown = new Map<string, number>();
+
   async function handleRefreshButton(
     interaction: ButtonLike,
     shortCode: string,
   ): Promise<void> {
+    const channelId = interaction.channelId ?? interaction.channel?.id ?? "";
+    const nowMs = now();
+    const last = refreshCooldown.get(channelId) ?? 0;
     await deferEphemeral(interaction);
+    if (channelId && nowMs - last < REFRESH_DEBOUNCE_MS) {
+      await replyEphemeral(
+        interaction,
+        "Refresh is cooling down — try again in a moment.",
+      );
+      return;
+    }
+    if (channelId) refreshCooldown.set(channelId, nowMs);
     const market = await loadMarket(shortCode);
     if (!market) {
       await replyEphemeral(interaction, "Market not found.");
@@ -1365,15 +2143,15 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     } catch {
       // Fall back to cached state.
     }
-    const channelId = interaction.channelId ?? interaction.channel?.id ?? "";
-    const model = buildDiscordModel(market, channelId);
+    const model = await buildDiscordModel(market, channelId);
     const card = renderDiscordMarketCard(model);
-    if (deps.refreshCardNow && channelId) {
+    const messageId = interaction.message?.id ?? "";
+    if (deps.refreshCardNow && channelId && messageId) {
       try {
         await deps.refreshCardNow({
           marketPda: market.marketPda,
           chatId: channelId,
-          messageId: "",
+          messageId,
           rendered: { embed: card.embed, rows: card.rows },
         });
       } catch {
@@ -1415,8 +2193,17 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         case "join":
           await handleJoinCommand(interaction);
           return;
+        case "cap":
+          await handleCapCommand(interaction);
+          return;
+        case "create":
+          await handleCreateCommand(interaction);
+          return;
         case "resolve":
           await handleResolveCommand(interaction);
+          return;
+        case "help":
+          await handleHelpCommand(interaction);
           return;
         default:
           await replyEphemeral(interaction, "Unknown command.");
@@ -1435,7 +2222,14 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       }
       await handleCardButton(interaction, decoded);
     },
+    async handleSelectMenu(interaction) {
+      if (interaction.customId.startsWith(TICKET_SELECT_PREFIX)) {
+        await handleTicketSelect(interaction);
+        return;
+      }
+    },
     async handleModal(interaction) {
+      if (await handleTicketModal(interaction)) return;
       if (interaction.customId !== IMPORT_KEY_MODAL_ID) return;
       // LOCKED: defer ephemeral FIRST, then read + provision the raw input.
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -1457,6 +2251,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       const candidate = interaction as {
         isChatInputCommand?: () => boolean;
         isButton?: () => boolean;
+        isStringSelectMenu?: () => boolean;
         isModalSubmit?: () => boolean;
       };
       void (async () => {
@@ -1465,6 +2260,8 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
             await handlers.handleCommand(interaction as ChatInputLike);
           } else if (candidate.isButton?.()) {
             await handlers.handleButton(interaction as ButtonLike);
+          } else if (candidate.isStringSelectMenu?.()) {
+            await handlers.handleSelectMenu(interaction as SelectMenuLike);
           } else if (candidate.isModalSubmit?.()) {
             await handlers.handleModal(interaction as ModalSubmitLike);
           }

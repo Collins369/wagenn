@@ -205,6 +205,8 @@ interface FakeInteraction {
   reply(opts?: Record<string, unknown>): Promise<unknown>;
   deleteReply(): Promise<unknown>;
   showModal(modal: unknown): Promise<unknown>;
+  followUpCalls: Array<Record<string, unknown> | undefined>;
+  followUp(opts?: Record<string, unknown>): Promise<unknown>;
   [key: string]: unknown;
 }
 
@@ -216,6 +218,7 @@ function makeInteraction(
   const replyCalls: Array<Record<string, unknown> | undefined> = [];
   const editReplyCalls: Array<Record<string, unknown> | undefined> = [];
   const showModalCalls: unknown[] = [];
+  const followUpCalls: Array<Record<string, unknown> | undefined> = [];
   let deleteReplyCount = 0;
 
   const interaction: FakeInteraction = {
@@ -227,6 +230,7 @@ function makeInteraction(
     replyCalls,
     editReplyCalls,
     showModalCalls,
+    followUpCalls,
     get deleteReplyCount() {
       return deleteReplyCount;
     },
@@ -257,6 +261,12 @@ function makeInteraction(
     async showModal(modal: unknown) {
       events.push("showModal");
       showModalCalls.push(modal);
+      return {};
+    },
+    async followUp(opts?: Record<string, unknown>) {
+      events.push("followUp");
+      followUpCalls.push(opts);
+      this.replied = true;
       return {};
     },
   };
@@ -374,10 +384,19 @@ function withRecording(bot: BotDeps): DiscordBotDeps {
 // ---------------------------------------------------------------------------
 
 describe("Discord slash commands", () => {
-  test("defines exactly /wager /join /wallet /portfolio /resolve", () => {
+  test("defines exactly the eight Phase 3.5 commands", () => {
     const commands = buildDiscordSlashCommands();
     const names = commands.map((c) => c.name).sort();
-    expect(names).toEqual(["join", "portfolio", "resolve", "wager", "wallet"]);
+    expect(names).toEqual([
+      "cap",
+      "create",
+      "help",
+      "join",
+      "portfolio",
+      "resolve",
+      "wager",
+      "wallet",
+    ]);
     for (const command of commands) {
       expect(typeof command.description).toBe("string");
       expect(command.description.length).toBeGreaterThan(0);
@@ -582,8 +601,9 @@ describe("Discord ephemeral live-quote confirmation", () => {
     expect(ids.some((c) => /Switch/.test(c.label))).toBe(true);
   });
 
-  test("confirm deletes the ephemeral reply and executes exactly once", async () => {
-    const bot = makeBot();
+  test("confirm deletes the ephemeral reply, shows Submitting + receipt, and executes once", async () => {
+    const { db } = makeDb([[userRow()], [userRow()]]);
+    const bot = makeBot({ db });
     const handle = createDiscordBot(withRecording(bot));
     const bet = makeInteraction({ customId: betCustomId() });
     await handle.handlers.handleButton(bet as never);
@@ -593,17 +613,24 @@ describe("Discord ephemeral live-quote confirmation", () => {
     await handle.handlers.handleButton(confirm as never);
     expect(confirm.deleteReplyCount).toBe(1);
     expect(bot.executeWagerCalls.length).toBe(1);
+    const follow = confirm.followUpCalls.map((c) => String(c?.content ?? ""));
+    expect(follow.some((c) => c.includes("Submitting"))).toBe(true);
+    expect(follow.length).toBeGreaterThanOrEqual(2);
 
     // Replay: a consumed nonce must never execute twice.
     const replay = makeInteraction({ customId: `q:${nonce}` });
     await handle.handlers.handleButton(replay as never);
-    expect(replay.deleteReplyCount).toBe(1);
     expect(bot.executeWagerCalls.length).toBe(1);
+    expect(String(replay.replyCalls.at(-1)?.content ?? "")).toMatch(
+      /expired|already/i,
+    );
   });
 
   test("executeWager fires once on confirm; replay is a no-op", async () => {
     const calls: unknown[] = [];
+    const { db } = makeDb([[userRow()], [userRow()]]);
     const bot = makeBot({
+      db,
       executeWager: async (req) => {
         calls.push(req);
         return { ok: true };
@@ -625,9 +652,11 @@ describe("Discord ephemeral live-quote confirmation", () => {
     expect(calls.length).toBe(1); // replay blocked
   });
 
-  test("a wrong-user confirm is rejected (anti-hijack) and deletes the reply", async () => {
+  test("a wrong-user confirm is rejected (anti-hijack) without executing", async () => {
     const calls: unknown[] = [];
+    const { db } = makeDb([[userRow()]]);
     const bot = makeBot({
+      db,
       executeWager: async (req) => {
         calls.push(req);
         return { ok: true };
@@ -643,8 +672,10 @@ describe("Discord ephemeral live-quote confirmation", () => {
       user: { id: "999" },
     });
     await handle.handlers.handleButton(attacker as never);
-    expect(attacker.deleteReplyCount).toBe(1);
     expect(calls.length).toBe(0);
+    expect(String(attacker.replyCalls.at(-1)?.content ?? "")).toMatch(
+      /expired|Tap the card/i,
+    );
   });
 
   test("cancel deletes the ephemeral reply and releases the nonce", async () => {
@@ -666,29 +697,44 @@ describe("Discord ephemeral live-quote confirmation", () => {
 // Key export
 // ---------------------------------------------------------------------------
 
-describe("Discord key export — ephemeral ||KEY|| + 30s delete", () => {
-  test("export shows ||KEY||, is ephemeral, and schedules a 30s deleteReply", async () => {
-    const { db } = makeDb([[userRow()]]);
+describe("Discord key export — 2-step warning → ||KEY|| + 30s delete", () => {
+  test("export warning first, then reveal shows ||KEY|| and schedules a 30s deleteReply", async () => {
+    const { db } = makeDb([[userRow()], [userRow()]]);
     const bot = makeBot({
       db,
       loadKeyExport: async () => ({ text: "EXPORTED_SECRET_VALUE" }),
     });
     const handle = createDiscordBot(withRecording(bot));
-    const interaction = makeInteraction({ customId: "d:wallet:export" });
 
-    await handle.handlers.handleButton(interaction as never);
+    // Step 1: warning (no key revealed).
+    const warn = makeInteraction({ customId: "d:wallet:export" });
+    await handle.handlers.handleButton(warn as never);
+    const warnContent = String(warn.editReplyCalls.at(-1)!.content ?? "");
+    expect(warnContent).toMatch(/Export Warning/i);
+    expect(warnContent).not.toContain("EXPORTED_SECRET_VALUE");
+    const warnRows = warn.editReplyCalls.at(-1)!.components as Array<{
+      toJSON: () => { components: Array<{ custom_id: string; label: string }> };
+    }>;
+    const reveal = warnRows
+      .flatMap((row) => row.toJSON().components)
+      .find((c) => c.custom_id.startsWith("d:wallet:exportyes:"));
+    expect(reveal).toBeDefined();
 
-    expect(interaction.deferCalls[0]).toEqual({ flags: 64 });
-    const content = String(interaction.editReplyCalls.at(-1)!.content ?? "");
+    // Step 2: reveal → spoiler + 30s deleteReply.
+    const revealInteraction = makeInteraction({ customId: reveal!.custom_id });
+    await handle.handlers.handleButton(revealInteraction as never);
+    const content = String(
+      revealInteraction.editReplyCalls.at(-1)!.content ?? "",
+    );
     expect(content).toContain("||EXPORTED_SECRET_VALUE||");
-    expect(interaction.editReplyCalls.at(-1)!.flags).toBe(64);
+    expect(revealInteraction.editReplyCalls.at(-1)!.flags).toBe(64);
     expect(bot.scheduleDeletes.length).toBe(1);
     expect(bot.scheduleDeletes[0]!.delayMs).toBe(30_000);
 
     // Firing the scheduled cleanup deletes the reply.
     bot.scheduleDeletes[0]!.fn();
     await Promise.resolve();
-    expect(interaction.deleteReplyCount).toBe(1);
+    expect(revealInteraction.deleteReplyCount).toBe(1);
     expect(bot.logger.logs.join("\n")).not.toContain("EXPORTED_SECRET_VALUE");
   });
 });
@@ -894,5 +940,75 @@ describe("Discord trade handlers never edit cards directly", () => {
     const edits = source.match(/message\.edit\(/g) ?? [];
     expect(edits.length).toBe(1);
     expect(/editMessageText/.test(source)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D1 — Discord /join posts a PUBLIC channel card + persists the real message id
+// ---------------------------------------------------------------------------
+
+describe("D1 — Discord /join posts a public channel card", () => {
+  test("channel.send posts the embed and the real card_message_id is persisted", async () => {
+    const { db, state } = makeDb();
+    const sendCalls: Array<Record<string, unknown>> = [];
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "join",
+      channelId: "chan-9",
+      channel: {
+        id: "chan-9",
+        type: 0,
+        send: async (payload: Record<string, unknown>) => {
+          sendCalls.push(payload);
+          return { id: "pub-msg-1" };
+        },
+      },
+      options: makeOptions({
+        strings: { code: "WGN-TEST" },
+        booleans: { cohost: false },
+      }),
+    });
+
+    await handle.handlers.handleCommand(interaction as never);
+
+    expect(sendCalls.length).toBe(1);
+    expect(sendCalls[0]!.embeds).toBeDefined();
+    const inserted = state.inserts.find((v) => v.platform === "DISCORD");
+    expect(inserted).toBeDefined();
+    expect(inserted!.cardMessageId).toBe("pub-msg-1");
+    expect(inserted!.joinTier).toBe("MIRROR");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// D16 — Discord /join accepts decimal USDC (up to 6dp)
+// ---------------------------------------------------------------------------
+
+describe("D16 — Discord /join decimal USDC amount", () => {
+  test("cohost amount '5.5' parses to exact 5_500_000n minor units", async () => {
+    const { db } = makeDb([[userRow()]]);
+    const bot = makeBot({ db });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "join",
+      channelId: "chan-9",
+      channel: {
+        id: "chan-9",
+        type: 0,
+        send: async () => ({ id: "pub-msg-2" }),
+      },
+      options: makeOptions({
+        strings: { code: "WGN-TEST", amount: "5.5" },
+        booleans: { cohost: true },
+      }),
+    });
+
+    await handle.handlers.handleCommand(interaction as never);
+
+    expect(bot.depositCalls.length).toBe(1);
+    expect(
+      (bot.depositCalls[0] as Record<string, unknown>).amountUsdcE6,
+    ).toBe(5_500_000n);
   });
 });

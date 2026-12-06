@@ -103,6 +103,26 @@ export const CREATOR_FEE_SPLIT_BPS = Object.freeze({
   WAGENN: 4_000,
 } as const);
 
+/**
+ * Production minimum wager floor ($10.00 USDC, micro-USDC).
+ *
+ * When `DEV_SAFETY_CAPS=false` the hybrid stake ticket enforces a $10 minimum
+ * and $10/$25/$50/$100 presets. Dev/canary mode keeps the $1.00 floor from
+ * `SAFETY_LIMITS.MIN_WAGER_USDC_E6` so existing canary behavior is preserved.
+ */
+export const MIN_PRODUCTION_WAGER_USDC_E6 = 10_000_000n;
+
+/**
+ * USD preset ladder for the production stake ticket. Filtered by pool depth
+ * (≤25%) at render time; the $10 floor always remains available.
+ */
+export const PRODUCTION_USDC_PRESETS_E6: readonly bigint[] = Object.freeze([
+  10_000_000n,
+  25_000_000n,
+  50_000_000n,
+  100_000_000n,
+]);
+
 // ---------------------------------------------------------------------------
 // Transaction / account limits (locked).
 // ---------------------------------------------------------------------------

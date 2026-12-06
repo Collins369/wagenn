@@ -34,8 +34,13 @@ import {
   assertNoApiKeyInUrl,
 } from "../src/workers/pythResolver";
 import {
+  buildCardButtons,
+  decodeCallbackData,
+  encodeCallbackData,
   formatPortfolioText,
   renderDiscordMarketCard,
+  renderMarketCard,
+  type MarketCardModel,
 } from "../src/bots/cardRenderer";
 import { createApp, type HealthSnapshot } from "../src/web/server";
 
@@ -478,6 +483,132 @@ function containsSecret(text: string, config: AppConfig): string | null {
   return null;
 }
 
+function checkPhase35Cards(): void {
+  const base: MarketCardModel = {
+    shortCode: "WGN-TEST",
+    question: "Will SOL close above $190?",
+    status: "LIVE",
+    yesPriceBps: 6_200,
+    poolUsdcE6: 6_000_000n,
+    volumeUsdcE6: 1_000_000n,
+    uniqueTraders: 2,
+    chatCount: 1,
+    expiryTs: 2_000_000_000n,
+    resolver: { kind: "AUTO" },
+    devSafetyCaps: true,
+    presetAsset: "USDC",
+    asset: "USDC",
+    winningSide: null,
+  };
+
+  // Hybrid ticket trigger codec `o:<CODE>:<y|n>`.
+  const yes = encodeCallbackData({
+    type: "ticket",
+    shortCode: "WGN-TEST",
+    side: "YES",
+  });
+  const no = encodeCallbackData({
+    type: "ticket",
+    shortCode: "WGN-TEST",
+    side: "NO",
+  });
+  const rt = decodeCallbackData(yes);
+  if (
+    yes === "o:WGN-TEST:y" &&
+    no === "o:WGN-TEST:n" &&
+    rt?.type === "ticket" &&
+    rt.side === "YES"
+  ) {
+    pass("phase3.5: ticket codec", "o:<CODE>:<y|n> round-trip");
+  } else {
+    fail("phase3.5: ticket codec", "round-trip mismatch");
+  }
+
+  // Public card YES/NO are amount-free ticket triggers.
+  const top = buildCardButtons(base)[0] ?? [];
+  if (
+    top.length === 2 &&
+    top[0]?.text === "🟢 YES" &&
+    top[1]?.text === "🔴 NO" &&
+    String(top[0]?.callbackData).startsWith("o:") &&
+    String(top[1]?.callbackData).startsWith("o:")
+  ) {
+    pass("phase3.5: public card ticket triggers", "🟢 YES / 🔴 NO → o:");
+  } else {
+    fail("phase3.5: public card ticket triggers");
+  }
+
+  // RESOLVED proof line on both platforms (and absent when null).
+  const url = "https://solscan.io/tx/ProofSig";
+  const tg = renderMarketCard({
+    ...base,
+    status: "RESOLVED",
+    winningSide: "YES",
+    resolutionProofUrl: url,
+  });
+  const dc = renderDiscordMarketCard({
+    ...base,
+    status: "RESOLVED",
+    winningSide: "YES",
+    resolutionProofUrl: url,
+  });
+  const none = renderMarketCard({
+    ...base,
+    status: "RESOLVED",
+    winningSide: "YES",
+    resolutionProofUrl: null,
+  });
+  if (
+    tg.includes(`Proof: ${url}`) &&
+    dc.embed.description.includes(`Proof: ${url}`) &&
+    !none.includes("Proof:")
+  ) {
+    pass("phase3.5: RESOLVED proof line", "both platforms; absent when null");
+  } else {
+    fail("phase3.5: RESOLVED proof line");
+  }
+}
+
+async function checkPhase35Commands(): Promise<void> {
+  let dc: string;
+  let tg: string;
+  try {
+    dc = await read("src/bots/discord.ts");
+    tg = await read("src/bots/telegram.ts");
+  } catch (error) {
+    fail("phase3.5: 8-command parity", safeError(error));
+    return;
+  }
+  const names = [
+    "wager",
+    "join",
+    "wallet",
+    "portfolio",
+    "cap",
+    "create",
+    "resolve",
+    "help",
+  ];
+  const missing = names.filter(
+    (n) => !dc.includes(`setName("${n}")`) || !tg.includes(`bot.command("${n}"`),
+  );
+  const banned = ["withdraw", "claim", "export"].filter(
+    (n) =>
+      dc.includes(`setName("${n}")`) || tg.includes(`bot.command("${n}"`),
+  );
+  if (missing.length === 0 && banned.length === 0) {
+    pass(
+      "phase3.5: 8-command parity",
+      "discord+telegram exact 8; no withdraw/claim/export top-level",
+    );
+  } else {
+    fail(
+      "phase3.5: 8-command parity",
+      `missing=[${missing.join(",")}] banned=[${banned.join(",")}]`,
+    );
+  }
+}
+
 async function checkHealth(config: AppConfig): Promise<void> {
   const health: HealthSnapshot = {
     status: "ok",
@@ -564,6 +695,8 @@ async function main(): Promise<number> {
   await checkDiscordStaticGuards();
   checkCardParity();
   checkPythMath();
+  checkPhase35Cards();
+  await checkPhase35Commands();
   await checkHealth(config);
 
   const failures = results.filter((r) => r.status === "FAIL").length;

@@ -50,6 +50,8 @@ export interface MarketCardModel {
   readonly cohostName?: string | null;
   /** True when this group's `join_tier === "CO_HOST"` (hides Co-Host button). */
   readonly isCohosted?: boolean;
+  /** Public Solscan/Hermes proof shown after `Ends:` on a RESOLVED card. */
+  readonly resolutionProofUrl?: string | null;
 }
 
 /**
@@ -431,6 +433,9 @@ function renderMarketBody(model: MarketCardModel): string {
     `Traders: ${model.uniqueTraders}`,
     "",
     `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
+    ...(model.status === "RESOLVED" && model.resolutionProofUrl
+      ? [`Proof: ${escapeHtml(model.resolutionProofUrl)}`]
+      : []),
     ...(terminal ? [] : ["Place your wagers"]),
   ].join("\n");
 }
@@ -470,7 +475,7 @@ export function renderCardForPlatform(
 // ---------------------------------------------------------------------------
 
 /** Compact callback grammar prefixes:
- *  b=bet a=asset p=position c=claim r=refresh q=confirm k=cancel t=toggle w=wallet
+ *  b=bet a=asset p=position c=claim r=refresh q=confirm k=cancel t=toggle w=wallet o=ticket-trigger
  */
 export type CallbackPayload =
   | {
@@ -505,6 +510,11 @@ export type CallbackPayload =
     }
   | { readonly type: "toggle"; readonly shortCode: string }
   | { readonly type: "cohost"; readonly shortCode: string }
+  | {
+      readonly type: "ticket";
+      readonly shortCode: string;
+      readonly side: "YES" | "NO";
+    }
   | {
       readonly type: "wallet";
       readonly action:
@@ -609,6 +619,13 @@ export function encodeCallbackData(payload: CallbackPayload): string {
       break;
     case "cohost":
       encoded = `c:${payload.shortCode}`;
+      break;
+    case "ticket":
+      if (!isShortCode(payload.shortCode)) {
+        throw new Error("invalid shortCode");
+      }
+      // `o:<CODE>:<y|n>` opens the ephemeral stake ticket (no amount).
+      encoded = `o:${payload.shortCode}:${payload.side === "YES" ? "y" : "n"}`;
       break;
     case "wallet":
       encoded = `w:${payload.action}`;
@@ -725,6 +742,19 @@ export function decodeCallbackData(value: unknown): CallbackPayload | null {
       if (!isShortCode(shortCode)) return null;
       return { type: "toggle", shortCode };
     }
+    case "o": {
+      // `o:<CODE>:<y|n>` — public-card ticket trigger (no amount).
+      if (parts.length !== 3) return null;
+      const shortCode = parts[1] ?? "";
+      const sideChar = (parts[2] ?? "").toLowerCase();
+      if (!isShortCode(shortCode)) return null;
+      if (sideChar !== "y" && sideChar !== "n") return null;
+      return {
+        type: "ticket",
+        shortCode,
+        side: sideChar === "y" ? "YES" : "NO",
+      };
+    }
     case "w": {
       if (parts.length !== 2) return null;
       const action = parts[1] ?? "";
@@ -798,28 +828,31 @@ function betCallback(
  * Mobile-safe layout: at most 2 buttons per row, every label <= 14 chars.
  */
 export function buildCardButtons(model: MarketCardModel): CardButton[][] {
-  // No quick-bet YES/NO buttons once the market is terminal (RESOLVED,
-  // REFUNDED, LOCKED); Portfolio/Refresh/Co-Host remain as applicable.
+  // Uniform public card on BOTH platforms: amounts move into the ephemeral
+  // ticket, so YES/NO are pure `o:` ticket triggers. Terminal markets hide the
+  // YES/NO row; Portfolio/Refresh/Co-Host remain as applicable.
   const bettingOpen = !isTerminalStatus(model.status);
-  const specs = bettingOpen ? quickBetSpecs(model) : [];
-  const spec = specs[0];
   const rows: CardButton[][] = [];
 
-  if (spec) {
-    const shortLabel =
-      spec.asset === "SOL"
-        ? (Number(spec.amount) / 1_000_000_000).toFixed(2)
-        : spec.label;
+  if (bettingOpen) {
     rows.push([
       {
-        text: `🟢 YES ${shortLabel}`,
+        text: "🟢 YES",
         style: "success",
-        callbackData: betCallback(model, spec, "YES"),
+        callbackData: encodeCallbackData({
+          type: "ticket",
+          shortCode: model.shortCode,
+          side: "YES",
+        }),
       },
       {
-        text: `🔴 NO ${shortLabel}`,
+        text: "🔴 NO",
         style: "danger",
-        callbackData: betCallback(model, spec, "NO"),
+        callbackData: encodeCallbackData({
+          type: "ticket",
+          shortCode: model.shortCode,
+          side: "NO",
+        }),
       },
     ]);
   }
@@ -918,6 +951,9 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
     `Traders: ${model.uniqueTraders}`,
     "",
     `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
+    ...(model.status === "RESOLVED" && model.resolutionProofUrl
+      ? [`Proof: ${model.resolutionProofUrl}`]
+      : []),
     ...(terminal ? [] : ["Place your wagers"]),
   ].join("\n");
 }

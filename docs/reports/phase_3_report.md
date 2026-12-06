@@ -140,3 +140,35 @@ Phase 3 Stage A delivered and independently verified the full offline/`$0`-spend
 | Security | Secret/PII scan `anySecretLeak=false`, `apiKeyLeak=false`; proof URL key-free; SIGTERM; port free; `.env` untouched |
 
 **Total project consumed spend ≈ `$3.91`** (market rent `$1.91` + two `$1.00` wagers + ~65k lamports fees), within the authorized `$5.00` cap. **Gate 3 Stage B Verdict: `PASS` (bounded).**
+
+---
+
+## 8. Phase 3.5 — Unified TG ↔ Discord UX, Hybrid Stake Ticket & Command Parity (2026-12-06) — `PASS` at `$0`
+
+### 8.1 Scope & Locked Surfaces
+- **8-command parity on BOTH:** `/wager <code> <yes|no> <amount> [usdc|sol]` (all users), `/create` (operator; renamed from `/wager`), `/join`, `/wallet`, `/portfolio`, `/cap`, `/resolve`, `/help`. `/withdraw` removed; `/claim`/`/export` retired (export lives inside `/wallet`); `/start setup_<code>` parsed (TG-only).
+- **Hybrid cards:** public 2×2 `[🟢 YES][🔴 NO] / [📊 Portfolio][🔄 Refresh]` (+ `[🔗 Co-Host]` only when the chat is not already CO_HOST); stake amounts moved into ephemeral tickets. Terminal cards keep Portfolio/Refresh and hide wager prompt + YES/NO.
+- **Ephemeral tickets:** TG `o:` trigger → stake picker → in-place `editEphemeralMessageText` quote (delete+resend fallback), `✏️ Custom` copy-text `/wager CODE yes 25` template + Back/Cancel. Discord `StringSelectMenu` presets → `interaction.update` quote; `✏️ Custom` → immediate `showModal()` (before any defer) → `isFromMessage()` update.
+- **Stake ladder:** production `$10/$25/$50/$100` USDC (`≤25%` pool, `$10` floor); SOL production presets computed in-bot from live `getSolUsdE6` (USD-equivalents); dev `DEV_SAFETY_CAPS=true` keeps `$1–$2` canary bounds.
+- **Resolved proof:** `Proof: <resolutionProofUrl>` rendered on both platforms via `MarketCardModel.resolutionProofUrl`; broadcaster edits retain it through an `index.ts` in-memory cache (boot-hydrated + resolve/Pyth hooks) — **`src/workers/cardBroadcaster.ts` unchanged**.
+- **Defects:** D1–D11, D13, D15–D17 closed (public Discord `/join` card + real message id, enriched model, non-downgrading join tier, wired Co-Host deposits/refresh, correct asset conversion, default asset, confirm receipts/precheck, revalidation, 2-step delete, export warning, `/cap`, `Tx:` proof formatting, decimal joins, deep-link setup).
+
+### 8.2 Files Changed
+- **Modified:** `src/config.ts`, `src/core/canonical.ts`, `src/bots/cardRenderer.ts`, `src/bots/telegram.ts`, `src/bots/discord.ts`, `src/index.ts`, `scripts/verify-phase3.ts`, `tests/phase2.card.test.ts`, `tests/phase2.telegram.test.ts`, `tests/phase3.discord.test.ts`.
+- **Created:** `src/bots/assetConvert.ts`, `tests/phase3_5.regression.test.ts`.
+- **Protected/Untouched:** `src/db/schema.ts`, `package.json`, `src/workers/cardBroadcaster.ts` (zero drift), `.env`; `docs/wagenn_blueprint.md` preserved as the user-authored v2.3 Phase 6 change.
+
+### 8.3 Verification (final tree, `$0`)
+| Command | Result |
+|---|---|
+| `bun run typecheck` | exit `0` |
+| `bun test` | **529 pass / 0 fail**, 2,434 expects, 15 files (includes 14 new Phase 3.5 regressions + updated Phase 2/3 contracts) |
+| `verify-phase3.ts --stage-a` | **22 PASS / 0 FAIL / 0 SKIP** (4 new Phase 3.5 checks: ticket codec, public ticket triggers, proof line, 8-command parity) |
+| Protected-file drift | `schema.ts` / `package.json` / `cardBroadcaster.ts` → exit `0` |
+| Blast-radius & secret scans | 0 hits; `.env` ignored/untracked |
+
+### 8.4 Residual Notes
+- **Coverage tier:** behavioral tests exist for D1, D6, D8/D9, D11, D13, D16 and the hybrid card/ticket surface; **D2, D3, D4/D5, D7, D10, D15, D17** are covered by static/source assertions (not full end-to-end). Live Discord modal/select/`channel.send` and TG ephemeral-edit API behavior remain **unverified at `$0`** — Phase 4 live smoke should exercise them.
+- **Proof cache** is single-process in-memory (multi-instance deployments need a shared store).
+- **Interpretation notes:** Co-Host button keeps the existing "show only when not already CO_HOST" semantics; terminal cards keep `[🔄 Refresh]` alongside `[📊 Portfolio]`.
+- **Next:** Phase 4 — Railway Hobby deploy (App Sleeping OFF), `DEV_SAFETY_CAPS=false` launch flip, live mainnet traction; no git push yet.

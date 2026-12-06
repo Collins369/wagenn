@@ -636,8 +636,8 @@ function quoteState(updatedAtMs = 1_000_000): PoolState {
 // setMyCommands — is_ephemeral
 // ---------------------------------------------------------------------------
 
-describe("setMyCommands registers ephemeral wallet commands", () => {
-  test("/wallet, /portfolio, /claim are ephemeral", async () => {
+describe("setMyCommands registers the Phase 3.5 command set", () => {
+  test("exactly 8 commands; ephemeral subset; no claim/withdraw/export", async () => {
     const harness = makeHarness();
     await harness.bot.init();
 
@@ -650,9 +650,21 @@ describe("setMyCommands registers ephemeral wallet commands", () => {
     const byName = new Map(
       commands.map((command) => [String(command.command), command]),
     );
-    for (const name of ["wallet", "portfolio", "claim"]) {
-      expect(byName.has(name)).toBe(true);
+    expect([...byName.keys()].sort()).toEqual([
+      "cap",
+      "create",
+      "help",
+      "join",
+      "portfolio",
+      "resolve",
+      "wager",
+      "wallet",
+    ]);
+    for (const name of ["wager", "wallet", "portfolio", "cap", "help"]) {
       expect(byName.get(name)!.is_ephemeral).toBe(true);
+    }
+    for (const name of ["claim", "withdraw", "export"]) {
+      expect(byName.has(name)).toBe(false);
     }
   });
 });
@@ -976,7 +988,7 @@ describe("H4 — /wager operator authorization", () => {
     await harness.bot.init();
     await harness.bot.handleUpdate(
       groupMessageUpdate(
-        "/wager PRICE_PYTH SOL ABOVE 200 2026-12-10",
+        "/create PRICE_PYTH SOL ABOVE 200 2026-12-10",
         -1_000,
         701,
       ),
@@ -1005,7 +1017,7 @@ describe("H4 — /wager operator authorization", () => {
     await harness.bot.init();
     await harness.bot.handleUpdate(
       groupMessageUpdate(
-        "/wager PRICE_PYTH SOL ABOVE 200 2026-12-10",
+        "/create PRICE_PYTH SOL ABOVE 200 2026-12-10",
         -1_000,
         700,
       ),
@@ -1042,30 +1054,37 @@ describe("key export", () => {
     }
   });
 
-  test("private export schedules a 30-second deleteMessage", async () => {
+  test("private export is a 2-step warning then a 30-second auto-delete", async () => {
+    const { db } = makeWalletDb(walletUserRow());
     const harness = makeHarness({
-      db: {},
+      db,
       loadKeyExport: async () => ({
         // Synthetic, non-real key material used only to exercise cleanup.
         text: "PRIVATE KEY (synthetic test fixture)",
       }),
     });
     await harness.bot.init();
-    await harness.bot.handleUpdate(privateMessageUpdate("/export"));
 
-    // A 30s scheduled delete is always armed for key exports.
+    // Step 1: the persistent "🔑 Export Key" tray button shows the warning first.
+    await harness.bot.handleUpdate(privateMessageUpdate("🔑 Export Key"));
+    const warning = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Export Warning"),
+    );
+    expect(warning).toBeDefined();
+
+    // Step 2: tapping Reveal sends the spoilered key + arms the 30s delete.
+    await harness.bot.handleUpdate(callbackUpdate("x:exp", 700, 700, false));
     const armed = harness.schedule.find((entry) => entry.delayMs === 30_000);
     expect(armed).toBeDefined();
 
-    // Running the scheduled callback deletes the exported message.
     armed!.fn();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     const deletes = harness.calls.filter(
       (entry) => entry.method === "deleteMessage",
     );
-    expect(
-      deletes.some((entry) => entry.payload.chat_id === 700),
-    ).toBe(true);
+    expect(deletes.some((entry) => entry.payload.chat_id === 700)).toBe(true);
   });
 });
 
@@ -1236,7 +1255,7 @@ describe("/wager authority boundary", () => {
     });
     await harness.bot.init();
     await harness.bot.handleUpdate(
-      groupMessageUpdate("/wager PRICE_PYTH SOL ABOVE 200 2026-12-10", -1_000),
+      groupMessageUpdate("/create PRICE_PYTH SOL ABOVE 200 2026-12-10", -1_000),
     );
 
     const replies = harness.calls.filter(
@@ -1305,79 +1324,17 @@ function withdrawUserRow() {
   };
 }
 
-describe("M5 — /withdraw", () => {
-  test("group chat /withdraw is refused with 0 executeWithdrawal calls", async () => {
-    let calls = 0;
-    const harness = makeHarness({
-      db: {},
-      executeWithdrawal: async () => {
-        calls += 1;
-        return { executed: true, signature: "sig123" };
-      },
-    });
-    await harness.bot.init();
-    const destination = Keypair.generate().publicKey.toBase58();
-    await harness.bot.handleUpdate(
-      groupMessageUpdate(`/withdraw USDC 1.50 ${destination}`, -1_000, 700),
-    );
-
-    expect(calls).toBe(0);
-    const dms = harness.calls.filter(
-      (entry) => entry.method === "sendMessage" && entry.payload.chat_id === 700,
-    );
-    expect(dms.length).toBeGreaterThanOrEqual(1);
-    expect(dms.map((entry) => String(entry.payload.text)).join("\n")).toMatch(
-      /private chat/i,
-    );
-  });
-
-  test("DM /withdraw rejects malformed, negative, zero and >6-decimal USDC", async () => {
-    let calls = 0;
-    const harness = makeHarness({
-      db: {},
-      executeWithdrawal: async () => {
-        calls += 1;
-        return { executed: true, signature: "sig123" };
-      },
-    });
-    await harness.bot.init();
-    const destination = Keypair.generate().publicKey.toBase58();
-
-    for (const amount of ["-1", "0", "abc", "1.1234567", ""]) {
-      await harness.bot.handleUpdate(
-        privateMessageUpdate(`/withdraw USDC ${amount} ${destination}`),
-      );
+describe("M5 — /withdraw retired (Phase 3.5)", () => {
+  test("no /withdraw command remnants remain in src/bots", async () => {
+    const [tg, dc] = await Promise.all([
+      Bun.file(`${import.meta.dir}/../src/bots/telegram.ts`).text(),
+      Bun.file(`${import.meta.dir}/../src/bots/discord.ts`).text(),
+    ]);
+    for (const src of [tg, dc]) {
+      expect(/command\("withdraw"\)/.test(src)).toBe(false);
+      expect(/setName\("withdraw"\)/.test(src)).toBe(false);
+      expect(/handleWithdrawCommand/.test(src)).toBe(false);
     }
-    expect(calls).toBe(0);
-    const replies = harness.calls
-      .filter((entry) => entry.method === "sendMessage")
-      .map((entry) => String(entry.payload.text ?? ""))
-      .join("\n");
-    expect(replies).toMatch(/usage|positive|decimals/i);
-  });
-
-  test("valid DM /withdraw USDC 1.50 passes exact 1_500_000n minor units", async () => {
-    const calls: Array<Record<string, unknown>> = [];
-    const { db } = makeTelegramDb([[withdrawUserRow()]]);
-    const harness = makeHarness({
-      db,
-      executeWithdrawal: async (request: Record<string, unknown>) => {
-        calls.push(request);
-        return { executed: true, signature: "sig123" };
-      },
-    });
-    await harness.bot.init();
-    const destination = Keypair.generate().publicKey.toBase58();
-
-    await harness.bot.handleUpdate(
-      privateMessageUpdate(`/withdraw USDC 1.50 ${destination}`),
-    );
-
-    expect(calls.length).toBe(1);
-    expect(calls[0]!.asset).toBe("USDC");
-    expect(calls[0]!.amountRaw).toBe(1_500_000n);
-    expect(calls[0]!.destination).toBe(destination);
-    expect(calls[0]!.userId).toBe("user-1");
   });
 });
 
@@ -1571,7 +1528,7 @@ describe("H4 — ADMIN_TG_USER_IDS + operator resolution", () => {
 
     await harness.bot.handleUpdate(
       groupMessageUpdate(
-        "/wager PRICE_PYTH SOL ABOVE 200 2026-12-10",
+        "/create PRICE_PYTH SOL ABOVE 200 2026-12-10",
         -1_000,
         700,
       ),
@@ -1631,8 +1588,9 @@ describe("Fix 1 — Confirm live path", () => {
   test("answers Submitting immediately, falls back to meta.chatId, survives DM failure", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const harness = makeHarness({
-      db: {},
+      db: makeWalletDb(walletUserRow()).db,
       liveTradingEnabled: true,
+      loadMarketByCode: async () => marketLookup(),
       executeWager: async (request: Record<string, unknown>) => {
         requests.push(request);
         return { ok: true, message: "done" };
@@ -1997,7 +1955,7 @@ describe("P2.5 — IMPORT_PROMPT state", () => {
 });
 
 describe("P2.5 — WALLET_HOME state", () => {
-  test("/wallet bound sends persistent 3x2 tray then a separate copy_text Wallet Card", async () => {
+  test("/wallet bound sends persistent 5-button tray then a separate copy_text Wallet Card", async () => {
     const { db } = makeWalletDb(walletUserRow());
     const harness = makeHarness({ db });
     await harness.bot.init();
@@ -2013,18 +1971,18 @@ describe("P2.5 — WALLET_HOME state", () => {
     expect(markup.is_persistent).toBe(true);
     expect(markup.resize_keyboard).toBe(true);
     expect(markup.keyboard.length).toBe(3);
-    expect(markup.keyboard.every((row) => row.length === 2)).toBe(true);
+    expect(markup.keyboard.map((row) => row.length)).toEqual([2, 1, 2]);
     const labels = trayLabels(banner!);
     for (const expected of [
       "💼 Wallet",
       "📊 Portfolio",
-      "📤 Withdraw",
       "⚙️ Cap",
       "🔑 Export Key",
       "🗑 Delete",
     ]) {
       expect(labels).toContain(expected);
     }
+    expect(labels.some((label) => /Withdraw/i.test(label))).toBe(false);
     expect(labels).not.toContain("⚡ Generate New");
     expect(labels).not.toContain("🔑 Import Key");
 
