@@ -112,6 +112,9 @@ export interface RenderedCard {
 /** Telegram's hard callback_data ceiling, in UTF-8 bytes. */
 export const MAX_CALLBACK_DATA_BYTES = 64;
 
+/** Public brand link rendered in the card footer (`Wager with wagenn`). */
+export const WAGENN_BRAND_URL = "https://x.com/dili369_";
+
 const clampBps = (value: number): number => {
   if (!Number.isFinite(value)) return 0;
   return Math.min(10_000, Math.max(0, Math.round(value)));
@@ -356,26 +359,31 @@ export function formatResolverIdentity(model: MarketCardModel): string {
   return handle.length > 0 ? `Admin: @${handle}` : "Admin: (unclaimed)";
 }
 
-function statusBadge(model: MarketCardModel): string {
+/**
+ * Compact card status for the header. Pool lives in the stats block and the
+ * winner lives in the question blockquote, so neither is repeated here.
+ */
+function compactStatus(model: MarketCardModel): string {
   switch (model.status) {
     case "FUNDING":
-      return `FUNDING (${formatUsdc(model.poolUsdcE6)})`;
+      return "FUNDING";
     case "THIN":
-      return `THIN (${formatUsdc(model.poolUsdcE6)})`;
+      return "THIN";
     case "LIVE":
-      return `LIVE (${formatUsdc(model.poolUsdcE6)} Pool)`;
+      return "LIVE";
     case "LOCKED":
       return "🔒 LOCKED";
     case "RESOLVED":
-      return model.winningSide
-        ? `✅ RESOLVED · Winner: ${model.winningSide}`
-        : "✅ RESOLVED";
+      return "✅ RESOLVED";
     case "REFUNDED":
-      return "💸 REFUNDED";
+      return "↩️ REFUNDED";
   }
 }
 
-/** Terminal states never show the "Place your wagers" prompt. */
+/**
+ * Terminal states (LOCKED/RESOLVED/REFUNDED) hide betting affordances and the
+ * `🔥` activity marker; only active markets are promoted.
+ */
 function isTerminalStatus(status: CardStatus): boolean {
   return status === "RESOLVED" || status === "REFUNDED" || status === "LOCKED";
 }
@@ -390,6 +398,45 @@ function resolutionProofOnly(
   if (!url) return null;
   const first = url.split(" | claim:")[0]?.trim();
   return first && first.length > 0 ? first : null;
+}
+
+interface ResolutionProof {
+  readonly url: string;
+  readonly label: string;
+}
+
+/**
+ * Resolve the public resolution proof into a safe, labelled link.
+ *
+ * - Strips any per-user ` | claim:` suffixes so only the resolution proof is
+ *   public; claim proofs and API keys are never appended.
+ * - Accepts ONLY `https:` URLs; anything else yields no Proof line.
+ * - Labels the link by host: Pyth Hermes snapshots vs. Solscan transactions,
+ *   falling back to a neutral `Verify` label for any other host.
+ *
+ * The URL itself is preserved (minus claim suffixes): persisted proof URLs are
+ * already API-key-free (`assertNoApiKeyInUrl`), and Pyth Hermes links rely on
+ * their public feed-id query string, so it must not be stripped.
+ */
+function resolutionProof(
+  url: string | null | undefined,
+): ResolutionProof | null {
+  const candidate = resolutionProofOnly(url);
+  if (!candidate) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  const label = host.endsWith("hermes.pyth.network")
+    ? "Pyth Hermes"
+    : host.endsWith("solscan.io")
+      ? "Solscan"
+      : "Verify";
+  return { url: candidate, label };
 }
 
 /** USDC quick-bet preset labels, clamped to `DEV_SAFETY_CAPS` / thin pools. */
@@ -426,32 +473,44 @@ function renderMarketBody(model: MarketCardModel): string {
     model.isCohosted && model.cohostName?.trim()
       ? model.cohostName.trim()
       : "unclaimed";
-  const odds = formatOddsBarLines(model.yesPriceBps, 12).split("\n");
-  const hot = isHotMarket(model) ? " 🔥 HOT" : "";
-  const terminal = isTerminalStatus(model.status);
+  const bps = clampBps(model.yesPriceBps);
+  const yesPct = Math.round(bps / 100);
+  const noPct = 100 - yesPct;
+  // `🔥` promotes active markets only; terminal states stay clean. (The request
+  // snippet had `isTerminal` here — treated as a typo, matching the Discord
+  // spec: hot is suppressed on LOCKED/RESOLVED/REFUNDED on BOTH platforms.)
+  const hot =
+    isHotMarket(model) && !isTerminalStatus(model.status) ? " 🔥" : "";
+  const proof = resolutionProof(model.resolutionProofUrl);
+
+  const quoteLines = [`<b>${escapeHtml(model.question)}</b>`, ""];
+  if (model.status === "RESOLVED" && model.winningSide) {
+    quoteLines.push(`🏆 Winner: <b>${escapeHtml(model.winningSide)}</b>`);
+  }
+  quoteLines.push(`🟩 YES ${yesPct}% : ${noPct}% NO 🟥`);
+  quoteLines.push(formatOddsBar(bps, 12));
+
   return [
     // Telegram card header carries the share code (Discord's embed title does).
-    `⚡ <code>${escapeHtml(model.shortCode)}</code>`,
-    "Powered by Wagenn Markets",
-    `Creator: ${escapeHtml(creator)}`,
-    `Co-host: ${escapeHtml(cohost)}`,
-    statusBadge(model),
+    `🎟️ <code>${escapeHtml(model.shortCode)}</code> · ${compactStatus(model)}${hot}`,
     "",
-    `${escapeHtml(model.question)}${hot}`,
-    odds[0] ?? "",
-    odds[1] ?? "",
+    `├ Creator: <b>${escapeHtml(creator)}</b>`,
+    `└ Co-host: <b>${escapeHtml(cohost)}</b>`,
     "",
-    `Volume: ${formatCompactUsd(model.volumeUsdcE6)}`,
-    `Live Pool: ${formatCompactUsd(model.poolUsdcE6)}`,
-    `Mirrors: ${model.chatCount}`,
-    `Traders: ${model.uniqueTraders}`,
+    `<blockquote>${quoteLines.join("\n")}</blockquote>`,
     "",
-    `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
-    ...(model.status === "RESOLVED" &&
-    resolutionProofOnly(model.resolutionProofUrl)
-      ? [`Proof: ${escapeHtml(resolutionProofOnly(model.resolutionProofUrl)!)}`]
+    `├ Pool: <b>${formatCompactUsd(model.poolUsdcE6)}</b>`,
+    `├ VOL: <b>${formatCompactUsd(model.volumeUsdcE6)}</b>`,
+    `├ Mirrors: <b>${model.chatCount}</b>`,
+    `└ Traders: <b>${model.uniqueTraders}</b>`,
+    "",
+    ...(model.status === "RESOLVED" && proof
+      ? [
+          `Proof: <a href="${escapeHtml(proof.url)}">${escapeHtml(proof.label)}</a>`,
+        ]
       : []),
-    ...(terminal ? [] : ["Place your wagers"]),
+    `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
+    `Wager with <a href="${WAGENN_BRAND_URL}">wagenn</a>`,
   ].join("\n");
 }
 
@@ -465,9 +524,11 @@ export function renderMarketCard(model: MarketCardModel): string {
 }
 
 /**
- * Render the full group market card. The body is already the exact,
- * platform-agnostic layout (question included), with no Beta caution.
- * Accepts `(platform, model)` or the legacy `(model, platform)` order.
+ * Render the full group market card for a platform. Telegram gets the
+ * Telegram-HTML body (`<blockquote>`, `<b>`, `<code>`), Discord gets the
+ * markdown-safe body; production Discord still renders its embed via
+ * `renderDiscordMarketCard`. Accepts `(platform, model)` or the legacy
+ * `(model, platform)` order.
  */
 export function renderCardForPlatform(
   platform: CardPlatform,
@@ -481,8 +542,15 @@ export function renderCardForPlatform(
   first: CardPlatform | MarketCardModel,
   second: CardPlatform | MarketCardModel,
 ): string {
-  const model = typeof first === "string" ? (second as MarketCardModel) : first;
-  return renderMarketBody(model);
+  const platform = (
+    typeof first === "string" ? first : second
+  ) as CardPlatform;
+  const model = (
+    typeof first === "string" ? second : first
+  ) as MarketCardModel;
+  return platform === "DISCORD"
+    ? renderDiscordMarketBody(model)
+    : renderMarketBody(model);
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,9 +1080,9 @@ export interface DiscordMarketCard {
 export const DISCORD_CARD_COLOR = 0x5865f2;
 
 /**
- * Markdown-safe version of the group card body. Mirrors every finalized
- * Phase 2.5 rule: `Creator` defaults to `"Wagenn"`, `Co-host` shows the admin
- * name or `"unclaimed"`, zero extra disclaimer, no `&amp;` HTML entities.
+ * Markdown-safe version of the group card body. `Creator` defaults to
+ * `"Wagenn"`, `Co-host` shows the admin name or `"unclaimed"`, no `&amp;` HTML
+ * entities. The share code + status live in the embed title (not repeated here).
  */
 export function renderDiscordMarketBody(model: MarketCardModel): string {
   const nowSecs = model.nowSecs ?? BigInt(Math.floor(Date.now() / 1000));
@@ -1023,30 +1091,36 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
     model.isCohosted && model.cohostName?.trim()
       ? model.cohostName.trim()
       : "unclaimed";
-  const odds = formatOddsBarLines(model.yesPriceBps, 12).split("\n");
-  const hot = isHotMarket(model) ? " 🔥 HOT" : "";
-  const terminal = isTerminalStatus(model.status);
+  const bps = clampBps(model.yesPriceBps);
+  const yesPct = Math.round(bps / 100);
+  const noPct = 100 - yesPct;
+  const proof = resolutionProof(model.resolutionProofUrl);
+
+  const quoteLines = [`> **${escapeMarkdown(model.question)}**`, ">"];
+  if (model.status === "RESOLVED" && model.winningSide) {
+    quoteLines.push(`> 🏆 Winner: **${escapeMarkdown(model.winningSide)}**`);
+  }
+  quoteLines.push(`> 🟩 YES ${yesPct}% : ${noPct}% NO 🟥`);
+  quoteLines.push(`> ${formatOddsBar(bps, 12)}`);
+
   return [
-    "Powered by Wagenn Markets",
-    `Creator: ${escapeMarkdown(creator)}`,
-    `Co-host: ${escapeMarkdown(cohost)}`,
-    statusBadge(model),
+    `├ Creator: **${escapeMarkdown(creator)}**`,
+    `└ Co-host: **${escapeMarkdown(cohost)}**`,
     "",
-    `${escapeMarkdown(model.question)}${hot}`,
-    odds[0] ?? "",
-    odds[1] ?? "",
+    ...quoteLines,
     "",
-    `Volume: ${formatCompactUsd(model.volumeUsdcE6)}`,
-    `Live Pool: ${formatCompactUsd(model.poolUsdcE6)}`,
-    `Mirrors: ${model.chatCount}`,
-    `Traders: ${model.uniqueTraders}`,
+    `├ Pool: **${formatCompactUsd(model.poolUsdcE6)}**`,
+    `├ VOL: **${formatCompactUsd(model.volumeUsdcE6)}**`,
+    `├ Mirrors: **${model.chatCount}**`,
+    `└ Traders: **${model.uniqueTraders}**`,
     "",
-    `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
-    ...(model.status === "RESOLVED" &&
-    resolutionProofOnly(model.resolutionProofUrl)
-      ? [`Proof: ${resolutionProofOnly(model.resolutionProofUrl)!}`]
+    ...(model.status === "RESOLVED" && proof
+      ? [
+          `Proof: [${escapeMarkdown(proof.label)}](${escapeMarkdown(proof.url)})`,
+        ]
       : []),
-    ...(terminal ? [] : ["Place your wagers"]),
+    `Ends: ${formatEndsCountdown(model.expiryTs, nowSecs)}`,
+    `Wager with [wagenn](${WAGENN_BRAND_URL})`,
   ].join("\n");
 }
 
@@ -1058,9 +1132,11 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
 export function renderDiscordMarketCard(
   model: MarketCardModel,
 ): DiscordMarketCard {
+  const hot =
+    isHotMarket(model) && !isTerminalStatus(model.status) ? " 🔥" : "";
   return {
     embed: {
-      title: `⚡ ${model.shortCode}`,
+      title: `🎟️ ${escapeMarkdown(model.shortCode)} · ${compactStatus(model)}${hot}`,
       description: renderDiscordMarketBody(model),
       color: DISCORD_CARD_COLOR,
     },

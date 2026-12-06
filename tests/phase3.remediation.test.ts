@@ -172,8 +172,8 @@ describe("RESOLVED card renders a winner badge and hides betting (both platforms
         baseModel({ status: "RESOLVED", winningSide: side }),
         "TELEGRAM",
       );
-      expect(card.text).toContain("RESOLVED");
-      expect(card.text).toContain(`Winner: ${side}`);
+      expect(card.text).toContain("✅ RESOLVED");
+      expect(card.text).toContain(`🏆 Winner: <b>${side}</b>`);
       expect(card.text).not.toContain("Place your wagers");
       const labels = card.buttons.flat().map((b) => b.text);
       expect(labels.some((l) => l.includes("🟢") || l.includes("🔴"))).toBe(false);
@@ -185,8 +185,9 @@ describe("RESOLVED card renders a winner badge and hides betting (both platforms
       const card = renderDiscordMarketCard(
         baseModel({ status: "RESOLVED", winningSide: side }),
       );
-      expect(card.embed.description).toContain("RESOLVED");
-      expect(card.embed.description).toContain(`Winner: ${side}`);
+      // RESOLVED status is carried by the embed title (not the body).
+      expect(card.embed.title).toContain("✅ RESOLVED");
+      expect(card.embed.description).toContain(`🏆 Winner: **${side}**`);
       expect(card.embed.description).not.toContain("Place your wagers");
       const labels = card.rows.flat().map((b) => b.text);
       expect(labels.some((l) => l.includes("🟢") || l.includes("🔴"))).toBe(false);
@@ -207,7 +208,8 @@ describe("LOCKED / REFUNDED hide betting; LIVE is unchanged", () => {
       ).toBe(false);
 
       const dc = renderDiscordMarketCard(baseModel({ status }));
-      expect(dc.embed.description).toContain(status);
+      // The body no longer echoes the status; the embed title carries it.
+      expect(dc.embed.title).toContain(status);
       expect(dc.embed.description).not.toContain("Place your wagers");
       expect(
         dc.rows.flat().some((b) => b.text.includes("🟢") || b.text.includes("🔴")),
@@ -216,17 +218,17 @@ describe("LOCKED / REFUNDED hide betting; LIVE is unchanged", () => {
     });
   }
 
-  test("LIVE keeps the badge, the wager prompt, and YES/NO quick-bet buttons", () => {
+  test("LIVE keeps the badge, the wager CTA, and YES/NO quick-bet buttons", () => {
     const tg = renderCard(baseModel({ status: "LIVE" }), "TELEGRAM");
-    expect(tg.text).toContain("LIVE");
-    expect(tg.text).toContain("Place your wagers");
+    expect(tg.text).toContain("· LIVE");
+    expect(tg.text).toContain("Wager with");
     const tgLabels = tg.buttons.flat().map((b) => b.text);
     expect(tgLabels.some((l) => l.includes("🟢") && l.includes("YES"))).toBe(true);
     expect(tgLabels.some((l) => l.includes("🔴") && l.includes("NO"))).toBe(true);
 
     const dc = renderDiscordMarketCard(baseModel({ status: "LIVE" }));
-    expect(dc.embed.description).toContain("LIVE");
-    expect(dc.embed.description).toContain("Place your wagers");
+    expect(dc.embed.title).toContain("· LIVE");
+    expect(dc.embed.description).toContain("Wager with");
     expect(dc.rows.flat().some((b) => b.text.includes("🟢"))).toBe(true);
   });
 });

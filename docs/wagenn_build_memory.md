@@ -443,3 +443,47 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - `scripts/claim-payout.ts`/`migrate.ts` are typechecked but not run against DB/chain; `--live` verifier implemented but not executed.
 - `docs/TASK.md` §10 still says “8-command surface” (actual 9 with `/link`) — docs fix pending.
 - **Status:** Phase 4 Stage 1 **`PASS` at `$0`**. Next: Stage 2 (`P4-B2` Railway deploy) requires explicit deploy authorization + production Variables + fresh Postgres; Stage 3 requires live-spend authorization/funding. **No push.**
+
+---
+
+## [2026-12-06] Phase 4 Stage 2 — Telegram + Discord Market Card Redesign (`PASS` at `$0`)
+
+### 1. Objective & Scope
+- Redesign both public market-card layouts: shared `WAGENN_BRAND_URL`, compact terminal statuses, tree-branch metadata/stats, native Telegram `<blockquote>` + Discord Markdown blockquote, clean clickable proof labels, `VOL:` uppercase, and Telegram link-preview suppression on card sends/edits.
+- Strict boundaries: no `.env` reads, no bots, no live calls, no changes to `src/db/schema.ts`, `package.json`, `docs/TASK.md`, `docs/wagenn_blueprint.md`. `$0` spend.
+
+### 2. Baseline
+- Branch `main`, HEAD `4bae4e4`; clean tracked tree except three pre-existing untracked Phase 5 recovery reports. Build memory tracked.
+
+### 3. Decisions / Implementation
+- `src/bots/cardRenderer.ts`: added `WAGENN_BRAND_URL = "https://x.com/dili369_"`; replaced `statusBadge` with compact `FUNDING/THIN/LIVE`, `🔒 LOCKED`, `✅ RESOLVED`, `↩️ REFUNDED`; added https-only labelled proof helper (`Pyth Hermes`/`Solscan`/`Verify`); rebuilt TG HTML and Discord Markdown bodies in the specified order; removed `Powered by Wagenn Markets`/`Place your wagers`; made `renderCardForPlatform` platform-aware.
+- Hot marker: used `isHotMarket && !isTerminalStatus` on both platforms. The request’s TG snippet said `isHot && isTerminal`; treated as a typo to satisfy “terminal statuses show cleanly” and the Discord `!isTerminal` spec; documented in code + report.
+- `src/bots/telegram.ts`: `link_preview_options: { is_disabled: true }` on the market-card `sendCard` send only.
+- `src/workers/cardBroadcaster.ts`: added the same preview guard to the Telegram edit adapter + type; added `CardEmbed` and optional embed propagation through `CardRenderResult`/`CardEditAdapter`/`CardBroadcasterOptions`/`process`.
+- `src/index.ts`: Discord `renderTargetCard` now forwards the full freshly rendered embed; broadcaster and Discord on-demand refresh pass it through. This closes F1 (edits previously fell back to `⚡ CODE`).
+- Buttons unchanged: terminal hides YES/NO + Co-Host; Portfolio/Refresh remain.
+
+### 4. Files Changed
+- Source: `src/bots/cardRenderer.ts`, `src/bots/telegram.ts`, `src/workers/cardBroadcaster.ts`, `src/index.ts`.
+- Tests: `tests/phase2.card.test.ts`, `phase2.telegram.test.ts`, `phase2.workers.test.ts`, `phase3.broadcaster.test.ts`, `phase3.discord.test.ts`, `phase3.remediation.test.ts`, `phase3_5.regression.test.ts`, `phase4.t2.metrics.e2e.test.ts`.
+- Verifier: `scripts/verify-phase3.ts`.
+- Docs: this file + `docs/reports/phase_4_stage2_card_redesign_report.md` (new).
+- Frozen files: zero drift.
+
+### 5. Validation (Final Tree, `.env` disabled)
+- `bun --no-env-file run typecheck` → **0**
+- `bun --no-env-file test` → **660 pass / 0 fail**, 4,068 expects, 19 files
+- `verify-phase3.ts --stage-a` (dummy temp env, no `.env`) → **22 PASS / 0 FAIL / 0 SKIP**
+- `git diff --exit-code src/db/schema.ts package.json docs/TASK.md docs/wagenn_blueprint.md` → **0**
+- Blast-radius grep → zero forbidden private-key identifiers; `.env` untracked/absent from status; `git diff --check` → **0**
+
+### 6. Findings / Residuals
+- **F1 (`CLOSED`, HIGH):** Discord broadcaster edits dropped the new embed title (`⚡ CODE` regression). Fixed via full `CardEmbed` propagation; Check A + 5 seam tests pass; full suite green.
+- **F2 (`CLOSED`):** removed unused `hot` local in `renderDiscordMarketBody`.
+- **F3 (`CLOSED`):** `telegram.ts` still contains no direct `editMessageText` call.
+- **F4 (`DEFERRED`, LOW):** Discord proof URL with parentheses is not specially escaped; current Solscan/Pyth URLs are safe.
+- **Residual:** platform I/O tests use fakes; no live Telegram/Discord visual smoke (no bots started, `$0`). Hot-emoji interpretation recorded above.
+
+### 7. Status & Next Action
+- **Status:** `PASS` at `$0`.
+- Local commit on `main` (excluding `docs/TASK.md`; no push). Next: review/push/deploy, then `$0` live card smoke before production promotion.

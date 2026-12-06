@@ -210,21 +210,33 @@ describe("D6 — shared asset conversion", () => {
 
 describe("proof line on RESOLVED cards", () => {
   const url = "https://solscan.io/tx/ProofSig111";
-  test("renders 'Proof: <url>' on both platforms; absent when null", () => {
+  test("renders a labelled clickable Proof link on both platforms; absent when null", () => {
     const tg = renderCard(
       model({ status: "RESOLVED", winningSide: "YES", resolutionProofUrl: url }),
       "TELEGRAM",
     );
-    expect(tg.text).toContain(`Proof: ${url}`);
+    expect(tg.text).toContain(`Proof: <a href="${url}">Solscan</a>`);
     const dc = renderDiscordMarketCard(
       model({ status: "RESOLVED", winningSide: "YES", resolutionProofUrl: url }),
     );
-    expect(dc.embed.description).toContain(`Proof: ${url}`);
+    expect(dc.embed.description).toContain(`Proof: [Solscan](${url})`);
     const none = renderCard(
       model({ status: "RESOLVED", winningSide: "YES", resolutionProofUrl: null }),
       "TELEGRAM",
     );
     expect(none.text).not.toContain("Proof:");
+  });
+
+  test("claim suffix + API key are stripped from the public proof", () => {
+    const combined = `${url} | claim: https://x.test/?api_key=SUPERSECRET`;
+    const tg = renderCard(
+      model({ status: "RESOLVED", winningSide: "YES", resolutionProofUrl: combined }),
+      "TELEGRAM",
+    );
+    expect(tg.text).toContain(`Proof: <a href="${url}">Solscan</a>`);
+    expect(tg.text).not.toContain("claim:");
+    expect(tg.text).not.toContain("api_key");
+    expect(tg.text).not.toContain("SUPERSECRET");
   });
 });
 
@@ -497,17 +509,20 @@ describe("boot Discord command registration (static)", () => {
 // ---------------------------------------------------------------------------
 
 describe("card header parity", () => {
-  test("Telegram body starts with ⚡ <code>CODE</code>; Discord body does not duplicate the code", () => {
+  test("Telegram body starts with 🎟️ <code>CODE</code> · status; Discord embeds it in the title", () => {
     const tg = renderCard(model(), "TELEGRAM");
-    expect(tg.text.split("\n")[0]).toBe("⚡ <code>WGN-AB12</code>");
-    expect(tg.text).toContain("Powered by Wagenn Markets");
+    expect(tg.text.split("\n")[0]).toBe("🎟️ <code>WGN-AB12</code> · LIVE");
+    expect(tg.text).toContain("<blockquote>");
+    expect(tg.text).not.toContain("Powered by Wagenn Markets");
 
     const dc = renderDiscordMarketCard(model());
-    expect(dc.embed.title).toBe("⚡ WGN-AB12");
-    expect(dc.embed.description.split("\n")[0]).toBe(
-      "Powered by Wagenn Markets",
-    );
+    expect(dc.embed.title).toBe("🎟️ WGN-AB12 · LIVE");
+    // The code + status are not duplicated inside the Discord body.
     expect(dc.embed.description).not.toContain("<code>");
     expect(dc.embed.description).not.toContain("WGN-AB12");
+    expect(dc.embed.description).not.toContain("· LIVE");
+    // Discord body opens with the creator tree, not the retired banner.
+    expect(dc.embed.description.split("\n")[0]).toBe("├ Creator: **Wagenn**");
+    expect(dc.embed.description).not.toContain("Powered by Wagenn Markets");
   });
 });

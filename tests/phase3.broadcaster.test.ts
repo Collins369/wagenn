@@ -289,6 +289,50 @@ describe("createDiscordCardAdapter — 20022 requires BOTH checks to be safe", (
     expect(edits[0]!.channelId).toBe("dc");
     expect(edits[0]!.text).toBe("fresh");
   });
+
+  test("forwards the full freshly rendered embed to api.editMessage", async () => {
+    const { api, edits } = makeDiscordApi({
+      channelType: ChannelType.GuildText,
+      crossposted: false,
+    });
+    const adapter = createDiscordCardAdapter(api);
+    const card = renderDiscordMarketCard({
+      shortCode: "WGN-TEST",
+      question: "Will SOL close above $190?",
+      status: "LIVE",
+      yesPriceBps: 6_200,
+      poolUsdcE6: 6_000_000n,
+      volumeUsdcE6: 1_000_000n,
+      uniqueTraders: 2,
+      chatCount: 1,
+      expiryTs: 2_000_000_000n,
+      resolver: { kind: "AUTO" },
+    });
+    await adapter.editCard(
+      target("dc", "DISCORD", { shortCode: "WGN-TEST" }),
+      card.embed.description,
+      card.rows,
+      card.embed,
+    );
+    expect(edits.length).toBe(1);
+    // The full embed (title/description/colour) is forwarded verbatim.
+    expect(edits[0]!.embed).toEqual(card.embed);
+    expect((edits[0]!.embed as { title: string }).title).toBe(
+      "🎟️ WGN-TEST · LIVE",
+    );
+    expect(edits[0]!.shortCode).toBe("WGN-TEST");
+  });
+
+  test("omits the embed override when the render payload has none (legacy)", async () => {
+    const { api, edits } = makeDiscordApi({
+      channelType: ChannelType.GuildText,
+      crossposted: false,
+    });
+    const adapter = createDiscordCardAdapter(api);
+    await adapter.editCard(target("dc", "DISCORD"), "legacy body");
+    expect(edits.length).toBe(1);
+    expect(edits[0]!.embed).toBeUndefined();
+  });
 });
 
 describe("createDiscordCardApiFromClient — live client enforces both guards", () => {
@@ -335,10 +379,12 @@ describe("createDiscordCardApiFromClient — live client enforces both guards", 
     expect(edits).toEqual([]);
   });
 
-  test("plain channel edit sends empty content + the embed (single source of truth)", async () => {
-    // Contract (L4): the embed is the single source of truth. The edit sends
-    // `content: ""` (mirroring `/join`) so the card body is not rendered twice,
-    // alongside the rebuilt embed and the component rows.
+  test("plain channel edit without an embed override falls back to a derived title", async () => {
+    // Contract (L4): the embed is the single source of truth. When a caller
+    // supplies no `embed` override, the adapter derives one from `text` +
+    // `shortCode`. Production broadcast edits now always forward the freshly
+    // rendered embed (see the adapter/broadcaster seam tests), so this exercises
+    // only the low-level fallback.
     const { client, edits } = makeClient({
       channelType: ChannelType.GuildText,
       flagsValue: 0,
@@ -362,8 +408,30 @@ describe("createDiscordCardApiFromClient — live client enforces both guards", 
     expect(embeds.length).toBe(1);
     // The embed carries the card body (single source of truth), not the content.
     expect(embeds[0]!.description).toBe("fresh");
-    // The title is derived from the market short code in the button callbacks.
+    // Fallback only: without an override the title is derived from the code.
     expect(embeds[0]!.title).toBe("⚡ WGN-AAAA");
+  });
+
+  test("an explicit embed override wins over the derived fallback", async () => {
+    const { client, edits } = makeClient({
+      channelType: ChannelType.GuildText,
+      flagsValue: 0,
+    });
+    const api = createDiscordCardApiFromClient(client as never);
+    const embed = {
+      title: "🎟️ WGN-AAAA · LIVE",
+      description: "rendered body",
+      color: 0x5865f2,
+    };
+    await api.editMessage({
+      channelId: "chan",
+      messageId: "m1",
+      text: embed.description,
+      buttons: [[{ text: "YES", callbackData: "b:WGN-AAAA:yu1" }]],
+      embed,
+    });
+    expect(edits.length).toBe(1);
+    expect(edits[0]!.embeds).toEqual([embed]);
   });
 
   test("isCrosspostedFlag reads the Crossposted bitflag", () => {
@@ -394,12 +462,12 @@ describe("createDiscordCardApiFromClient — live client enforces both guards", 
   });
 
 
-  test("DEFECT (Check A): card edits must update the embed, not just content", async () => {
-    // `/join` posts `{ content: "", embeds: [card.embed], components }`. A later
-    // broadcaster edit that only sets `content` leaves the ORIGINAL embed stale
-    // on screen. This test FAILS on the current implementation (the edit path
-    // sends `{ content, components }` with no `embeds`), so the Discord card
-    // never reprices in place — the defect Neon must route to build-worker.
+  test("Check A: card edits carry the full rendered embed (not just content)", async () => {
+    // `/join` posts `{ content: "", embeds: [card.embed], components }`. The
+    // broadcast edit path now forwards the freshly rendered
+    // `renderDiscordMarketCard().embed` (title `🎟️ <CODE> · <STATUS>`, body,
+    // colour) so the in-place edit deep-equals the posted card instead of
+    // rebuilding a legacy `⚡ <CODE>` title.
     const { client, edits } = makeClient({
       channelType: ChannelType.GuildText,
       flagsValue: 0,
@@ -422,10 +490,16 @@ describe("createDiscordCardApiFromClient — live client enforces both guards", 
       messageId: "m1",
       text: card.embed.description,
       buttons: card.rows,
+      // The adapter/broadcaster now forwards the full freshly rendered embed.
+      embed: card.embed,
     });
     expect(edits.length).toBe(1);
     expect(Array.isArray(edits[0]!.embeds)).toBe(true);
     expect(edits[0]!.embeds).toEqual([card.embed]);
+    // The embed title carries the redesign contract, not the legacy `⚡` title.
+    expect((edits[0]!.embeds as Array<{ title: string }>)[0]!.title).toBe(
+      "🎟️ WGN-TEST · LIVE",
+    );
   });
 });
 
@@ -556,5 +630,63 @@ describe("CardBroadcaster — RESOLVED forces an immediate dual-platform flush",
     });
     const result = await harness.run();
     expect(result.edited).toBe(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Embed forwarding through the broadcaster edit seam
+// ---------------------------------------------------------------------------
+
+describe("CardBroadcaster — forwards renderCard's embed to editCard", () => {
+  const EMBED = {
+    title: "🎟️ WGN-TEST · LIVE",
+    description: "rendered discord body",
+    color: 0x5865f2,
+  } as const;
+
+  function makeEmbedBroadcaster(rendered: unknown) {
+    const calls: Array<{
+      text: string;
+      buttons?: unknown;
+      embed?: unknown;
+    }> = [];
+    const broadcaster = new CardBroadcaster({
+      now: () => NOW,
+      loadTargets: async () => [target("dc-1", "DISCORD")],
+      renderCard: () => rendered as never,
+      editCard: async (_t, text, buttons, embed) => {
+        calls.push({ text, buttons, embed });
+      },
+      markRendered: async () => {},
+      markGone: async () => {},
+      markDirty: async () => {},
+      logger: {},
+    });
+    return { broadcaster, calls };
+  }
+
+  test("process() passes the rendered embed (title/description/colour) through", async () => {
+    const { broadcaster, calls } = makeEmbedBroadcaster({
+      text: EMBED.description,
+      buttons: [[{ text: "YES", callbackData: "b:WGN-AAAA:yu1" }]],
+      embed: EMBED,
+    });
+    const result = await broadcaster.flushOnce();
+    expect(result.edited).toBe(1);
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.text).toBe(EMBED.description);
+    expect(calls[0]!.embed).toEqual(EMBED);
+    expect((calls[0]!.embed as { title: string }).title).toBe(
+      "🎟️ WGN-TEST · LIVE",
+    );
+  });
+
+  test("legacy string render forwards no embed (undefined)", async () => {
+    const { broadcaster, calls } = makeEmbedBroadcaster("legacy card text");
+    const result = await broadcaster.flushOnce();
+    expect(result.edited).toBe(1);
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.text).toBe("legacy card text");
+    expect(calls[0]!.embed).toBeUndefined();
   });
 });

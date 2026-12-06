@@ -881,11 +881,17 @@ describe("createTelegramCardAdapter — reply_markup preservation", () => {
     expect(chatId).toBe("A");
     expect(messageId).toBe(42);
     expect(text).toBe("updated card");
-    const markup = (other as {
+    const options = other as {
+      parse_mode?: string;
+      link_preview_options?: { is_disabled: boolean };
       reply_markup?: {
         inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
       };
-    }).reply_markup;
+    };
+    // Market-card edits keep HTML parse mode and suppress link previews.
+    expect(options.parse_mode).toBe("HTML");
+    expect(options.link_preview_options).toEqual({ is_disabled: true });
+    const markup = options.reply_markup;
     expect(markup).toBeDefined();
     expect(markup!.inline_keyboard[0]![0]).toEqual({
       text: "YES $1",

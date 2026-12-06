@@ -663,6 +663,8 @@ export function createTelegramBot(
     const rendered = renderCard(model);
     const message = await ctx.api.sendMessage(chatId, rendered.text, {
       parse_mode: "HTML",
+      // Market cards link out to brand/proof pages; suppress the auto preview.
+      link_preview_options: { is_disabled: true },
       reply_markup: toInlineKeyboard(rendered.buttons),
     });
     // Best-effort silent pin for syndicated group cards; missing pin rights

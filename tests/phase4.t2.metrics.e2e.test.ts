@@ -217,7 +217,7 @@ describe("P4-T2 (mocked) — metrics loader splits resolution vs claim proofs", 
 describe("P4-T2 (mocked) — cards strip the claim segment", () => {
   test("Telegram card shows only the resolution proof", () => {
     const text = renderMarketCard(model());
-    expect(text).toContain(`Proof: ${RES1}`);
+    expect(text).toContain(`Proof: <a href="${RES1}">Solscan</a>`);
     expect(text).not.toContain("claim:");
     expect(text).not.toContain(C1);
     expect(text).not.toContain(C2);
@@ -225,7 +225,7 @@ describe("P4-T2 (mocked) — cards strip the claim segment", () => {
 
   test("Discord card body shows only the resolution proof", () => {
     const card = renderDiscordMarketCard(model());
-    expect(card.embed.description).toContain(`Proof: ${RES1}`);
+    expect(card.embed.description).toContain(`Proof: [Solscan](${RES1})`);
     expect(card.embed.description).not.toContain("claim:");
     expect(card.embed.description).not.toContain(C1);
   });

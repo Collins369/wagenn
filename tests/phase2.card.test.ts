@@ -21,6 +21,7 @@ import { describe, expect, test } from "bun:test";
 import {
   HOT_MARKET_THRESHOLDS,
   MAX_CALLBACK_DATA_BYTES,
+  WAGENN_BRAND_URL,
   buildCardButtons,
   decodeCallbackData,
   encodeCallbackData,
@@ -30,7 +31,9 @@ import {
   formatOddsBarLines,
   formatPortfolioText,
   isHotMarket,
+  renderCard,
   renderCardForPlatform,
+  renderDiscordMarketCard,
   renderMarketCard,
   resolveCreatorName,
   type ButtonStyle,
@@ -71,6 +74,7 @@ interface CardModel {
   creatorName?: string | null;
   cohostName?: string | null;
   isCohosted?: boolean;
+  resolutionProofUrl?: string | null;
 }
 
 const NOW = 1_900_000_000n;
@@ -100,7 +104,7 @@ function model(overrides: Partial<CardModel> = {}): CardModel {
 // ---------------------------------------------------------------------------
 
 describe("Group Market Card layout", () => {
-  test("renders the exact new header/body layout (no Beta caution)", () => {
+  test("renders the exact new Telegram header/body layout (no Beta caution)", () => {
     const text = renderMarketCard(
       model({
         creatorName: "@alice",
@@ -113,15 +117,30 @@ describe("Group Market Card layout", () => {
         yesPriceBps: 6_200,
       }),
     );
-    expect(text).toContain("Powered by Wagenn Markets");
-    expect(text).toContain("Creator: @alice");
-    expect(text).toContain("Co-host: unclaimed");
-    expect(text).toContain("Volume: $2.20");
-    expect(text).toContain("Live Pool: $1.2K");
-    expect(text).toContain("Mirrors: 4");
-    expect(text).toContain("Traders: 12");
+    const lines = text.split("\n");
+    // Header: share code + compact status, then a blank line.
+    expect(lines[0]).toBe("🎟️ <code>WGN-AB12</code> · LIVE");
+    expect(lines[1]).toBe("");
+    expect(lines[2]).toBe("├ Creator: <b>@alice</b>");
+    expect(lines[3]).toBe("└ Co-host: <b>unclaimed</b>");
+    expect(lines[4]).toBe("");
+    // Question blockquote.
+    expect(text).toContain("<blockquote><b>Will SOL close above $200 on Friday?</b>");
+    expect(text).toContain("</blockquote>");
+    expect(text).toContain("🟩 YES 62% : 38% NO 🟥");
+    // Stats tree.
+    expect(text).toContain("├ Pool: <b>$1.2K</b>");
+    expect(text).toContain("├ VOL: <b>$2.20</b>");
+    expect(text).toContain("├ Mirrors: <b>4</b>");
+    expect(text).toContain("└ Traders: <b>12</b>");
     expect(text).toMatch(/Ends: \d+d \d+h \d+m/);
-    expect(text).toContain("Place your wagers");
+    expect(text).toContain(
+      `Wager with <a href="${WAGENN_BRAND_URL}">wagenn</a>`,
+    );
+    // No retired copy survives.
+    expect(text).not.toContain("Powered by Wagenn Markets");
+    expect(text).not.toContain("Place your wagers");
+    expect(text).not.toContain("Live Pool:");
     expect(text).not.toMatch(/unaudited|Beta caution|Beta/i);
   });
 
@@ -132,8 +151,8 @@ describe("Group Market Card layout", () => {
         cohostName: "@bob",
       }),
     );
-    expect(text).toContain("Co-host: @bob");
-    expect(text).not.toContain("Co-host: unclaimed");
+    expect(text).toContain("└ Co-host: <b>@bob</b>");
+    expect(text).not.toContain("Co-host: <b>unclaimed</b>");
   });
 
   test("HTML-escapes creator, co-host and question", () => {
@@ -152,31 +171,44 @@ describe("Group Market Card layout", () => {
     expect(text).not.toContain("<script>bob</script>");
   });
 
-  test("🔥 HOT appears only at/above HOT_MARKET_THRESHOLDS", () => {
+  test("🔥 marker appears only for hot ACTIVE markets (terminal suppressed)", () => {
     const hot = model({
       volumeUsdcE6: HOT_MARKET_THRESHOLDS.MIN_VOLUME_USDC_E6,
       uniqueTraders: HOT_MARKET_THRESHOLDS.MIN_TRADERS,
       chatCount: HOT_MARKET_THRESHOLDS.MIN_MIRRORS,
     });
     expect(isHotMarket(hot)).toBe(true);
-    expect(renderMarketCard(hot)).toContain("🔥 HOT");
+    expect(renderMarketCard(hot)).toContain("· LIVE 🔥");
     const notHot = model({
       volumeUsdcE6: HOT_MARKET_THRESHOLDS.MIN_VOLUME_USDC_E6 - 1n,
       uniqueTraders: HOT_MARKET_THRESHOLDS.MIN_TRADERS,
       chatCount: HOT_MARKET_THRESHOLDS.MIN_MIRRORS,
     });
     expect(isHotMarket(notHot)).toBe(false);
-    expect(renderMarketCard(notHot)).not.toContain("🔥 HOT");
+    expect(renderMarketCard(notHot)).not.toContain("🔥");
+    // A hot market that has terminated must NOT show the activity marker.
+    for (const status of ["LOCKED", "RESOLVED", "REFUNDED"] as const) {
+      const terminalHot = model({
+        status,
+        volumeUsdcE6: HOT_MARKET_THRESHOLDS.MIN_VOLUME_USDC_E6,
+        uniqueTraders: HOT_MARKET_THRESHOLDS.MIN_TRADERS,
+        chatCount: HOT_MARKET_THRESHOLDS.MIN_MIRRORS,
+      });
+      expect(isHotMarket(terminalHot)).toBe(true);
+      expect(renderMarketCard(terminalHot)).not.toContain("🔥");
+    }
   });
 
-  test("2-line 12-block odds bar", () => {
+  test("single-line YES/NO percentages + 12-block bar", () => {
     const text = renderMarketCard(model({ yesPriceBps: 6_200 }));
-    expect(text).toContain("🟢 YES 62%");
-    expect(text).toContain("🔴 NO 38%");
+    expect(text).toContain("🟩 YES 62% : 38% NO 🟥");
     expect(text).toContain("███████░░░░░");
+    // The retired 2-line odds format is gone.
+    expect(text).not.toContain("🟢 YES");
+    expect(text).not.toContain("🔴 NO");
   });
 
-  test("compact $K/$M Volume and Live Pool formatting", () => {
+  test("compact $K/$M Pool and uppercase VOL formatting", () => {
     expect(formatCompactUsd(2_200_000n)).toBe("$2.20");
     expect(formatCompactUsd(1_200_000_000n)).toBe("$1.2K");
     expect(formatCompactUsd(3_400_000_000_000n)).toBe("$3.4M");
@@ -186,8 +218,10 @@ describe("Group Market Card layout", () => {
         poolUsdcE6: 1_200_000_000n,
       }),
     );
-    expect(text).toContain("Volume: $3.4M");
-    expect(text).toContain("Live Pool: $1.2K");
+    expect(text).toContain("├ VOL: <b>$3.4M</b>");
+    expect(text).toContain("├ Pool: <b>$1.2K</b>");
+    expect(text).not.toContain("Volume:");
+    expect(text).not.toContain("Live Pool:");
   });
 
   test("Dd Hh Mm Ends countdown formatting", () => {
@@ -197,20 +231,47 @@ describe("Group Market Card layout", () => {
   });
 });
 
-describe("platform-agnostic rendering", () => {
-  test("TELEGRAM and DISCORD render the same semantic content", () => {
+describe("platform-aware rendering", () => {
+  test("TELEGRAM renders TG HTML while DISCORD renders Discord markdown", () => {
     const base = model();
     const tg = renderCardForPlatform("TELEGRAM", base);
     const dc = renderCardForPlatform("DISCORD", base);
 
     expect(typeof tg).toBe("string");
     expect(typeof dc).toBe("string");
-    expect(tg).toBe(dc);
+    // Platforms now render distinct markup for the same model.
+    expect(tg).not.toBe(dc);
+
+    // Telegram: native HTML blockquote + <b>/<code>.
+    expect(tg).toContain("🎟️ <code>WGN-AB12</code> · LIVE");
+    expect(tg).toContain("<blockquote><b>Will SOL close above $200 on Friday?</b>");
+    expect(tg).toContain("├ Creator: <b>Wagenn</b>");
+    expect(tg).toContain(`Wager with <a href="${WAGENN_BRAND_URL}">wagenn</a>`);
+    expect(tg).not.toContain("> **");
+
+    // Discord: Markdown blockquote + **bold**, no HTML tags/entities.
+    expect(dc).toContain("> **Will SOL close above $200 on Friday?**");
+    expect(dc).toContain("├ Creator: **Wagenn**");
+    expect(dc).toContain(`Wager with [wagenn](${WAGENN_BRAND_URL})`);
+    expect(dc).not.toContain("<blockquote>");
+    expect(dc).not.toContain("<b>");
+
+    // Neither platform retains the retired copy.
     for (const text of [tg, dc]) {
-      expect(text).toContain("Powered by Wagenn Markets");
-      expect(text).toContain("Place your wagers");
-      expect(text).toContain(base.question);
+      expect(text).not.toContain("Powered by Wagenn Markets");
+      expect(text).not.toContain("Place your wagers");
+      expect(text).not.toContain("Live Pool:");
     }
+  });
+
+  test("legacy (model, platform) argument order still selects the platform", () => {
+    const base = model();
+    expect(renderCardForPlatform(base, "DISCORD")).toBe(
+      renderCardForPlatform("DISCORD", base),
+    );
+    expect(renderCardForPlatform(base, "TELEGRAM")).toBe(
+      renderCardForPlatform("TELEGRAM", base),
+    );
   });
 
   test("rendering never mutates the input model", () => {
@@ -756,13 +817,222 @@ describe("resolveCreatorName", () => {
   test("renderMarketCard shows the resolved creator handle", () => {
     const creatorName = resolveCreatorName({ tgId: 123n, username: "alice" });
     const text = renderMarketCard(model({ creatorName }));
-    expect(text).toContain("Creator: @alice");
+    expect(text).toContain("├ Creator: <b>@alice</b>");
     const fallback = resolveCreatorName({
       tgId: null,
       username: "canary-relayer-lp",
     });
     expect(renderMarketCard(model({ creatorName: fallback }))).toContain(
-      "Creator: Wagenn",
+      "├ Creator: <b>Wagenn</b>",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Redesign contract — explicit TG/Discord tree, blockquote, brand + proof
+// ---------------------------------------------------------------------------
+
+describe("Telegram/Discord redesign contract", () => {
+  const BRANCH_MARKERS = [
+    "├ Creator:",
+    "└ Co-host:",
+    "├ Pool:",
+    "├ VOL:",
+    "├ Mirrors:",
+    "└ Traders:",
+  ] as const;
+
+  test("WAGENN_BRAND_URL is the exported X brand link", () => {
+    expect(WAGENN_BRAND_URL).toBe("https://x.com/dili369_");
+  });
+
+  test("exact ├/└ branches on TG and Discord (Creator, Co-host, stats tree)", () => {
+    const m = model({
+      creatorName: "@alice",
+      isCohosted: true,
+      cohostName: "@bob",
+      poolUsdcE6: 1_200_000_000n,
+      volumeUsdcE6: 2_200_000n,
+      chatCount: 4,
+      uniqueTraders: 12,
+    });
+
+    const tg = renderMarketCard(m);
+    expect(tg).toContain("├ Creator: <b>@alice</b>");
+    expect(tg).toContain("└ Co-host: <b>@bob</b>");
+    expect(tg).toContain("├ Pool: <b>$1.2K</b>");
+    expect(tg).toContain("├ VOL: <b>$2.20</b>");
+    expect(tg).toContain("├ Mirrors: <b>4</b>");
+    expect(tg).toContain("└ Traders: <b>12</b>");
+
+    const dc = renderDiscordMarketCard(m).embed.description;
+    expect(dc).toContain("├ Creator: **@alice**");
+    expect(dc).toContain("└ Co-host: **@bob**");
+    expect(dc).toContain("├ Pool: **$1.2K**");
+    expect(dc).toContain("├ VOL: **$2.20**");
+    expect(dc).toContain("├ Mirrors: **4**");
+    expect(dc).toContain("└ Traders: **12**");
+
+    // Every tree branch marker appears exactly once per platform.
+    for (const text of [tg, dc]) {
+      for (const marker of BRANCH_MARKERS) {
+        const hits = text.split(marker).length - 1;
+        expect(hits).toBe(1);
+      }
+    }
+  });
+
+  test("Telegram uses a native <blockquote>; Discord uses a Markdown > blockquote", () => {
+    const m = model({ status: "RESOLVED", winningSide: "YES" });
+    const tg = renderMarketCard(m);
+    expect(tg).toContain("<blockquote><b>");
+    expect(tg).toContain("🟩 YES 62% : 38% NO 🟥");
+    expect(tg).toContain("</blockquote>");
+
+    const dc = renderDiscordMarketCard(m).embed.description;
+    expect(dc).toContain("> **Will SOL close above $200 on Friday?**");
+    expect(dc).toContain("> 🏆 Winner: **YES**");
+    expect(dc).toContain("> 🟩 YES 62% : 38% NO 🟥");
+    // Each blockquote content line is prefixed with `> `.
+    expect(dc).toContain("> ███████░░░░░");
+    expect(dc).not.toContain("<blockquote>");
+  });
+
+  test("uppercase VOL:, no emojis before Ends:/Proof:, clickable wagenn brand link", () => {
+    const resolved = renderMarketCard(
+      model({
+        status: "RESOLVED",
+        winningSide: "YES",
+        resolutionProofUrl: "https://solscan.io/tx/SIG123",
+      }),
+    );
+    const lines = resolved.split("\n");
+    expect(lines.some((line) => line.startsWith("├ VOL: <b>"))).toBe(true);
+    expect(resolved).not.toContain("├ Vol:");
+    expect(resolved).not.toContain("├ volume:");
+
+    const proofLine = lines.find((line) => line.startsWith("Proof:"))!;
+    expect(proofLine).toBeDefined();
+    // Zero lead emojis: the Proof/Ends lines start with their literal labels.
+    expect(proofLine!.startsWith("Proof:")).toBe(true);
+    expect(proofLine!).not.toMatch(/^[\p{Extended_Pictographic}]/u);
+    const endsLine = lines.find((line) => line.startsWith("Ends:"))!;
+    expect(endsLine).toBeDefined();
+    expect(endsLine!.startsWith("Ends:")).toBe(true);
+    expect(endsLine!).not.toMatch(/^[\p{Extended_Pictographic}]/u);
+
+    // Brand link is clickable on both platforms.
+    expect(resolved).toContain(
+      `Wager with <a href="${WAGENN_BRAND_URL}">wagenn</a>`,
+    );
+    const dc = renderDiscordMarketCard(model()).embed.description;
+    expect(dc).toContain(`Wager with [wagenn](${WAGENN_BRAND_URL})`);
+  });
+
+  test("RESOLVED: winner line + key-free labelled proof link; betting/Co-Host suppressed", () => {
+    const m = model({
+      status: "RESOLVED",
+      winningSide: "NO",
+      // A per-user claim proof + key suffix must never leak onto the public card.
+      resolutionProofUrl:
+        "https://solscan.io/tx/RESOLUTION | claim: https://x.test/?api_key=SUPERSECRET",
+    });
+    const tg = renderCardForPlatform("TELEGRAM", m);
+    expect(tg).toContain("🏆 Winner: <b>NO</b>");
+    expect(tg).toContain(
+      'Proof: <a href="https://solscan.io/tx/RESOLUTION">Solscan</a>',
+    );
+    expect(tg).not.toContain("claim:");
+    expect(tg).not.toContain("api_key");
+    expect(tg).not.toContain("SUPERSECRET");
+
+    const dcCard = renderDiscordMarketCard(m);
+    expect(dcCard.embed.description).toContain("> 🏆 Winner: **NO**");
+    expect(dcCard.embed.description).toContain(
+      "Proof: [Solscan](https://solscan.io/tx/RESOLUTION)",
+    );
+    expect(dcCard.embed.description).not.toContain("claim:");
+    expect(dcCard.embed.description).not.toContain("api_key");
+    expect(dcCard.embed.description).not.toContain("SUPERSECRET");
+
+    // Terminal cards hide YES/NO and Co-Host on both platforms.
+    const tgCard = renderCard(m, "TELEGRAM");
+    const tgLabels = tgCard.buttons.flat().map((b) => b.text);
+    expect(tgLabels.some((l) => l.includes("🟢") || l.includes("🔴"))).toBe(false);
+    expect(tgLabels.some((l) => /Co-Host/i.test(l))).toBe(false);
+    expect(tgLabels).toContain("📊 Portfolio");
+    expect(tgLabels).toContain("🔄 Refresh");
+
+    const dcLabels = dcCard.rows.flat().map((b) => b.text);
+    expect(
+      dcLabels.some((l) => l.includes("Buy YES") || l.includes("Buy NO")),
+    ).toBe(false);
+    expect(dcLabels.some((l) => /Co-Host/i.test(l))).toBe(false);
+    expect(dcLabels).toContain("📊 Portfolio");
+    expect(dcLabels).toContain("🔄 Refresh\u2002\u2002");
+  });
+
+  test("proof label follows host: Pyth Hermes / Solscan / Verify; non-https omitted", () => {
+    const pyth = renderMarketCard(
+      model({
+        status: "RESOLVED",
+        resolutionProofUrl: "https://hermes.pyth.network/v2/updates/price/123?ids=0xabc",
+      }),
+    );
+    expect(pyth).toContain(">Pyth Hermes</a>");
+    const other = renderMarketCard(
+      model({ status: "RESOLVED", resolutionProofUrl: "https://example.com/proof" }),
+    );
+    expect(other).toContain(">Verify</a>");
+    const insecure = renderMarketCard(
+      model({ status: "RESOLVED", resolutionProofUrl: "http://solscan.io/tx/INSECURE" }),
+    );
+    expect(insecure).not.toContain("Proof:");
+    expect(insecure).not.toContain("INSECURE");
+    // Proof line only shows for RESOLVED, never for a LIVE market.
+    expect(
+      renderMarketCard(
+        model({ status: "LIVE", resolutionProofUrl: "https://solscan.io/tx/SIG" }),
+      ),
+    ).not.toContain("Proof:");
+  });
+
+  test("terminal cards: clean compact status, no hot marker, no wager prompt", () => {
+    const expectations: Array<[CardStatus, string]> = [
+      ["LOCKED", "🔒 LOCKED"],
+      ["RESOLVED", "✅ RESOLVED"],
+      ["REFUNDED", "↩️ REFUNDED"],
+    ];
+    for (const [status, compact] of expectations) {
+      const hotTerminal = model({
+        status,
+        volumeUsdcE6: HOT_MARKET_THRESHOLDS.MIN_VOLUME_USDC_E6,
+        uniqueTraders: HOT_MARKET_THRESHOLDS.MIN_TRADERS,
+        chatCount: HOT_MARKET_THRESHOLDS.MIN_MIRRORS,
+      });
+      const tg = renderMarketCard(hotTerminal);
+      expect(tg.split("\n")[0]).toBe(
+        `🎟️ <code>WGN-AB12</code> · ${compact}`,
+      );
+      expect(tg).not.toContain("🔥");
+      expect(tg).not.toContain("Place your wagers");
+
+      const dc = renderDiscordMarketCard(hotTerminal);
+      expect(dc.embed.title).toBe(`🎟️ WGN-AB12 · ${compact}`);
+      expect(dc.embed.description).not.toContain("🔥");
+      expect(dc.embed.description).not.toContain("Place your wagers");
+    }
+  });
+
+  test("active compact statuses (FUNDING/THIN/LIVE) render plain, without pool parens", () => {
+    for (const [status, label] of [
+      ["FUNDING", "FUNDING"],
+      ["THIN", "THIN"],
+      ["LIVE", "LIVE"],
+    ] as const) {
+      const tg = renderMarketCard(model({ status, poolUsdcE6: 1_200_000_000n }));
+      expect(tg.split("\n")[0]).toBe(`🎟️ <code>WGN-AB12</code> · ${label}`);
+      expect(tg).not.toContain(`(${formatCompactUsd(1_200_000_000n)})`);
+    }
   });
 });

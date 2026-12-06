@@ -155,10 +155,14 @@ async function deriveSolUsdE6(
   return (outAmount * 1_000_000_000n) / inAmount;
 }
 
-/** H1: full card payload (text + inline buttons) for broadcaster edits. */
+/** H1: full card payload (text + inline buttons + optional embed) for edits. */
 function renderTargetCard(
   target: BroadcastTarget,
-): { text: string; buttons: ReturnType<typeof renderCard>["buttons"] } {
+): {
+  text: string;
+  buttons: ReturnType<typeof renderCard>["buttons"];
+  embed?: { title: string; description: string; color: number };
+} {
   const model: MarketCardModel = {
     shortCode: target.shortCode ?? "WGN-????",
     question: target.question ?? "",
@@ -182,10 +186,14 @@ function renderTargetCard(
   const rendered = renderCard(model, target.platform);
   if (target.platform === "DISCORD") {
     // Discord edits are embed-based (see `createDiscordCardApiFromClient`):
-    // use the markdown card body so the in-place embed matches the `/join`
-    // card exactly (no Telegram HTML-entity artifacts).
+    // forward the freshly rendered embed so the in-place edit matches the
+    // `/join` card exactly (title `🎟️ CODE · STATUS`, body, colour).
     const discordCard = renderDiscordMarketCard(model);
-    return { text: discordCard.embed.description, buttons: discordCard.rows };
+    return {
+      text: discordCard.embed.description,
+      buttons: discordCard.rows,
+      embed: discordCard.embed,
+    };
   }
   return { text: rendered.text, buttons: rendered.buttons };
 }
@@ -986,9 +994,9 @@ export async function start(): Promise<StartedServer> {
         // D5: on-demand live card refresh via the Discord broadcaster adapter.
         refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
           if (!discordCardAdapter) throw new Error("card adapter not ready");
-          const description =
-            (rendered.embed as { description?: string } | undefined)
-              ?.description ?? "";
+          const embed = rendered.embed as
+            | { title: string; description: string; color: number }
+            | undefined;
           await discordCardAdapter.editCard(
             {
               marketPda,
@@ -1000,8 +1008,10 @@ export async function start(): Promise<StartedServer> {
               lastEditedAtMs: null,
               isDirty: false,
             },
-            description,
+            embed?.description ?? "",
             rendered.rows,
+            // Forward the full freshly rendered embed (title/description/colour).
+            embed,
           );
         },
         liveTradingEnabled: config.liveTradingEnabled,
@@ -1044,12 +1054,12 @@ export async function start(): Promise<StartedServer> {
   const broadcaster = new CardBroadcaster({
     loadTargets: () => repository.listDirty(),
     renderCard: renderTargetCard,
-    editCard: async (target, text, buttons) => {
+    editCard: async (target, text, buttons, embed) => {
       const adapter = adapters.find(
         (candidate) => candidate.platform === target.platform,
       );
       if (!adapter) throw new Error("no_card_adapter");
-      await adapter.editCard(target, text, buttons);
+      await adapter.editCard(target, text, buttons, embed);
     },
     markRendered: (target) => repository.markFlushed(target),
     markGone: (target) => repository.clearCardMessage(target),

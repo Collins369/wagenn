@@ -258,6 +258,13 @@ export function classifyDiscordEditError(
   return { kind: "TRANSIENT" };
 }
 
+/** Full card embed forwarded verbatim to a platform edit API (Discord). */
+export interface CardEmbed {
+  readonly title: string;
+  readonly description: string;
+  readonly color: number;
+}
+
 /** Minimal Discord API surface needed to safely edit (or skip) a card. */
 export interface DiscordEditMessageParams {
   readonly channelId: string;
@@ -267,7 +274,7 @@ export interface DiscordEditMessageParams {
   /** Card short code, used to build the in-place embed title. */
   readonly shortCode?: string;
   /** Explicit embed override (otherwise built from `text` + `shortCode`). */
-  readonly embed?: { title: string; description: string; color: number };
+  readonly embed?: CardEmbed;
 }
 
 export interface DiscordCardApi {
@@ -290,7 +297,7 @@ export interface DiscordCardApi {
 export function createDiscordCardAdapter(api: DiscordCardApi): CardEditAdapter {
   return {
     platform: "DISCORD",
-    async editCard(target, text, buttons) {
+    async editCard(target, text, buttons, embed) {
       const channelType = await api.getChannelType(target.chatId);
       if (channelType === ChannelType.GuildAnnouncement) {
         throw new DiscordEditSkippedError("ANNOUNCEMENT");
@@ -305,6 +312,9 @@ export function createDiscordCardAdapter(api: DiscordCardApi): CardEditAdapter {
         text,
         buttons,
         shortCode: target.shortCode,
+        // Preserve the freshly rendered embed (title/description/colour) so the
+        // in-place edit matches `/join` instead of rebuilding a `⚡ CODE` title.
+        ...(embed ? { embed } : {}),
       });
     },
   };
@@ -359,10 +369,15 @@ export interface BroadcastTarget {
   readonly manualRefresh?: boolean;
 }
 
-/** A rendered card payload: legacy text-only or text + inline buttons. */
+/** A rendered card payload: legacy text-only or text + inline buttons + embed. */
 export type CardRenderResult =
   | string
-  | { readonly text: string; readonly buttons?: CardButton[][] };
+  | {
+      readonly text: string;
+      readonly buttons?: CardButton[][];
+      /** Full platform embed (Discord) forwarded verbatim on in-place edits. */
+      readonly embed?: CardEmbed;
+    };
 
 export interface BroadcastLogger {
   trace?: (...args: unknown[]) => void;
@@ -387,6 +402,7 @@ export interface CardBroadcasterOptions {
     target: BroadcastTarget,
     text: string,
     buttons?: CardButton[][],
+    embed?: CardEmbed,
   ) => Promise<unknown>;
   readonly markRendered: (target: BroadcastTarget) => Promise<void>;
   readonly markGone: (target: BroadcastTarget) => Promise<void>;
@@ -535,8 +551,9 @@ export class CardBroadcaster {
     const rendered = this.options.renderCard(target);
     const text = typeof rendered === "string" ? rendered : rendered.text;
     const buttons = typeof rendered === "string" ? undefined : rendered.buttons;
+    const embed = typeof rendered === "string" ? undefined : rendered.embed;
     try {
-      await this.options.editCard(target, text, buttons);
+      await this.options.editCard(target, text, buttons, embed);
       await this.options.markRendered(target);
       this.refreshRequests.delete(this.targetKey(target));
       return "edited";
@@ -614,6 +631,7 @@ export interface CardEditAdapter {
     target: BroadcastTarget,
     text: string,
     buttons?: CardButton[][],
+    embed?: CardEmbed,
   ): Promise<void>;
 }
 
@@ -625,6 +643,7 @@ export interface TelegramCardApi {
     text: string,
     other?: {
       parse_mode?: string;
+      link_preview_options?: { is_disabled: boolean };
       reply_markup?: {
         inline_keyboard: TelegramInlineButton[][];
       };
@@ -674,6 +693,8 @@ export function createTelegramCardAdapter(api: TelegramCardApi): CardEditAdapter
       const replyMarkup = toInlineKeyboard(buttons);
       await api.editMessageText(target.chatId, messageId, text, {
         parse_mode: "HTML",
+        // Market-card edits link out to brand/proof pages; suppress previews.
+        link_preview_options: { is_disabled: true },
         // H1: always carry quick-bet buttons so edits never strip them.
         ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       });

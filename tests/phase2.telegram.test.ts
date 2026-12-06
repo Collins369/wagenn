@@ -2584,10 +2584,12 @@ describe("P2.5-B4 — Co-Host join re-render", () => {
       (entry) =>
         entry.method === "sendMessage" &&
         entry.payload.chat_id === -1_000 &&
-        String(entry.payload.text ?? "").includes("Powered by Wagenn Markets"),
+        String(entry.payload.text ?? "").includes("├ Pool:"),
     );
     expect(card).toBeDefined();
-    expect(String(card!.payload.text)).toContain("Co-host: @bob");
+    expect(String(card!.payload.text)).toContain("└ Co-host: <b>@bob</b>");
+    // Market-card sends suppress link previews (brand/proof links are inline).
+    expect(card!.payload.link_preview_options).toEqual({ is_disabled: true });
     const labels = (
       card!.payload.reply_markup as {
         inline_keyboard: Array<Array<{ text: string }>>;
@@ -2646,7 +2648,7 @@ describe("P2.5-B5 — group card pin", () => {
         (entry) =>
           entry.method === "sendMessage" &&
           entry.payload.chat_id === -1_000 &&
-          String(entry.payload.text ?? "").includes("Powered by Wagenn"),
+          String(entry.payload.text ?? "").includes("├ Pool:"),
       ),
     ).toBe(true);
     expect(
@@ -2906,7 +2908,7 @@ describe("P2.5-B5 — no Beta/unaudited strings in bots or rendered cards", () =
       .filter((text) => /No wallet yet|Wallet ready/.test(text))
       .join("\n");
     const cards = sentTexts
-      .filter((text) => text.includes("Powered by Wagenn Markets"))
+      .filter((text) => text.includes("├ Pool:"))
       .join("\n");
 
     // Onboarding carries the DM beta disclosure...

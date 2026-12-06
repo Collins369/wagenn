@@ -353,8 +353,15 @@ function checkCardParity(): void {
   const card = renderDiscordMarketCard(model);
   const labels = card.rows.flatMap((row) => row.map((b) => b.text));
   const checks: Record<string, boolean> = {
-    creator: card.embed.description.includes("Creator: Wagenn"),
-    cohost: card.embed.description.includes("Co-host: unclaimed"),
+    title: card.embed.title === "🎟️ WGN-TEST · LIVE",
+    creator: card.embed.description.includes("├ Creator: **Wagenn**"),
+    cohost: card.embed.description.includes("└ Co-host: **unclaimed**"),
+    blockquote: card.embed.description.includes("> **Will SOL close above $190?**"),
+    vol: card.embed.description.includes("├ VOL: **$4.20**"),
+    pool: card.embed.description.includes("├ Pool: **$6.00**"),
+    brand: card.embed.description.includes(
+      "Wager with [wagenn](https://x.com/dili369_)",
+    ),
     noBeta: !card.embed.description.includes("Beta · PREDICT"),
     noAsset: !labels.some((l) => l.includes("Asset")),
     cohostButton: labels.includes("🔗 Co-Host"),
@@ -544,7 +551,7 @@ function checkPhase35Cards(): void {
     ...base,
     status: "RESOLVED",
     winningSide: "YES",
-    resolutionProofUrl: url,
+    resolutionProofUrl: `${url} | claim: https://x.test/?api_key=SUPERSECRET`,
   });
   const dc = renderDiscordMarketCard({
     ...base,
@@ -558,12 +565,21 @@ function checkPhase35Cards(): void {
     winningSide: "YES",
     resolutionProofUrl: null,
   });
-  if (
-    tg.includes(`Proof: ${url}`) &&
-    dc.embed.description.includes(`Proof: ${url}`) &&
-    !none.includes("Proof:")
-  ) {
-    pass("phase3.5: RESOLVED proof line", "both platforms; absent when null");
+  const tgOk =
+    tg.includes(`Proof: <a href="${url}">Solscan</a>`) &&
+    tg.includes("🏆 Winner: <b>YES</b>") &&
+    !tg.includes("claim:") &&
+    !tg.includes("api_key") &&
+    !tg.includes("SUPERSECRET");
+  const dcOk =
+    dc.embed.description.includes(`Proof: [Solscan](${url})`) &&
+    dc.embed.description.includes("> 🏆 Winner: **YES**") &&
+    !dc.embed.description.includes("claim:");
+  if (tgOk && dcOk && !none.includes("Proof:")) {
+    pass(
+      "phase3.5: RESOLVED proof line",
+      "labelled clickable proof; claim/key stripped; absent when null",
+    );
   } else {
     fail("phase3.5: RESOLVED proof line");
   }

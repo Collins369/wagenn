@@ -788,8 +788,8 @@ function baseModel(overrides: Partial<MarketCardModel> = {}): MarketCardModel {
 describe("renderDiscordMarketCard — Phase 2.5 parity", () => {
   test("Creator defaults to Wagenn, Co-host to unclaimed, no Beta, no Asset button", () => {
     const card = renderDiscordMarketCard(baseModel());
-    expect(card.embed.description).toContain("Creator: Wagenn");
-    expect(card.embed.description).toContain("Co-host: unclaimed");
+    expect(card.embed.description).toContain("├ Creator: **Wagenn**");
+    expect(card.embed.description).toContain("└ Co-host: **unclaimed**");
     expect(card.embed.description).not.toContain("Beta · PREDICT");
     expect(card.embed.description).not.toContain("unaudited");
     const labels = card.rows.flatMap((row) => row.map((b) => b.text));
@@ -802,19 +802,22 @@ describe("renderDiscordMarketCard — Phase 2.5 parity", () => {
     const card = renderDiscordMarketCard(
       baseModel({ isCohosted: true, cohostName: "Alice" }),
     );
-    expect(card.embed.description).toContain("Co-host: Alice");
+    expect(card.embed.description).toContain("└ Co-host: **Alice**");
     const labels = card.rows.flatMap((row) => row.map((b) => b.text));
     expect(labels).not.toContain("🔗 Co-Host");
   });
 
   test("odds/volume/pool mirror the Telegram body layout", () => {
     const card = renderDiscordMarketCard(baseModel());
-    expect(card.embed.title).toBe("⚡ WGN-TEST");
-    expect(card.embed.description).toContain("Volume: $4.20");
-    expect(card.embed.description).toContain("Live Pool: $6.00");
-    expect(card.embed.description).toContain("Mirrors: 3");
-    expect(card.embed.description).toContain("Traders: 5");
-    expect(card.embed.description).toContain("Place your wagers");
+    expect(card.embed.title).toBe("🎟️ WGN-TEST · LIVE");
+    expect(card.embed.description).toContain("├ VOL: **$4.20**");
+    expect(card.embed.description).toContain("├ Pool: **$6.00**");
+    expect(card.embed.description).toContain("├ Mirrors: **3**");
+    expect(card.embed.description).toContain("└ Traders: **5**");
+    expect(card.embed.description).toContain("> 🟩 YES 62% : 38% NO 🟥");
+    expect(card.embed.description).toContain(
+      "Wager with [wagenn](https://x.com/dili369_)",
+    );
   });
 
   test("buildCardButtons hides Co-Host when isCohosted", () => {
