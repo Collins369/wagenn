@@ -490,3 +490,23 @@ describe("boot Discord command registration (static)", () => {
     expect(catchBody).not.toContain("config.DISCORD_APP_ID");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Card header parity (Telegram code line vs Discord embed title)
+// ---------------------------------------------------------------------------
+
+describe("card header parity", () => {
+  test("Telegram body starts with ⚡ <code>CODE</code>; Discord body does not duplicate the code", () => {
+    const tg = renderCard(model(), "TELEGRAM");
+    expect(tg.text.split("\n")[0]).toBe("⚡ <code>WGN-AB12</code>");
+    expect(tg.text).toContain("Powered by Wagenn Markets");
+
+    const dc = renderDiscordMarketCard(model());
+    expect(dc.embed.title).toBe("⚡ WGN-AB12");
+    expect(dc.embed.description.split("\n")[0]).toBe(
+      "Powered by Wagenn Markets",
+    );
+    expect(dc.embed.description).not.toContain("<code>");
+    expect(dc.embed.description).not.toContain("WGN-AB12");
+  });
+});

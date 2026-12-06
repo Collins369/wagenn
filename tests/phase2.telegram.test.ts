@@ -31,7 +31,7 @@ import {
   createTelegramBot,
   isEphemeralUnavailable,
 } from "../src/bots/telegram";
-import { encodeCallbackData } from "../src/bots/cardRenderer";
+import { decodeCallbackData, encodeCallbackData } from "../src/bots/cardRenderer";
 import { ConfirmNonceStore } from "../src/bots/confirmNonce";
 import { OperatorDisabledError } from "../src/bots/authorityOps";
 import { clearPoolCache, poolCache, type PoolState } from "../src/core/poolCache";
@@ -2935,5 +2935,229 @@ describe("stale c:<CODE> Co-Host callback fails closed (Telegram)", () => {
       .map((e) => String((e.payload as { text?: unknown }).text ?? ""))
       .join("\n");
     expect(texts).toContain("/join WGN-AB12 cohost");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3.5 — TG hybrid stake ticket (picker / toggle / cancel)
+// ---------------------------------------------------------------------------
+
+function lastEphemeralSend(harness: TelegramHarness): ApiCall | undefined {
+  return [...harness.calls]
+    .reverse()
+    .find(
+      (c) =>
+        c.method === "sendMessage" && c.payload.ephemeral_message_parameters,
+    );
+}
+
+function pickerRows(
+  call: ApiCall,
+): Array<Array<{ text: string; callback_data?: string }>> {
+  return (
+    call.payload.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+    }
+  ).inline_keyboard;
+}
+
+describe("TG stake picker — 3-row layout", () => {
+  test("USDC active: Row1 $1/$2 b: presets, Row2 switch, Row3 custom+cancel", async () => {
+    const { db } = makeWalletDb(walletUserRow()); // defaultAsset USDC
+    const harness = makeHarness({ db, loadMarketByCode: async () => marketLookup() });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    const sent = lastEphemeralSend(harness);
+    expect(sent).toBeDefined();
+    const kb = pickerRows(sent!);
+    expect(kb.length).toBe(3);
+    expect(kb[0]!.map((b) => b.text)).toEqual(["$1", "$2"]);
+    for (const b of kb[0]!) {
+      expect(b.callback_data!.startsWith("b:")).toBe(true);
+      const decoded = decodeCallbackData(b.callback_data!);
+      expect(decoded?.type).toBe("bet");
+      expect((decoded as { asset?: string }).asset).toBe("USDC");
+    }
+    expect(kb[1]!.map((b) => b.text)).toEqual(["⇄ Switch to SOL"]);
+    expect(kb[1]![0]!.callback_data).toBe("x:tktasset:WGN-AB12:y");
+    expect(kb[2]!.map((b) => b.text)).toEqual(["✏️ Custom", "❌ Cancel"]);
+    expect(kb[2]![0]!.callback_data).toBe("x:tkt:WGN-AB12:y");
+    expect(kb[2]![1]!.callback_data).toBe("x:tktcancel:WGN-AB12:y");
+    expect(String(sent!.payload.text)).toContain("Asset: USDC");
+    expect(String(sent!.payload.text)).toContain("Stake ticket");
+  });
+
+  test("SOL active: Row1 0.01/0.02 SOL b: presets, Row2 switch to USDC", async () => {
+    const { db } = makeWalletDb(walletUserRow({ defaultAsset: "SOL" }));
+    const harness = makeHarness({ db, loadMarketByCode: async () => marketLookup() });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:n", -1_000, 700, true),
+    );
+
+    const kb = pickerRows(lastEphemeralSend(harness)!);
+    expect(kb.length).toBe(3);
+    expect(kb[0]!.map((b) => b.text)).toEqual(["0.01 SOL", "0.02 SOL"]);
+    for (const b of kb[0]!) {
+      expect(b.callback_data!.startsWith("b:")).toBe(true);
+      expect(
+        (decodeCallbackData(b.callback_data!) as { asset?: string }).asset,
+      ).toBe("SOL");
+    }
+    expect(kb[1]!.map((b) => b.text)).toEqual(["⇄ Switch to USDC"]);
+    expect(kb[1]![0]!.callback_data).toBe("x:tktasset:WGN-AB12:n");
+  });
+});
+
+describe("TG ticket asset toggle", () => {
+  test("flips to SOL in place (editEphemeralMessageText), recomputes presets, no default_asset write", async () => {
+    const { db, updates } = makeWalletDb(walletUserRow());
+    const harness = makeHarness({ db, loadMarketByCode: async () => marketLookup() });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tktasset:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    const edit = harness.calls.find(
+      (c) => c.method === "editEphemeralMessageText",
+    );
+    expect(edit).toBeDefined();
+    const payload = edit!.payload as {
+      text: string;
+      reply_markup: {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      };
+    };
+    expect(payload.text).toContain("Asset: SOL");
+    const kb = payload.reply_markup.inline_keyboard;
+    expect(kb[0]!.map((b) => b.text)).toEqual(["0.01 SOL", "0.02 SOL"]);
+    expect(kb[1]!.map((b) => b.text)).toEqual(["⇄ Switch to USDC"]);
+    // In-place path: no delete+resend.
+    expect(
+      harness.calls.filter((c) => c.method === "deleteEphemeralMessage"),
+    ).toEqual([]);
+    // Per-ticket only: users.default_asset never written.
+    expect(updates.length).toBe(0);
+  });
+
+  test("falls back to delete+resend when editEphemeralMessageText fails", async () => {
+    const { db } = makeWalletDb(walletUserRow());
+    const harness = makeHarness({ db, loadMarketByCode: async () => marketLookup() });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+    harness.setMethodFailure("editEphemeralMessageText", {
+      error_code: 400,
+      description: "edit failed",
+    });
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tktasset:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    expect(
+      harness.calls.filter((c) => c.method === "deleteEphemeralMessage").length,
+    ).toBe(1);
+    const resent = harness.calls.filter(
+      (c) =>
+        c.method === "sendMessage" && c.payload.ephemeral_message_parameters,
+    );
+    expect(resent.length).toBe(1);
+    expect(String(resent[0]!.payload.text)).toContain("Asset: SOL");
+    expect(pickerRows(resent[0]!)[1]!.map((b) => b.text)).toEqual([
+      "⇄ Switch to USDC",
+    ]);
+  });
+});
+
+describe("TG ticket cancel — same-user, single ack, no nonce", () => {
+  test("picker cancel deletes the ephemeral, acknowledges once, removes the ticket", async () => {
+    const { db } = makeWalletDb(walletUserRow());
+    const harness = makeHarness({ db, loadMarketByCode: async () => marketLookup() });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tktcancel:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    expect(
+      harness.calls.filter((c) => c.method === "deleteEphemeralMessage").length,
+    ).toBe(1);
+    const acks = harness.calls.filter((c) => c.method === "answerCallbackQuery");
+    expect(acks.length).toBe(1);
+    expect(String((acks[0]!.payload as { text?: unknown }).text)).toBe(
+      "Cancelled",
+    );
+
+    // Ticket removed: a subsequent toggle alerts "expired".
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tktasset:WGN-AB12:y", -1_000, 700, true),
+    );
+    const alert = harness.calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String((c.payload as { text?: unknown }).text))
+      .join("|");
+    expect(alert).toMatch(/expired|Tap the card again/i);
+  });
+
+  test("custom-screen cancel deletes the ephemeral and acknowledges once", async () => {
+    const { db } = makeWalletDb(walletUserRow());
+    const harness = makeHarness({ db, loadMarketByCode: async () => marketLookup() });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tkt:WGN-AB12:y", -1_000, 700, true),
+    );
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tktcancel:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    expect(
+      harness.calls.filter((c) => c.method === "deleteEphemeralMessage").length,
+    ).toBe(1);
+    const acks = harness.calls.filter((c) => c.method === "answerCallbackQuery");
+    expect(acks.length).toBe(1);
+    expect(String((acks[0]!.payload as { text?: unknown }).text)).toBe(
+      "Cancelled",
+    );
+  });
+
+  test("foreign-user cancel is rejected with an alert and no deletion", async () => {
+    const { db } = makeWalletDb(walletUserRow());
+    const harness = makeHarness({ db, loadMarketByCode: async () => marketLookup() });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+    harness.calls.length = 0;
+    const upd = callbackUpdate("x:tktcancel:WGN-AB12:y", -1_000, 999, true) as {
+      callback_query: { message: Record<string, unknown> };
+    };
+    upd.callback_query.message.receiver_user = { id: 700 };
+    await harness.bot.handleUpdate(upd);
+
+    expect(
+      harness.calls.filter((c) => c.method === "deleteEphemeralMessage").length,
+    ).toBe(0);
+    const alert = harness.calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String((c.payload as { text?: unknown }).text))
+      .join("|");
+    expect(alert).toMatch(/another user/i);
   });
 });

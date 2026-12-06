@@ -189,3 +189,10 @@ Phase 3 Stage A delivered and independently verified the full offline/`$0`-spend
   `cd /home/xion/wagenn && DEV_SAFETY_CAPS=false LIVE_TRADING_ENABLED=false AUTHORITY_OPS_ENABLED=false PYTH_RESOLVER_ENABLED=false bun run src/index.ts`
   (`.env` supplies bot tokens/mode; Ctrl-C exits cleanly.)
 - **Residuals:** boot-registration provenance inferred (live set exact, no pre/post command-ID diff); preview guarantee is code/unit-tier; live user interactions (button taps/commands) not exercised; `executeWithdrawal` dep is inert but must inherit the live gate if wired later.
+
+### 8.7 Live-Testing UI/UX Fix Pass (2026-12-06) — `PASS` at `$0`
+- **Telegram:** 3-row stake picker (≤2 active-asset presets / full-width `⇄ Switch to USDC|SOL` / `✏️ Custom` + `❌ Cancel`), per-ticket asset state + in-place toggle, and a working nonce-free cancel on both picker and custom screen (same-user check → delete ephemeral → single "Cancelled"; x-branch double-ack removed).
+- **Discord:** stake-picker `d:ticket:cancel` now handled; both stake-picker and quote cancellation release state and collapse in place (`❌ Wager cancelled.`, empty embeds/components) — eliminates the "This message has been deleted" tombstone.
+- **Telegram header:** `⚡ <code>CODE</code>` first line; Discord embed body unchanged.
+- **Verification:** `bun run typecheck` exit `0`; `bun test` **565 pass / 0 fail** (2,620 expects, 15 files); `verify-phase3 --stage-a` **22/22**; zero drift; scans clean.
+- **Residuals:** unit/fake-tier only; live `editEphemeralMessageText` and foreign-`receiver_user` guard not live-verified; `d:ticket:cancel` is stateless by design.

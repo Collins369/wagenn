@@ -1041,6 +1041,8 @@ export function createTelegramBot(
     readonly ephemeralMessageId: number;
     readonly shortCode: string;
     readonly side: "YES" | "NO";
+    /** Per-ticket active quote asset (never writes users.default_asset). */
+    readonly asset: "USDC" | "SOL";
     readonly expiresAtMs: number;
   }
   const TICKET_EPHEMERAL_TTL_MS = 300_000;
@@ -1082,6 +1084,23 @@ export function createTelegramBot(
     if (!entry) return null;
     ticketEphemerals.delete(key);
     if (now() >= entry.expiresAtMs) return null;
+    return entry;
+  }
+
+  /** Non-destructive lookup (used by the asset toggle so it keeps the entry). */
+  function peekTicket(
+    userId: number,
+    chatId: number | string,
+    code: string,
+    side: string,
+  ): TicketEphemeralEntry | null {
+    const key = ticketKey(userId, chatId, code, side);
+    const entry = ticketEphemerals.get(key);
+    if (!entry) return null;
+    if (now() >= entry.expiresAtMs) {
+      ticketEphemerals.delete(key);
+      return null;
+    }
     return entry;
   }
 
@@ -2214,14 +2233,28 @@ export function createTelegramBot(
     // Wallet lifecycle callbacks use the dedicated `x:` namespace (never
     // `w:DELETE`, which the card codec must keep rejecting).
     if (typeof raw === "string" && raw.startsWith("x:")) {
+      // Ticket cancel owns its acknowledgement (never double-answered).
+      if (/^x:tktcancel(?::[^:]+:[yn])?$/.test(raw)) {
+        await handleTicketCancel(ctx);
+        return;
+      }
       await answerQuiet(ctx);
-      if (raw === "x:tktcancel") {
-        await showAlert(ctx, "Cancelled.");
+      const tktAsset = /^x:tktasset:([^:]+):([yn])$/.exec(raw);
+      if (tktAsset) {
+        await handleTicketAssetToggle(
+          ctx,
+          tktAsset[1] ?? "",
+          tktAsset[2] === "y" ? "YES" : "NO",
+        );
         return;
       }
       const tkt = /^x:tkt:([^:]+):([yn])$/.exec(raw);
       if (tkt) {
-        await handleTicketCustom(ctx, tkt[1] ?? "", tkt[2] === "y" ? "YES" : "NO");
+        await handleTicketCustom(
+          ctx,
+          tkt[1] ?? "",
+          tkt[2] === "y" ? "YES" : "NO",
+        );
         return;
       }
       const tktBack = /^x:tktback:([^:]+):([yn])$/.exec(raw);
@@ -2739,7 +2772,12 @@ export function createTelegramBot(
     ctx: Context,
     shortCode: string,
     side: "YES" | "NO",
-  ): Promise<{ text: string; rows: CardButton[][] } | null> {
+    activeAsset?: "USDC" | "SOL",
+  ): Promise<{
+    text: string;
+    rows: CardButton[][];
+    asset: "USDC" | "SOL";
+  } | null> {
     const from = ctx.from;
     const market = await loadMarket(shortCode);
     if (!from || !market) return null;
@@ -2751,7 +2789,7 @@ export function createTelegramBot(
       return null;
     }
     const user = await loadUser(BigInt(from.id));
-    const asset = resolveUserAsset(user);
+    const asset = activeAsset ?? resolveUserAsset(user);
     const solUsdE6 = asset === "SOL" ? await resolveSolUsdE6() : null;
 
     let balanceLine = "";
@@ -2774,43 +2812,58 @@ export function createTelegramBot(
             (p) => ({ amountRaw: p.amountUsdcE6, label: p.label }),
           );
 
+    const sideChar = side === "YES" ? "y" : "n";
     const rows: CardButton[][] = [];
-    for (let i = 0; i < presets.length; i += 2) {
-      rows.push(
-        presets.slice(i, i + 2).map((preset) => ({
-          text: preset.label,
-          callbackData:
-            asset === "SOL"
-              ? encodeCallbackData({
-                  type: "bet",
-                  shortCode,
-                  side,
-                  asset: "SOL",
-                  amountLamports: preset.amountRaw,
-                })
-              : encodeCallbackData({
-                  type: "bet",
-                  shortCode,
-                  side,
-                  asset: "USDC",
-                  amountUsdcE6: preset.amountRaw,
-                }),
-        })),
-      );
-    }
+
+    // Row 1: up to two presets for the ACTIVE asset.
+    const presetRow = presets.slice(0, 2).map((preset) => ({
+      text: preset.label,
+      callbackData:
+        asset === "SOL"
+          ? encodeCallbackData({
+              type: "bet",
+              shortCode,
+              side,
+              asset: "SOL",
+              amountLamports: preset.amountRaw,
+            })
+          : encodeCallbackData({
+              type: "bet",
+              shortCode,
+              side,
+              asset: "USDC",
+              amountUsdcE6: preset.amountRaw,
+            }),
+    }));
+    if (presetRow.length > 0) rows.push(presetRow);
+
+    // Row 2: single full-width asset toggle for THIS ticket only.
+    rows.push([
+      {
+        text: asset === "SOL" ? "⇄ Switch to USDC" : "⇄ Switch to SOL",
+        style: "primary",
+        callbackData: `x:tktasset:${shortCode}:${sideChar}`,
+      },
+    ]);
+
+    // Row 3: custom amount + cancel.
     rows.push([
       {
         text: "✏️ Custom",
         style: "primary",
-        callbackData: `x:tkt:${shortCode}:${side === "YES" ? "y" : "n"}`,
+        callbackData: `x:tkt:${shortCode}:${sideChar}`,
       },
-      { text: "❌ Cancel", style: "danger", callbackData: "x:tktcancel" },
+      {
+        text: "❌ Cancel",
+        style: "danger",
+        callbackData: `x:tktcancel:${shortCode}:${sideChar}`,
+      },
     ]);
 
     const text =
       `🎟 <b>Stake ticket</b>\n${escapeTelegramHtml(market.question)}\n` +
       `Side: <b>${side}</b> · Asset: ${asset}${balanceLine}\nPick an amount:`;
-    return { text, rows };
+    return { text, rows, asset };
   }
 
   /** Public-card `o:` ticket trigger → ephemeral stake picker. */
@@ -2836,6 +2889,7 @@ export function createTelegramBot(
         ephemeralMessageId: sent.ephemeralMessageId,
         shortCode: payload.shortCode,
         side: payload.side,
+        asset: view.asset,
         expiresAtMs: now() + TICKET_EPHEMERAL_TTL_MS,
       });
     }
@@ -2865,7 +2919,11 @@ export function createTelegramBot(
           text: "← Back",
           callbackData: `x:tktback:${shortCode}:${side === "YES" ? "y" : "n"}`,
         },
-        { text: "❌ Cancel", style: "danger", callbackData: "x:tktcancel" },
+        {
+          text: "❌ Cancel",
+          style: "danger",
+          callbackData: `x:tktcancel:${shortCode}:${side === "YES" ? "y" : "n"}`,
+        },
       ],
     ];
     const text =
@@ -2896,23 +2954,29 @@ export function createTelegramBot(
     const from = ctx.from;
     const chatId = ctx.chat?.id;
     if (!from || chatId == null) return;
-    const view = await buildTicketView(ctx, shortCode, side);
+    // Preserve the ticket's active asset when returning from the custom screen.
+    const existing = takeTicket(from.id, chatId, shortCode, side);
+    const view = await buildTicketView(
+      ctx,
+      shortCode,
+      side,
+      existing?.asset,
+    );
     if (!view) {
       await showAlert(ctx, "This market is no longer accepting wagers.");
       return;
     }
-    const ticket = takeTicket(from.id, chatId, shortCode, side);
     if (
-      ticket &&
+      existing &&
       (await editEphemeralInPlace(
-        ticket.chatId,
-        ticket.receiverUserId,
-        ticket.ephemeralMessageId,
+        existing.chatId,
+        existing.receiverUserId,
+        existing.ephemeralMessageId,
         view.text,
         view.rows,
       ))
     ) {
-      rememberTicket(ticket);
+      rememberTicket({ ...existing, asset: view.asset });
       return;
     }
     const sent = await sendEphemeral(ctx, view.text, view.rows);
@@ -2923,9 +2987,122 @@ export function createTelegramBot(
         ephemeralMessageId: sent.ephemeralMessageId,
         shortCode,
         side,
+        asset: view.asset,
         expiresAtMs: now() + TICKET_EPHEMERAL_TTL_MS,
       });
     }
+  }
+
+  /** `⇄ Switch to …` → flip THIS ticket's asset; edit the picker in place. */
+  async function handleTicketAssetToggle(
+    ctx: Context,
+    shortCode: string,
+    side: "YES" | "NO",
+  ): Promise<void> {
+    const from = ctx.from;
+    const chatId = ctx.chat?.id;
+    if (!from || chatId == null) return;
+    const entry = peekTicket(from.id, chatId, shortCode, side);
+    if (!entry) {
+      await showAlert(ctx, "This ticket expired. Tap the card again.");
+      return;
+    }
+    if (entry.receiverUserId !== from.id) {
+      await showAlert(ctx, "This ticket belongs to another user.");
+      return;
+    }
+    const nextAsset: "USDC" | "SOL" = entry.asset === "USDC" ? "SOL" : "USDC";
+    const view = await buildTicketView(ctx, shortCode, side, nextAsset);
+    if (!view) {
+      await showAlert(ctx, "This market is no longer accepting wagers.");
+      return;
+    }
+    const edited = await editEphemeralInPlace(
+      entry.chatId,
+      entry.receiverUserId,
+      entry.ephemeralMessageId,
+      view.text,
+      view.rows,
+    );
+    if (edited) {
+      // Non-destructive: keep the entry, update only the active asset.
+      rememberTicket({ ...entry, asset: view.asset });
+      return;
+    }
+    // Fallback: delete the old ephemeral and resend, re-remembering meta.
+    await deleteEphemeral(ctx, {
+      chatId: entry.chatId,
+      receiverUserId: entry.receiverUserId,
+      ephemeralMessageId: entry.ephemeralMessageId,
+    });
+    const sent = await sendEphemeral(ctx, view.text, view.rows);
+    if (sent?.ephemeralMessageId != null) {
+      rememberTicket({
+        ...entry,
+        ephemeralMessageId: sent.ephemeralMessageId,
+        asset: view.asset,
+        expiresAtMs: now() + TICKET_EPHEMERAL_TTL_MS,
+      });
+    }
+  }
+
+  /**
+   * `❌ Cancel` (picker + custom screen): same-user check, delete the ephemeral,
+   * then a SINGLE acknowledgement. No confirm nonce / quote state is involved.
+   */
+  async function handleTicketCancel(ctx: Context): Promise<void> {
+    const from = ctx.from;
+    if (!from) return;
+    const data = ctx.callbackQuery?.data ?? "";
+    const match = /^x:tktcancel(?::([^:]+):([yn]))?$/.exec(data);
+    const code = match?.[1];
+    const side =
+      match?.[2] === "y" ? "YES" : match?.[2] === "n" ? "NO" : undefined;
+    const chatId = ctx.chat?.id;
+    const entry =
+      code && side && chatId != null
+        ? peekTicket(from.id, chatId, code, side)
+        : null;
+    const receiver = (
+      ctx.msg as { receiver_user?: { id?: number } } | undefined
+    )?.receiver_user?.id;
+    const owner = entry?.receiverUserId ?? receiver;
+    if (owner != null && owner !== from.id) {
+      // Reject foreign taps with a clean alert and NO deletion.
+      await showAlert(ctx, "This ticket belongs to another user.");
+      return;
+    }
+    // Immediately delete the ephemeral (context alias first, stored meta next).
+    let deleted = false;
+    const alias = (
+      ctx as unknown as { deleteEphemeralMessage?: () => Promise<unknown> }
+    ).deleteEphemeralMessage;
+    if (typeof alias === "function") {
+      try {
+        await alias.call(ctx);
+        deleted = true;
+      } catch {
+        deleted = false;
+      }
+    }
+    if (!deleted && entry) {
+      try {
+        await ctx.api.deleteEphemeralMessage(
+          entry.chatId,
+          entry.receiverUserId,
+          entry.ephemeralMessageId,
+        );
+      } catch {
+        // Ephemeral also expires server-side.
+      }
+    }
+    if (code && side && chatId != null) {
+      takeTicket(from.id, chatId, code, side);
+    }
+    // Single acknowledgement (this branch was not pre-answered).
+    await ctx
+      .answerCallbackQuery({ text: "Cancelled" })
+      .catch(() => undefined);
   }
 
   async function handleHelpCommand(ctx: Context): Promise<void> {

@@ -382,3 +382,11 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - **Verification:** `typecheck` 0; `bun test` **556/556**; verifier **22/22**; zero drift on schema/`package.json`/`cardBroadcaster`.
 - **Tmux `$0`:** `cd /home/xion/wagenn && LIVE_TRADING_ENABLED=false AUTHORITY_OPS_ENABLED=false PYTH_RESOLVER_ENABLED=false bun run src/index.ts` (optional preview: add `DEV_SAFETY_CAPS=false`).
 - **Residual:** registration provenance inferred; preview is code-tier; live interactions not exercised; withdrawal dep inert but must inherit the live gate if wired later.
+
+### 8. Live-Testing UI/UX Fixes (2026-12-06)
+- **Telegram stake picker:** exact 3 rows — Row 1 ≤2 presets for the per-ticket active asset, Row 2 full-width `⇄ Switch to USDC/SOL` (`x:tktasset:<CODE>:<y|n>`), Row 3 `✏️ Custom` + `❌ Cancel`. Per-ticket `asset` on `TicketEphemeralEntry`; `peekTicket`; toggle recomputes presets and edits in place (`editEphemeralMessageText`, delete+resend fallback); no `users.default_asset` write.
+- **Telegram cancel:** picker **and** custom-screen cancel now do a same-user check → `deleteEphemeralMessage` → single `answerCallbackQuery("Cancelled")`; no `ConfirmNonceStore` nonce; x-branch restructured to avoid double-ack.
+- **Discord cancel:** `d:ticket:cancel` handled before codec decode; stake-picker and quote `k:<nonce>` cancels release nonce and collapse in place via `interaction.update({ content:"❌ Wager cancelled.", embeds:[], components:[] })` (`editReply` fallback) — no `deleteReply()` tombstone.
+- **Telegram header parity:** `renderMarketBody` first line is `⚡ <code>CODE</code>`; Discord embed body unchanged (title `⚡ CODE`).
+- **Verification:** `typecheck` 0; `bun test` **565 pass / 0 fail** (2,620 expects); verifier **22/22**; zero drift on schema/`package.json`/`cardBroadcaster`; scans clean.
+- **Residual:** unit/fake-tier only; live Telegram `editEphemeralMessageText` and foreign-`receiver_user` guard paths not live-verified; `d:ticket:cancel` is stateless by design.

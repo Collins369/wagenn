@@ -207,6 +207,8 @@ interface FakeInteraction {
   showModal(modal: unknown): Promise<unknown>;
   followUpCalls: Array<Record<string, unknown> | undefined>;
   followUp(opts?: Record<string, unknown>): Promise<unknown>;
+  updateCalls: Array<Record<string, unknown> | undefined>;
+  update(opts?: Record<string, unknown>): Promise<unknown>;
   [key: string]: unknown;
 }
 
@@ -219,6 +221,7 @@ function makeInteraction(
   const editReplyCalls: Array<Record<string, unknown> | undefined> = [];
   const showModalCalls: unknown[] = [];
   const followUpCalls: Array<Record<string, unknown> | undefined> = [];
+  const updateCalls: Array<Record<string, unknown> | undefined> = [];
   let deleteReplyCount = 0;
 
   const interaction: FakeInteraction = {
@@ -231,6 +234,7 @@ function makeInteraction(
     editReplyCalls,
     showModalCalls,
     followUpCalls,
+    updateCalls,
     get deleteReplyCount() {
       return deleteReplyCount;
     },
@@ -267,6 +271,12 @@ function makeInteraction(
       events.push("followUp");
       followUpCalls.push(opts);
       this.replied = true;
+      return {};
+    },
+    async update(opts?: Record<string, unknown>) {
+      events.push("update");
+      updateCalls.push(opts);
+      this.deferred = true;
       return {};
     },
   };
@@ -681,7 +691,7 @@ describe("Discord ephemeral live-quote confirmation", () => {
     );
   });
 
-  test("cancel deletes the ephemeral reply and releases the nonce", async () => {
+  test("cancel collapses the quote in place (update), releases the nonce, no deleteReply", async () => {
     const bot = makeBot();
     const handle = createDiscordBot(withRecording(bot));
     const bet = makeInteraction({ customId: betCustomId() });
@@ -691,7 +701,16 @@ describe("Discord ephemeral live-quote confirmation", () => {
 
     const cancel = makeInteraction({ customId: `k:${nonce}` });
     await handle.handlers.handleButton(cancel as never);
-    expect(cancel.deleteReplyCount).toBe(1);
+    // No tombstone: in-place collapse, no deleteReply, no defer-before-update.
+    expect(cancel.deleteReplyCount).toBe(0);
+    expect(cancel.updateCalls.length).toBe(1);
+    expect(cancel.updateCalls[0]).toEqual({
+      content: "❌ Wager cancelled.",
+      embeds: [],
+      components: [],
+    });
+    expect(cancel.deferCalls).toEqual([]);
+    expect(cancel.events[0]).toBe("update");
     expect(bot.nonceStore.peek(nonce)).toBeNull();
   });
 });
@@ -1207,5 +1226,26 @@ describe("stale c:<CODE> Co-Host callback fails closed (Discord)", () => {
     expect(String(interaction.replyCalls.at(-1)?.content ?? "")).toContain(
       "Use /join WGN-TEST cohost",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Discord stake-picker cancel (d:ticket:cancel)
+// ---------------------------------------------------------------------------
+
+describe("Discord stake-picker cancel (d:ticket:cancel)", () => {
+  test("collapses in place via update, no deleteReply, no defer", async () => {
+    const bot = makeBot();
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({ customId: "d:ticket:cancel" });
+    await handle.handlers.handleButton(interaction as never);
+    expect(interaction.updateCalls.length).toBe(1);
+    expect(interaction.updateCalls[0]).toEqual({
+      content: "❌ Wager cancelled.",
+      embeds: [],
+      components: [],
+    });
+    expect(interaction.deleteReplyCount).toBe(0);
+    expect(interaction.deferCalls).toEqual([]);
   });
 });

@@ -2108,8 +2108,19 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       }
       case "cancel": {
         if (payload.nonce) nonceStore.release(payload.nonce);
-        if (interaction.deleteReply) {
-          await interaction.deleteReply().catch(() => undefined);
+        // No tombstone: collapse the quote message in place instead of deleting.
+        const collapse = {
+          content: "❌ Wager cancelled.",
+          embeds: [],
+          components: [],
+        };
+        if (
+          !ephemeralDeferred(interaction) &&
+          typeof interaction.update === "function"
+        ) {
+          await interaction.update(collapse);
+        } else {
+          await interaction.editReply(collapse);
         }
         return;
       }
@@ -2305,6 +2316,23 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       const customId = interaction.customId;
       if (customId.startsWith("d:wallet:")) {
         await handleWalletButton(interaction);
+        return;
+      }
+      if (customId === "d:ticket:cancel") {
+        // Stake-picker cancel: collapse in place, never tombstone/defer.
+        const collapse = {
+          content: "❌ Wager cancelled.",
+          embeds: [],
+          components: [],
+        };
+        if (
+          !ephemeralDeferred(interaction) &&
+          typeof interaction.update === "function"
+        ) {
+          await interaction.update(collapse);
+        } else {
+          await interaction.editReply(collapse);
+        }
         return;
       }
       const decoded = decodeCallbackData(customId);

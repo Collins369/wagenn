@@ -418,6 +418,8 @@ function renderMarketBody(model: MarketCardModel): string {
   const hot = isHotMarket(model) ? " 🔥 HOT" : "";
   const terminal = isTerminalStatus(model.status);
   return [
+    // Telegram card header carries the share code (Discord's embed title does).
+    `⚡ <code>${escapeHtml(model.shortCode)}</code>`,
     "Powered by Wagenn Markets",
     `Creator: ${escapeHtml(creator)}`,
     `Co-host: ${escapeHtml(cohost)}`,
