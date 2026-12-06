@@ -1,4 +1,4 @@
-# WAGENN — Complete Product & Technical Architecture Blueprint (v2.2 — Mainnet-First, Locked)
+# WAGENN — Complete Product & Technical Architecture Blueprint (v2.3 — Mainnet-First, Locked + Phase 6 X Distribution Spec)
 
 **Project:** Wagenn  
 **Target Event:** Solana Perps & Prediction Markets Hackathon (`hackathons.solana.com/hackathons/perps-and-prediction-markets`)  
@@ -368,7 +368,100 @@ All monetary columns strictly use integer minor units (`bigint` `usdc_e6` = 6 de
 
 ---
 
-## 9. Post-Hackathon Expansion Roadmap
+### Phase 6 — X (`@wagenn`) Public Distribution, Origination & Settlement Layer (Post-Hackathon · Does Not Block Dec 8 Gate 5)
+> **Scope Boundary:** Phase 6 executes **post-hackathon** and introduces the first additive `src/db/schema.ts` migration after Gate 5. Phases 0–5 remain strictly locked with zero schema drift for the Tuesday, Dec 8 submission.
+
+- **Deliverables (3 Incremental Sub-Stages):**
+  1. **Stage 6A (V1 — OAuth Identity, Origination & Scoreboards):**
+     - Add `[ 🐦 Share to X ]` Web Intent buttons (`x.com/intent/tweet`) to Telegram & Discord cards (`$0.00` X API cost).
+     - DM-initiated OAuth 2.0 PKCE (`users.read` once) via Hono (`/auth/x/start`, `/auth/x/callback`) binding immutable numeric `x_user_id` + `x_handle` to existing funded TG/Discord wallets.
+     - `src/bots/x.ts` Owned-Read mention poller (`GET /2/users/:bot_id/mentions` + `since_id`), `@wagenn wager ...` and `@wagenn join <code> ...` commands, dynamic PNG card renderer (`src/web/cardImage.ts`), URL-free summoned replies (`$0.010`), DM-2FA `SOCIAL` resolution, and automated `PRICE_PYTH` PNG settlement scoreboards (`$0.015`).
+  2. **Stage 6B (V2 — Public KOL Flex Bets):**
+     - Enable `@wagenn yes|no <amount> <code>` for linked users with **Two-Tier Receipt Routing** (`$1.00–$9.99` -> TG/Discord DM receipt only at `$0.001` X cost; `$10.00+` -> DM receipt + 1 URL-free public summoned reply at `$0.011` X cost), separate `x_max_tx_usdc_e6` cap, and `≤ 5%` price-impact abort.
+  3. **Stage 6C (V3 — Open CT Funnel via Solana Actions / Blinks):**
+     - Serve `GET/POST /api/actions/market/:code` + `/actions.json` from Hono backed by `poolCache` (`< 0.2 ms`) so unregistered X users trade directly via Phantom/Backpack (user-paid SOL gas, `$0.00` X API cost) into the exact same canonical PREDICT `market_pda` following Dialect Registry verification.
+- **Gate 6:** End-to-end verified OAuth `x_user_id` binding from TG/Discord DM, zero-URL audit across all `@wagenn` replies (`0` `$0.200` link-tax calls), silent drop of unlinked mentions, DM-2FA `SOCIAL` resolution check, live X -> TG -> Discord sync on one canonical `market_pda`, and automated Pyth PNG scoreboard reply on settlement.
+
+---
+
+## 9. Phase 6 Specification: X (`@wagenn`) Public Distribution & Cost-Optimized Execution
+
+### 9.1 Operating Model: "TG & Discord = Vault, X = Public Stage"
+X operates with a distinct surface area from Telegram and Discord—it does **not** replicate a chat-native trading terminal or wallet custody flow:
+- **TG & Discord Remain the Exclusive Registration & Custody Layer:** All wallet generation, private key import/export, AES-256-GCM encryption, deposit funding, spend-cap management, early cash-outs, and high-frequency ephemeral micro-betting stay strictly inside Telegram and Discord. Zero private keys or wallet setup flows ever touch X.
+- **X (`@wagenn`) Serves as Public Origination, Social Proof & Receipts:** Already-funded TG/Discord users link their X account once and tag `@wagenn` directly inside Crypto Twitter debates to spin up canonical markets, drop Co-Host fades, place public conviction stakes, and trigger automated settlement scoreboards.
+- **Cross-Platform Liquidity Spillover:** Every market originated on X mints a canonical PREDICT `market_pda` and `WGN-XXXX` short code. Private Telegram alpha groups and Discord servers immediately pull that exact pool into their chats via `/join <code>`, uniting X's viral top-of-funnel distribution with TG/Discord's deep, high-frequency liquidity—never fragmenting pools across venues.
+
+### 9.2 Feature Architecture & Cost-Cut Engineering (Official 2026 X API Pay-Per-Use)
+X's 2026 pay-per-use API rate card introduces three major pricing cliffs: a **`$0.200` penalty on any post containing a URL** (vs. `$0.010` for a URL-free summoned reply), a **`$0.010` charge per User object read**, and **`$0.001` Owned Reads** (5x cheaper than search/webhook reads). Every X adapter module is engineered explicitly around these cliffs:
+
+1. **Identity Binding (`X ↔ TG/Discord Wallet`):**
+   - *Function:* Cryptographically links a user's X identity to their funded Wagenn Postgres record without trusting spoofable `@handle` inputs.
+   - *Cost Cut:* Trigger **OAuth 2.0 PKCE** (`users.read` scope only) from a `[ Link X Account ]` button in TG/Discord DM pointing to Hono (`/auth/x/start`). Call `GET /2/users/me` **once** on link (**`$0.010` lifetime cost per user**) and cache immutable `x_user_id` + `x_handle` in `users`. On all future mentions, read only `author_id` from the tweet payload and resolve user metadata locally from Postgres at **`$0.00`**.
+2. **Mention Listener (Command Ingestion):**
+   - *Function:* Detects `@wagenn` command tags (`wager`, `join`, `yes/no`, `resolve`) and routes valid commands to the execution core.
+   - *Cost Cut:* Register the `@wagenn` bot account as the **owner of the X Developer App** and poll `GET /2/users/:bot_id/mentions` with `since_id` every 5–10s (ceiling: 450 requests / 15 min). Because this qualifies as an **Owned Read**, empty polls cost **`$0.000`** and each incoming mention costs **`$0.001`**. Never request `expansions=author_id` or `user.fields` (avoids `$0.010`/mention). **Silently drop unlinked `author_id`s** with zero write calls. Fetch parent tweets (`GET /2/tweets/:parent_id`, `$0.005`) lazily **only** when the tag omits inline terms (e.g., `@wagenn wager this $25`).
+3. **Market Creation & Co-Host Syndication (`@wagenn wager` / `@wagenn join`):**
+   - *Function:* Lets linked KOLs and traders launch canonical `PRICE_PYTH` or `SOCIAL` markets—or inject Co-Host LP tranches + Conviction Fades—directly inside X arguments, earning the standard `0.30%` LP + `0.30%` Creator/Admin fee waterfall.
+   - *Cost Cut:* **Zero URLs in any bot reply (20x savings).** Reply directly (`in_reply_to_tweet_id`) as a **summoned plain reply (`$0.010`)** with a dynamically rendered PNG market card (odds bar, pool depth, expiry, bold `WGN-XXXX` code) and omit the optional `$0.005` Media Metadata alt-text call. Keep Telegram/Discord onboarding deep links pinned permanently in `@wagenn`'s bio/pinned post (`$0.00` recurring). Add a `[ 🐦 Share to X ]` Web Intent button (`https://x.com/intent/tweet?text=...&url=...`) inside TG/Discord so *users* share clickable links from their own X client at **`$0.00` API cost** to Wagenn.
+4. **Public Tag-to-Bet & Two-Tier Receipt Routing (`@wagenn yes|no <amount> <code>`):**
+   - *Function:* Allows linked users to publicly back their take mid-thread as verifiable on-chain social proof against the unified PREDICT pool.
+   - *Cost Cut (Two-Tier Routing):*
+     - **Tier 1 — Small X Bets (`$1.00–$9.99`):** Execute on-chain and deliver the full receipt (clickable Solscan link + Cash Out button) **exclusively to the user's TG/Discord DM (`$0.00` X write cost)**. Total X cost = **`$0.001`** (cash-flow positive even on `$1.00` wagers earning `$0.004` at Wagenn's `0.40%` treasury cut).
+     - **Tier 2 — Public Flex Bets (`$10.00+`):** Deliver the full DM receipt **and** post one URL-free summoned reply (`$0.010`) confirming the stake on X (`✅ @user backed YES $25 @ 62¢ · Code: WGN-84K2`). Total X cost = **`$0.011`** vs. **`≥ $0.040`** in Wagenn treasury revenue.
+     - Never embed Solscan or web URLs in X replies; all clickable links live in the free TG/Discord DM receipt.
+5. **Event-Snapshot Card Discipline & Optional Solana Actions / Blinks (V3):**
+   - *Function:* Prevents hitting X's 5-edit / 30-minute edit ceiling while exposing live odds to unregistered Crypto Twitter users.
+   - *Cost Cut:* `cardBroadcaster.ts` skips the `5s / 20s / 60s` live edit loop for `platform === 'X'` (`$0.00`); X threads use **event snapshots only** (launch card, major Co-Host fade, final settlement). In Stage 6C, Hono serves `GET/POST /api/actions/market/:code` backed by `poolCache` (`< 0.2 ms`) so unregistered CT users view fresh odds on demand and sign trades directly via Phantom/Backpack (user-paid SOL gas, `$0.00` X API cost) once Dialect Registry verification is approved.
+6. **Resolution & Automated "Receipts" Scoreboard:**
+   - *Function:* Settles markets cleanly and drops a high-virality proof-of-payout scoreboard directly under the original debate.
+   - *Cost Cut:* For `PRICE_PYTH`, `pythResolver.ts` settles on-chain automatically and posts **one URL-free plain reply (`$0.015`)** with a rendered PNG scoreboard (winning side, exact Pyth expiry price, pool payout, plain-text tx signature). For `SOCIAL` markets, `@wagenn resolve <code> YES|NO` ingests the mention (`$0.001`) and pushes a **free 2FA confirmation button (`[ ✅ Confirm Resolve YES ]`) to the badged resolver's TG/Discord DM (`$0.00`)**—never using X DMs (`$0.025` round-trip) and never signing from an unconfirmed tweet.
+
+### 9.3 Official X API vs. Third-Party Services Policy
+- **Launch 100% on Official X API:** Official OAuth 2.0 PKCE, Owned-Read mentions (`$0.001`), and official write endpoints (`$0.010` / `$0.015`) carry zero monthly minimums, stay cash-flow positive at low volume, and eliminate account-ban risk.
+- **Never Use Third-Party Write / Cookie Automation:** Third-party write relays script X's private endpoints using the bot's login session/cookies, violating X's Terms and risking permanent suspension of `@wagenn`. All OAuth and writes remain **100% Official X API permanently**.
+- **Conditional Hybrid Reader (Future High-Volume Only):** Third-party read-only APIs (e.g., `TwitterAPI.io` / `TwexAPI` at `~$0.00005–$0.00015`/tweet vs. `$0.005` official) are deferred strictly until Wagenn adds high-volume *external* non-owned reading (e.g., scanning 50,000+ CT tweets/month for trending market discovery or pulling bulk KOL follower counts).
+
+### 9.4 X-Specific Security, Anti-Exploit & Platform Guardrails
+1. **Immutable `x_user_id` Binding Only:** Never authorize wallet debits from plain `@handle` matching; always verify against OAuth-bound numeric `x_user_id`.
+2. **Deterministic Parser & Prompt-Injection Immunity:** Parse X mentions strictly with a deterministic command grammar—never pass tweet text into an LLM agent with signing authority, and block known automated/bot `author_id`s (mitigating tweet-triggered drain vectors such as the May 2026 Grok-Bankrbot prompt-injection exploit).
+3. **Separate X Spend Cap & Tight Slippage Abort:** Enforce an independent per-trade `x_max_tx_usdc_e6` ceiling (lower than or equal to `max_tx_usdc_e6`) and hard-abort autonomous X bets if live price impact exceeds **`5%`** (sending a TG/Discord DM prompt to confirm manually if the user still wants the fill).
+4. **Mandatory DM 2FA for `SOCIAL` Resolution:** Public X accounts face elevated SIM-swap and session-hijack risk; `SOCIAL` resolutions initiated on X MUST require a 1-tap confirmation inside the resolver's Telegram or Discord DM before `authoritySigner.ts` signs.
+5. **Summoned-Reply Compliance & Spend Ceiling:** Apply X's Automated Account label to `@wagenn`, reply strictly when explicitly `@mentioned` (except 1 automated settlement scoreboard on a bot-created thread), never reply more than once per user mention, and enforce a hard monthly billing cap inside the X Developer Console.
+
+### 9.5 Additive Codebase & Schema Delta (Post-Hackathon Migration)
+- **`src/db/schema.ts` (Additive Migration Only — Zero Breaking Changes):**
+  - `users`: add nullable unique `x_user_id` (`text`), `x_handle` (`text`), and `x_max_tx_usdc_e6` (`bigint`, default `25_000_000n`).
+  - `group_syndications`: reuse existing `unique(market_pda, platform, chat_id)` with `platform = 'X'`, `chat_id = root_tweet_id`, and `admin_user_id = linked_creator_or_kol_id` to preserve exact `0.30%` Creator/Admin attribution.
+- **New & Extended Modules:**
+  - `src/bots/x.ts` — Official Owned-Read mention poller (`since_id`), deterministic parser, two-tier receipt router, URL-free reply & scoreboard poster, and DM-2FA bridge.
+  - `src/web/xAuth.ts` — OAuth 2.0 PKCE routes (`/auth/x/start`, `/auth/x/callback`) mounted on Hono (`src/web/server.ts`).
+  - `src/web/cardImage.ts` — Server-side PNG renderer for market launch cards and final settlement scoreboards.
+  - `src/web/blinks.ts` *(Stage 6C)* — `/actions.json` + `GET/POST /api/actions/market/:code` Solana Actions endpoints (user as `feePayer`, never relayer-sponsored).
+  - `src/workers/cardBroadcaster.ts` — Guard to skip `5s / 20s / 60s` edit cadence for `platform === 'X'` and emit milestone snapshots only.
+
+### 9.6 Cost-Optimized Unit Economics & Monthly Projections (Official 2026 Pay-Per-Use)
+
+| X Action | Naive API Cost | Optimized Cost | Break-Even Volume (`0.40%` Wagenn Cut) | Cost-Saving Lever Applied |
+|---|---:|---:|---:|---|
+| **Link X Account (1x)** | `$0.010` | **`$0.010`** | `$2.50` lifetime | OAuth `users/me` once; cache `x_user_id` in Postgres. |
+| **Empty Mention Poll** | `$0.005+` | **`$0.000`** | `$0.00` | Owned Read `GET /users/:id/mentions` with `since_id`. |
+| **Spam / Unlinked Tag** | `$0.215` | **`$0.001`** | — | Drop unknown `author_id`s silently; zero writes. |
+| **Create Market / Co-Host** | `$0.215` | **`$0.011`** | `$2.75` pool vol | `$0.001` Owned Read + `$0.010` URL-free summoned reply + PNG. |
+| **Small Bet (`$1–$9.99`)** | `$0.215` | **`$0.001`** | **`$0.25`** | Execute + send receipt to TG/Discord DM only (`$0` write). |
+| **Public Flex Bet (`$10+`)** | `$0.215` | **`$0.011`** | **`$2.75`** | `$0.001` Owned Read + `$0.010` URL-free summoned reply. |
+| **TG/Discord → X Share** | `$0.200` | **`$0.000`** | `$0.00` | `x.com/intent/tweet` posted by user's client. |
+| **Final Scoreboard Reply** | `$0.200` | **`$0.015`** | `$3.75` pool vol | 1 URL-free plain reply + rendered PNG scoreboard. |
+
+| Monthly Traction Tier | Estimated Monthly Official X API Usage | Monthly X Bill | Min Volume to Cover Bill (`0.40%` Cut) |
+|---|---|---:|---:|
+| **Early Launch** | 50 OAuth links · 500 mentions · 200 replies · 50 scoreboards | **`$3.75 / mo`** | `$938` |
+| **Active Traction** | 500 OAuth links · 5,000 mentions · 1,500 replies · 200 scoreboards | **`$28.00 / mo`** | `$7,000` |
+| **Viral Month** | 2,000 OAuth links · 25,000 mentions · 6,000 replies · 500 scoreboards | **`$112.50 / mo`** | `$28,125` |
+
+---
+
+## 10. Further Post-Hackathon Expansion Roadmap
 1. **Multi-Chain USDC Rollout:** Extend Wagenn's chain-agnostic market registry to support **USDC on Base, Arbitrum, Ethereum, and BNB** via chain-specific execution adapters and CCTP routing.
 2. **Rust Hot-Path Execution Upgrade:** Swap the execution/indexer core to a `#![forbid(unsafe_code)]` Rust service using Yellowstone gRPC + low-latency QUIC transport if daily volume scales into institutional throughput.
 3. **Multi-Outcome Markets & Live Sports Feeds:** Enable PREDICT Market Types 03 & 05 (3–8 outcomes: Home / Draw / Away, tournament winners) with automated sports oracle resolvers.
