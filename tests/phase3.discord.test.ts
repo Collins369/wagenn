@@ -329,6 +329,9 @@ function makeBot(
       signature?: string | null;
       reason?: string;
     }>;
+    configOverrides?: Record<string, string | undefined>;
+    operatorUserIds?: string[];
+    createMarket?: DiscordBotDeps["createMarket"];
   } = {},
 ): BotDeps {
   const { logger, logs } = makeLogger();
@@ -339,13 +342,14 @@ function makeBot(
   const nonceStore = new ConfirmNonceStore({ now: () => 1_000 });
 
   const deps: DiscordBotDeps = {
-    config: config(),
+    config: loadConfig({ ...MINIMAL_ENV, ...(options.configOverrides ?? {}) }),
     db: (options.db ?? makeDb().db) as never,
     client: fakeClient() as never,
     logger,
     now: () => 1_000,
     nonceStore,
-    operatorUserIds: [],
+    operatorUserIds: options.operatorUserIds ?? [],
+    createMarket: options.createMarket,
     scheduleDelete: (fn, delayMs) => {
       scheduleDeletes.push({ fn, delayMs });
     },
@@ -1251,5 +1255,43 @@ describe("Discord stake-picker cancel (d:ticket:cancel)", () => {
     });
     expect(interaction.deleteReplyCount).toBe(0);
     expect(interaction.deferCalls).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /create dedup-existing messaging (F5)
+// ---------------------------------------------------------------------------
+
+describe("Discord /create — dedup-existing reply", () => {
+  const AUTHORITY_ENV = {
+    AUTHORITY_OPS_ENABLED: "true",
+    FEE_ROUTER_PRIVATE_KEY: "test-fee-router-secret",
+    FEE_ROUTER_PUBKEY: "test-fee-router-pubkey",
+  } as const;
+
+  test("an existing canonical market does not claim a new create", async () => {
+    const bot = makeBot({
+      configOverrides: { ...AUTHORITY_ENV },
+      operatorUserIds: ["111"],
+      createMarket: async () => ({
+        ok: true,
+        existing: true,
+        shortCode: "WGN-ABCD",
+      }),
+    });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "create",
+      options: makeOptions({
+        strings: { raw: "PRICE_PYTH SOL ABOVE 200 2026-12-20" },
+      }),
+    });
+
+    await handle.handlers.handleCommand(interaction as never);
+
+    const content = String(interaction.editReplyCalls.at(-1)!.content ?? "");
+    expect(content).toContain("WGN-ABCD");
+    expect(content).toContain("already exists");
+    expect(content).not.toBe("Market creation submitted.");
   });
 });

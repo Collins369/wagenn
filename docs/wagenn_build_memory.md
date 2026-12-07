@@ -493,3 +493,46 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - Discord blockquote blank line is `> \u200b` (zero-width space) so one continuous quote bar renders; no bare `>` line is emitted.
 - Tests: **663 pass / 0 fail** (4,122 expects, 19 files); verifier **22/22**; typecheck **0**; frozen files untouched; `.env` never read (`--no-env-file`).
 - Commit `fix(ui): hide Ends on terminal market cards`; local only, no push. Tests live in `tests/phase2.card.test.ts`.
+
+---
+
+## [2026-12-07] Phase 7 — Dynamic Pyth Hermes USD Feed Discovery & Real PRICE_PYTH Create Flow (`PARTIAL` — local gates PASS; LTC externally BLOCKED)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** `/create PRICE_PYTH <asset> <ABOVE|BELOW> <strike> <YYYY-MM-DD>` creates auto-resolving Pyth markets for active crypto/USD tickers via dynamic Hermes discovery, deterministic canonical-hash dedup, and gated persistence.
+- **Scope expansion (user-approved):** `arch-worker` proved the prior `/create` path was a non-persisting on-chain stub — no strike parser, no production caller of `computePythCanonicalHash`, no `insert(markets)` in `src/`, no cross-chat dedup. The docs’ canonical-dedup language was aspirational; the missing path never existed on any branch/stash/worktree/history. The user explicitly approved full end-to-end implementation.
+- **Baseline:** `main` @ `68e1833`, clean tracked tree, three pre-existing untracked `phase_5_*` reports. No push/deploy/mainnet/bot.
+- **Constraints:** no changes to `src/db/schema.ts`, `package.json`, `bun.lock`, `src/workers/pythResolver.ts`, `src/core/canonical.ts`, `.env`, or Railway. Feed-ID prefix bug disproven; resolver untouched.
+
+### 2. Decisions & Implementation
+- New `src/core/pythFeeds.ts`: normalize ticker (`$`/case/`^[A-Z0-9]{1,12}$`) and feed ID (`0x`+lowercase 64-hex); static SOL/BTC/ETH fast path (0 network); 300s positive/negative caches (transport failures not negative-cached); `getPriceFeeds({query,assetType:"crypto"})`; exact `symbol === Crypto.<TICKER>/USD` + quote USD + `.RR`/NAV/wrapped rejection; 120s freshness and price>0; typed `PythFeedUnavailableError`.
+- New `src/core/pythCreateSpec.ts`: strict `PRICE_PYTH` parse, `strike_price_e6` with sub-$0.000001 rejection, date sanity.
+- `src/bots/authorityOps.ts`: `createPythMarketFromSpec` — parse → resolve feed → canonical hash → pre-create dedup → `createMarketWithAuthority` → persist only when `sent===true && signature` → syndication upsert; simulated creates write nothing.
+- `src/index.ts` threads `db`/platform; Telegram/Discord handlers pass chat context and map typed errors. Existing-market reply: `Market <CODE> already exists; this chat joined it.` Unsupported/stale/ambiguous: `No active Pyth USD price feed found for <TICKER>`.
+- No schema/package/resolver/canonical changes; no new dependencies.
+
+### 3. Actual Files Changed
+- **Modified:** `src/bots/authorityOps.ts` (+343), `src/bots/discord.ts` (+43), `src/bots/telegram.ts` (+48), `src/index.ts` (+97/−42), `tests/phase2.telegram.test.ts` (+57), `tests/phase3.discord.test.ts` (+46).
+- **New:** `src/core/pythFeeds.ts`, `src/core/pythCreateSpec.ts`, `tests/pythFeeds.test.ts`, `tests/pythCreateSpec.test.ts`, `tests/pythCreatePersist.test.ts`.
+- **Reports:** `docs/reports/phase_7_stage_a_report.md`, `phase_7_stage_b_report.md`, `phase_7_stage_c_report.md`, `phase_7_report.md`.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- `bun test` full → **709 pass / 0 fail**, 4,360 expect(), 22 files, 3.56s, exit 0.
+- Focused three new files → **43 pass / 0 fail**, 217 expect, exit 0.
+- **Live read-only Hermes ($0):** XRP `0xec5d3998...eea1c8` `$0.80842825` fresh; DOGE `0xdcef50dd...c672d25c` `$0.05070321` fresh; LTC feed `0x6e3f3fa8...74e19a54` discovered but price **403 with key / 401 without** → `DISCOVERY_UNAVAILABLE`.
+- Prohibited paths status/diff **empty**; HEAD `68e1833`; `origin/main...HEAD = 0 0`; no push.
+- Stage C re-verification gate: **PASS (bounded)**; F1/F2/F5 CLOSED.
+
+### 5. Findings & Dispositions
+- **F1 (HIGH; live filter required non-existent `attributes.base`):** **CLOSED** — base is now optional, present-but-mismatched rejected, exact symbol authoritative; real-payload fixture + live XRP/DOGE prove it.
+- **F2 (MEDIUM; fabricated `base` fixtures):** **CLOSED** — `liveMeta()` real-shape regression tests added.
+- **F3 (LOW/external; LTC 403 entitlement):** **BLOCKED** — needs LTC-entitled key or explicit acceptance; code correctly maps to `DISCOVERY_UNAVAILABLE`.
+- **F4 (slightly future `publish_time`):** **CLOSED** — within 120s window; benign clock skew.
+- **F5 (dedup-existing replied “submitted”):** **CLOSED** — distinct existing-market message in both bots.
+- **Prefix normalization bug:** **CLOSED** (none; `pythResolver.ts` untouched).
+- **Real Postgres dedup/race integration:** **DEFERRED/UNVERIFIED** — unit-tested with a Drizzle-shaped fake; schema read-only; no DB writes performed.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PARTIAL`** — local gates and XRP/DOGE live PASS; LTC live is externally BLOCKED. No known code defect in the tested scope.
+- **Smallest next action:** provision an LTC-entitled `PYTH_API_KEY` (or explicitly accept LTC unavailable), re-run the live LTC resolve; then commit/push only on explicit authorization. No mainnet spend, deploy, or push performed.

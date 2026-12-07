@@ -31,10 +31,8 @@ import {
   executeDepositLiquidity,
   executeSolWager,
   executeUsdcWager,
-  generateMarketId,
   recoverPendingSolWagers,
 } from "./core/pmamm";
-import { assertExpirySanity } from "./core/canonical";
 import { fetchJupiterBuild } from "./core/jupiter";
 import {
   getPoolCacheStatus,
@@ -73,7 +71,7 @@ import {
   type TelegramWagerRequest,
 } from "./bots/telegram";
 import {
-  createMarketWithAuthority,
+  createPythMarketFromSpec,
   OperatorDisabledError,
   resolveSocialMarket,
 } from "./bots/authorityOps";
@@ -198,34 +196,12 @@ function renderTargetCard(
   return { text: rendered.text, buttons: rendered.buttons };
 }
 
-interface ParsedWagerArgs {
-  readonly marketId: number;
-  readonly endTs: bigint;
-  readonly name: string;
-  readonly initialPriceBps: number;
-}
-
-/** Parse `/wager PRICE_PYTH <asset> <op> <strike> <YYYY-MM-DD>`. */
-function parseWagerArgs(raw: string): ParsedWagerArgs {
-  const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  if (tokens.length < 5) throw new Error("invalid_wager_args");
-  const expiry = tokens[4] ?? "";
-  const parsed = Date.parse(`${expiry}T23:59:59Z`);
-  if (!Number.isFinite(parsed)) throw new Error("invalid_wager_expiry");
-  const endTs = BigInt(Math.floor(parsed / 1000));
-  assertExpirySanity(endTs);
-  return {
-    marketId: generateMarketId(),
-    endTs,
-    name: raw.trim().slice(0, 32) || "Wagenn market",
-    initialPriceBps: 5_000,
-  };
-}
-
-/** H2: flag-gated authority operations for the Telegram `/wager` flow. */
+/** Flag-gated authority operations for the shared `/create` flow. */
 function createTelegramAuthorityOps(params: {
   config: AppConfig;
   connection: Connection;
+  db: ReturnType<typeof getDb>;
+  platform: "TELEGRAM" | "DISCORD";
 }) {
   return {
     createMarket: async (input: unknown) => {
@@ -234,16 +210,41 @@ function createTelegramAuthorityOps(params: {
           "AUTHORITY_OPS_ENABLED is false",
         );
       }
-      const raw = (input as { raw?: unknown })?.raw;
-      const parsed = parseWagerArgs(typeof raw === "string" ? raw : "");
-      return createMarketWithAuthority({
-        connection: params.connection,
+      const request = (input ?? {}) as {
+        raw?: unknown;
+        chatId?: unknown;
+        chatTitle?: unknown;
+        platformUserId?: unknown;
+        idempotencyKey?: unknown;
+      };
+      const raw = typeof request.raw === "string" ? request.raw : "";
+      const chatId =
+        typeof request.chatId === "string" && request.chatId.length > 0
+          ? request.chatId
+          : "unknown";
+      const chatTitle =
+        typeof request.chatTitle === "string" ? request.chatTitle : null;
+      const platformUserId =
+        typeof request.platformUserId === "string" ||
+        typeof request.platformUserId === "bigint"
+          ? request.platformUserId
+          : "0";
+      const idempotencyKey =
+        typeof request.idempotencyKey === "string" &&
+        request.idempotencyKey.length > 0
+          ? request.idempotencyKey
+          : `${params.platform.toLowerCase()}:create:${Bun.randomUUIDv7()}`;
+
+      return createPythMarketFromSpec({
+        db: params.db,
         config: params.config,
-        marketId: parsed.marketId,
-        endTs: parsed.endTs,
-        name: parsed.name,
-        initialPriceBps: parsed.initialPriceBps,
-        idempotencyKey: `tg:wager:${Bun.randomUUIDv7()}`,
+        connection: params.connection,
+        raw,
+        platform: params.platform,
+        platformUserId,
+        chatId,
+        chatTitle,
+        idempotencyKey,
       });
     },
   };
@@ -615,7 +616,12 @@ export async function start(): Promise<StartedServer> {
             rendered.buttons,
           );
         },
-        authorityOps: createTelegramAuthorityOps({ config, connection }),
+        authorityOps: createTelegramAuthorityOps({
+          config,
+          connection,
+          db,
+          platform: "TELEGRAM",
+        }),
         executeWager: createTelegramWagerExecutor({
           config,
           connection,
@@ -806,7 +812,12 @@ export async function start(): Promise<StartedServer> {
 
   // 3b) Discord bot (only when a token is configured). Uses only the
   // non-privileged Guilds intent; handlers are fully injectable.
-  const discordAuthority = createTelegramAuthorityOps({ config, connection });
+  const discordAuthority = createTelegramAuthorityOps({
+    config,
+    connection,
+    db,
+    platform: "DISCORD",
+  });
   let discordCardAdapter: CardEditAdapter | undefined;
   const discord: DiscordBotHandle | null = config.DISCORD_BOT_TOKEN
     ? createDiscordBot({
@@ -826,7 +837,13 @@ export async function start(): Promise<StartedServer> {
             // Best-effort; never block linking on DM delivery.
           }
         },
-        createMarket: ({ raw }) => discordAuthority.createMarket({ raw }),
+        createMarket: ({ raw, platformUserId, idempotencyKey, chatId }) =>
+          discordAuthority.createMarket({
+            raw,
+            platformUserId,
+            idempotencyKey,
+            chatId,
+          }),
         resolveSocialMarket: async (request) => {
           const result = await resolveSocialMarket({
             db,

@@ -2622,6 +2622,37 @@ export function createTelegramBot(
     return allowlist.some((candidate) => String(candidate) === id);
   }
 
+  /** Map a typed create result to a user-safe failure message, if any. */
+  function createFailureMessage(result: unknown): string | null {
+    if (typeof result !== "object" || result === null) return null;
+    const candidate = result as { ok?: unknown; message?: unknown };
+    if (candidate.ok === false && typeof candidate.message === "string") {
+      return candidate.message;
+    }
+    return null;
+  }
+
+  /**
+   * Map a typed create result to a success-side reply. On a dedup hit we must
+   * NOT claim a new market was created — the canonical market already existed
+   * and this chat merely joined/syndicated it.
+   */
+  function createSuccessMessage(result: unknown): string {
+    if (typeof result === "object" && result !== null) {
+      const candidate = result as {
+        ok?: unknown;
+        existing?: unknown;
+        shortCode?: unknown;
+      };
+      if (candidate.ok === true && candidate.existing === true) {
+        return typeof candidate.shortCode === "string"
+          ? `Market ${candidate.shortCode} already exists; this chat joined it.`
+          : "This market already exists; this chat joined it.";
+      }
+    }
+    return "Market creation submitted.";
+  }
+
   /** Operator-only market creation (`/create <spec>`). */
   async function handleCreateCommand(
     ctx: Context,
@@ -2643,8 +2674,21 @@ export function createTelegramBot(
     const raw =
       rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
     try {
-      await authority.createMarket({ raw });
-      await ctx.reply("Market creation submitted.");
+      const result = await authority.createMarket({
+        raw,
+        chatId: String(ctx.chat.id),
+        chatTitle:
+          ctx.chat.type === "private"
+            ? null
+            : ((ctx.chat as { title?: string }).title ?? null),
+        platformUserId: ctx.from ? String(ctx.from.id) : "0",
+      });
+      const failure = createFailureMessage(result);
+      if (failure) {
+        await ctx.reply(failure);
+        return;
+      }
+      await ctx.reply(createSuccessMessage(result));
     } catch (error) {
       if (error instanceof OperatorDisabledError) {
         await ctx.reply("Market creation is currently disabled (operator-gated).");

@@ -1026,6 +1026,63 @@ describe("H4 — /wager operator authorization", () => {
 
     expect(createCalls).toBe(1);
   });
+
+  test("typed unsupported-feed result surfaces the exact user message", async () => {
+    const harness = makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async () => ({
+          ok: false,
+          code: "NO_ACTIVE_FEED",
+          message: "No active Pyth USD price feed found for XRP",
+        }),
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate(
+        "/create PRICE_PYTH XRP ABOVE 1 2026-12-20",
+        -1_000,
+        700,
+      ),
+    );
+
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""));
+    expect(replies).toContain("No active Pyth USD price feed found for XRP");
+  });
+
+  test("dedup-existing result does not claim a new market was created", async () => {
+    const harness = makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async () => ({
+          ok: true,
+          existing: true,
+          shortCode: "WGN-ABCD",
+        }),
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate(
+        "/create PRICE_PYTH SOL ABOVE 200 2026-12-20",
+        -1_000,
+        700,
+      ),
+    );
+
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""));
+    const existingReply = replies.find((text) => text.includes("WGN-ABCD"));
+    expect(existingReply).toBeDefined();
+    expect(existingReply).toContain("already exists");
+    expect(replies).not.toContain("Market creation submitted.");
+  });
 });
 
 // ---------------------------------------------------------------------------

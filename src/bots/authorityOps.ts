@@ -8,12 +8,14 @@
  * It never reads the relayer key or master custody key.
  */
 import { PublicKey, type Connection } from "@solana/web3.js";
+import { deriveMarketPda } from "@pm-amm/sdk";
 import type { PmAmmClient } from "@pm-amm/sdk";
 import { eq } from "drizzle-orm";
 
 import {
   DEV_SAFETY_CAPS,
   MARKET_CREATION_MAX_SOL_LAMPORTS,
+  PREDICT_PROGRAM_ID,
   type AppConfig,
 } from "../config";
 import type { Database } from "../db";
@@ -22,8 +24,23 @@ import {
   buildInitializeMarketInstruction,
   buildResolveMarketInstruction,
   createPmammClient,
+  generateMarketId,
   mapWinningSide,
 } from "../core/pmamm";
+import {
+  computePythCanonicalHash,
+  generateShortCode,
+  type PriceOperator,
+} from "../core/canonical";
+import {
+  PythCreateSpecError,
+  parsePythCreateSpec,
+} from "../core/pythCreateSpec";
+import {
+  PythFeedUnavailableError,
+  resolvePythUsdFeed,
+  type PythFeedClient,
+} from "../core/pythFeeds";
 import { getUserByPlatformIdentity } from "../wallet/manager";
 import {
   loadAuthorityKeypair,
@@ -381,5 +398,331 @@ export async function resolveSocialMarket(
     winningSide: params.winningSide,
     signature: result.signature,
     resolutionProofUrl,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7 — shared PRICE_PYTH create orchestration (discovery + persistence)
+// ---------------------------------------------------------------------------
+
+export type CreatePythMarketErrorCode =
+  | "INVALID_SPEC"
+  | "INVALID_STRIKE"
+  | "INVALID_DATE"
+  | "INVALID_TICKER"
+  | "NO_ACTIVE_FEED"
+  | "AMBIGUOUS_FEED"
+  | "DISCOVERY_UNAVAILABLE"
+  | "OPERATOR_DISABLED"
+  | "SIMULATED"
+  | "FAILED";
+
+export type CreatePythMarketResult =
+  | {
+      readonly ok: true;
+      readonly existing: boolean;
+      readonly marketPda: string;
+      readonly shortCode: string;
+      readonly signature: string | null;
+      readonly feedId: string;
+      readonly asset: string;
+      readonly operator: PriceOperator;
+      readonly strikePriceE6: bigint;
+      readonly expiryTs: bigint;
+      readonly question: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: CreatePythMarketErrorCode;
+      readonly message: string;
+    };
+
+export interface CreatePythMarketFromSpecParams {
+  readonly db: Database;
+  readonly config: AppConfig;
+  readonly connection: Connection;
+  readonly raw: string;
+  readonly platform: "TELEGRAM" | "DISCORD";
+  readonly platformUserId: string | bigint;
+  readonly chatId: string;
+  readonly chatTitle?: string | null;
+  readonly idempotencyKey: string;
+  readonly creatorUserId?: string | null;
+  /** Test/advanced injection: pm-AMM client for the on-chain create. */
+  readonly client?: PmAmmClient;
+  /** Test/advanced injection: Pyth discovery client (defaults to Hermes). */
+  readonly feedClient?: PythFeedClient;
+  /** Injected current time (Unix seconds) for deterministic discovery tests. */
+  readonly nowSecs?: number;
+  readonly dryRunOnly?: boolean;
+  /** Test/advanced injection: on-chain create implementation. */
+  readonly createMarketFn?: (
+    params: CreateMarketWithAuthorityParams,
+  ) => Promise<AuthorityTransactionResult>;
+  /** Test/advanced injection: deterministic market id. */
+  readonly marketIdFactory?: () => number;
+}
+
+/** Upsert the target group/chat syndication for a market (race-safe). */
+async function upsertPythSyndication(params: {
+  db: Database;
+  marketPda: string;
+  platform: "TELEGRAM" | "DISCORD";
+  chatId: string;
+  chatTitle?: string | null;
+  joinTier: "ORIGIN" | "MIRROR";
+}): Promise<void> {
+  const chatTitle = params.chatTitle ?? null;
+  try {
+    await params.db
+      .insert(groupSyndications)
+      .values({
+        marketPda: params.marketPda,
+        platform: params.platform,
+        chatId: params.chatId,
+        chatTitle,
+        joinTier: params.joinTier,
+        isDirty: true,
+      })
+      .onConflictDoUpdate({
+        target: [
+          groupSyndications.marketPda,
+          groupSyndications.platform,
+          groupSyndications.chatId,
+        ],
+        set: {
+          chatTitle,
+          lastActivityAt: new Date(),
+          isDirty: true,
+        },
+      });
+  } catch {
+    // Syndication upsert is best-effort: a transient DB error must not turn an
+    // already-created market into a reported failure.
+  }
+}
+
+/**
+ * Shared Telegram + Discord `/create PRICE_PYTH ...` implementation.
+ *
+ *   1. parse the spec (ticker/strike/date),
+ *   2. resolve an active Pyth USD feed (static or Hermes discovery),
+ *   3. compute the canonical hash (stable across `xrp`/`$XRP`),
+ *   4. dedup by `markets.canonical_hash` BEFORE any on-chain create,
+ *   5. otherwise create on-chain via the isolated authority signer,
+ *   6. persist `markets` + upsert `group_syndications` ONLY when the create
+ *      actually executed (`sent === true` AND a real signature). A simulated /
+ *      dry-run create writes NOTHING and returns `SIMULATED`.
+ *
+ * `OperatorDisabledError` is intentionally propagated unchanged so existing bot
+ * handlers keep their established disabled-path replies.
+ */
+export async function createPythMarketFromSpec(
+  params: CreatePythMarketFromSpecParams,
+): Promise<CreatePythMarketResult> {
+  // 1) Parse.
+  let spec;
+  try {
+    spec = parsePythCreateSpec(params.raw);
+  } catch (error) {
+    if (error instanceof PythCreateSpecError) {
+      return { ok: false, code: error.code, message: error.message };
+    }
+    if (
+      error instanceof PythFeedUnavailableError &&
+      error.code === "INVALID_TICKER"
+    ) {
+      return { ok: false, code: "INVALID_TICKER", message: error.message };
+    }
+    return {
+      ok: false,
+      code: "INVALID_SPEC",
+      message: "Invalid market specification.",
+    };
+  }
+
+  // 2) Resolve the feed (fast path or discovery).
+  let feed;
+  try {
+    feed = await resolvePythUsdFeed(spec.asset, {
+      client: params.feedClient,
+      nowSecs: params.nowSecs,
+    });
+  } catch (error) {
+    if (error instanceof PythFeedUnavailableError) {
+      return { ok: false, code: error.code, message: error.message };
+    }
+    return {
+      ok: false,
+      code: "DISCOVERY_UNAVAILABLE",
+      message: "Pyth feed lookup is temporarily unavailable; try again.",
+    };
+  }
+
+  // 3) Canonical hash (asset + feed id + operator + strike + expiry).
+  const canonicalHash = computePythCanonicalHash({
+    asset: feed.base,
+    pythFeedId: feed.feedId,
+    operator: spec.operator,
+    strikePriceE6: spec.strikePriceE6,
+    expiryTs: spec.expiryTs,
+  });
+
+  // 4) Dedup BEFORE on-chain create.
+  try {
+    const existingRows = await params.db
+      .select()
+      .from(markets)
+      .where(eq(markets.canonicalHash, canonicalHash))
+      .limit(1);
+    const existing = existingRows[0];
+    if (existing) {
+      await upsertPythSyndication({
+        db: params.db,
+        marketPda: existing.marketPda,
+        platform: params.platform,
+        chatId: params.chatId,
+        chatTitle: params.chatTitle,
+        joinTier: "MIRROR",
+      });
+      return {
+        ok: true,
+        existing: true,
+        marketPda: existing.marketPda,
+        shortCode: existing.shortCode,
+        signature: null,
+        feedId: feed.feedId,
+        asset: feed.base,
+        operator: spec.operator,
+        strikePriceE6: spec.strikePriceE6,
+        expiryTs: spec.expiryTs,
+        question: spec.question,
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      code: "FAILED",
+      message: "Market creation is unavailable right now.",
+    };
+  }
+
+  // 5) On-chain create with the isolated authority signer.
+  const marketId = params.marketIdFactory?.() ?? generateMarketId();
+  const marketPda = deriveMarketPda(
+    new PublicKey(PREDICT_PROGRAM_ID),
+    marketId,
+  ).toBase58();
+  const shortCode = generateShortCode();
+  const createFn = params.createMarketFn ?? createMarketWithAuthority;
+
+  let result: AuthorityTransactionResult;
+  try {
+    result = await createFn({
+      connection: params.connection,
+      config: params.config,
+      marketId,
+      endTs: spec.expiryTs,
+      name: spec.question.slice(0, 32),
+      initialPriceBps: 5_000,
+      idempotencyKey: params.idempotencyKey,
+      client: params.client,
+      dryRunOnly: params.dryRunOnly,
+    });
+  } catch (error) {
+    if (error instanceof OperatorDisabledError) throw error;
+    const message = error instanceof Error ? error.message : "creation failed";
+    return { ok: false, code: "FAILED", message: message.slice(0, 220) };
+  }
+
+  // 6) Persistence gate: only a real send with a signature may write Postgres.
+  if (result.sent !== true || !result.signature) {
+    return {
+      ok: false,
+      code: "SIMULATED",
+      message: "Market creation simulated; no market was persisted.",
+    };
+  }
+
+  let persistedMarketPda = marketPda;
+  let persistedShortCode = shortCode;
+  let wasExisting = false;
+  try {
+    const inserted = await params.db
+      .insert(markets)
+      .values({
+        marketPda,
+        shortCode,
+        canonicalHash,
+        marketType: "PRICE_PYTH",
+        question: spec.question,
+        pythFeedId: feed.feedId,
+        priceOperator: spec.operator,
+        strikePriceE6: spec.strikePriceE6,
+        expiryTs: spec.expiryTs,
+        creatorUserId: params.creatorUserId ?? null,
+        status: "FUNDING",
+        targetUsdcE6: 0n,
+        poolUsdcE6: 0n,
+      })
+      .onConflictDoNothing({ target: markets.canonicalHash })
+      .returning({
+        marketPda: markets.marketPda,
+        shortCode: markets.shortCode,
+      });
+
+    if (inserted[0]) {
+      persistedMarketPda = inserted[0].marketPda;
+      persistedShortCode = inserted[0].shortCode;
+    } else {
+      // Race backstop: another request won the canonical-hash insert.
+      const conflicted = await params.db
+        .select()
+        .from(markets)
+        .where(eq(markets.canonicalHash, canonicalHash))
+        .limit(1);
+      if (!conflicted[0]) {
+        return {
+          ok: false,
+          code: "FAILED",
+          message: "Market creation is unavailable right now.",
+        };
+      }
+      persistedMarketPda = conflicted[0].marketPda;
+      persistedShortCode = conflicted[0].shortCode;
+      wasExisting = true;
+    }
+  } catch {
+    // The on-chain market exists but we could not persist it. Do NOT claim
+    // success; surface a failure the operator can reconcile.
+    return {
+      ok: false,
+      code: "FAILED",
+      message:
+        "Market was created on-chain but could not be recorded; contact an operator.",
+    };
+  }
+
+  await upsertPythSyndication({
+    db: params.db,
+    marketPda: persistedMarketPda,
+    platform: params.platform,
+    chatId: params.chatId,
+    chatTitle: params.chatTitle,
+    joinTier: wasExisting ? "MIRROR" : "ORIGIN",
+  });
+
+  return {
+    ok: true,
+    existing: wasExisting,
+    marketPda: persistedMarketPda,
+    shortCode: persistedShortCode,
+    signature: result.signature,
+    feedId: feed.feedId,
+    asset: feed.base,
+    operator: spec.operator,
+    strikePriceE6: spec.strikePriceE6,
+    expiryTs: spec.expiryTs,
+    question: spec.question,
   };
 }
