@@ -924,3 +924,9 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to offline/static/fake-seam evidence).** All executable gates green; independent review PASS; no material unresolved in-scope finding.
 - **Smallest next action:** with explicit authorization, run one live private-DM `/predict` buy-ticket canary to confirm Telegram accepts the HTML + Confirm/Cancel keyboard; no push/deploy/bot/tx performed. No in-scope code work remains.
+
+### 7. Post-Entry Authorization — Git Commit & Push
+- After this entry was written, the user explicitly authorized `git add commit push`.
+- Commit `bfd3912` on `main` (`fix: render private Telegram tickets with HTML and buttons`) staged exactly the 3 code/test files + 4 Phase 16 reports + this memory entry: 8 files, +706 / −6.
+- Push result: `308381d..bfd3912 main -> main` to `origin` (`git@github.com:Collins369/wagenn.git`), exit 0; worktree clean and `main...origin/main` synced.
+- This supersedes the "no push performed" wording above for this authorization only. No deploy, bot start, Railway change, transaction, or live operation occurred.
