@@ -851,6 +851,7 @@ export async function start(): Promise<StartedServer> {
           ),
         liveTradingEnabled: config.liveTradingEnabled,
         isMarketFresh: (marketPda) => listener.isMarketFresh(marketPda),
+        hydrateMarket: (marketPda) => listener.subscribeMarket(marketPda),
         refreshMarketState: async (marketPda) => {
           try {
             const info = await connection.getAccountInfo(
@@ -966,6 +967,7 @@ export async function start(): Promise<StartedServer> {
             { expectedWalletPubkey },
           ),
         isMarketFresh: (marketPda) => listener.isMarketFresh(marketPda),
+        hydrateMarket: (marketPda) => listener.subscribeMarket(marketPda),
         refreshMarketState: async (marketPda) => {
           try {
             const info = await connection.getAccountInfo(

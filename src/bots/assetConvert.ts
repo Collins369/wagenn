@@ -6,17 +6,15 @@
  * raw micro-USDC as lamports). It is intentionally pure (no config, no I/O) so
  * both bots supply the live `solUsdE6` and the `DEV_SAFETY_CAPS` flag.
  */
-import { DEV_SAFETY_CAPS, SAFETY_LIMITS } from "../config";
+import {
+  DEV_SAFETY_CAPS,
+  MIN_PRODUCTION_WAGER_USDC_E6,
+  PRODUCTION_USDC_PRESETS_E6,
+  SAFETY_LIMITS,
+} from "../config";
 
 /** Lamports per SOL. */
 const LAMPORTS_PER_SOL = 1_000_000_000n;
-/** Production USD ticket ladder (mirrors `PRODUCTION_USDC_PRESETS_E6`). */
-const PRODUCTION_SOL_USD_TARGETS_E6: readonly bigint[] = Object.freeze([
-  10_000_000n,
-  25_000_000n,
-  50_000_000n,
-  100_000_000n,
-]);
 
 export interface ConvertAmountInput {
   readonly amount: bigint;
@@ -80,7 +78,7 @@ export interface SolPreset {
  *
  * - Dev (`devSafetyCaps=true`): the existing 0.01 / 0.02 / 0.03 SOL canary
  *   lamport presets (unchanged).
- * - Production: $10/$25/$50/$100 USD-equivalents at the live `solUsdE6` rate.
+ * - Production: $3/$5/$10 USD-equivalents at the live `solUsdE6` rate.
  *
  * The renderer is pure and never calls this; bots compute it with a live rate.
  */
@@ -105,8 +103,8 @@ export function computeSolPresets(
       }));
   }
 
-  // Production: USD targets → ceil lamports at the live rate.
-  return PRODUCTION_SOL_USD_TARGETS_E6.map((usdE6) => {
+  // Production: shared USD ladder → ceil lamports at the live rate.
+  return PRODUCTION_USDC_PRESETS_E6.map((usdE6) => {
     const lamports =
       (usdE6 * LAMPORTS_PER_SOL + solUsdE6 - 1n) / solUsdE6;
     return {
@@ -121,5 +119,54 @@ export function computeSolPresets(
 export function minWagerFloorUsdcE6(devSafetyCaps: boolean): bigint {
   return devSafetyCaps
     ? SAFETY_LIMITS.MIN_WAGER_USDC_E6
-    : 10_000_000n;
+    : MIN_PRODUCTION_WAGER_USDC_E6;
+}
+
+export interface WagerFloorCheckInput {
+  readonly asset: "USDC" | "SOL";
+  readonly amountRaw: bigint;
+  readonly devSafetyCaps: boolean;
+  /** Live SOL price in micro-USD (null/0 when unavailable). */
+  readonly solUsdE6: bigint | null;
+}
+
+/**
+ * Shared PREDICT wager floor + mode-cap validation for BOTH bots. Handles the
+ * asset minimum and the `DEV_SAFETY_CAPS` ceilings (the user's per-transaction
+ * cap is the caller's responsibility). Returns a user-facing message or null.
+ *
+ * - Dev (`devSafetyCaps`): $1.00 USDC / 0.01 SOL minimums, $2.00 / 0.03 SOL caps.
+ * - Production: $3.00 USDC minimum; a SOL wager must be worth ≥ $3.00 at the
+ *   live `solUsdE6` rate. A missing SOL price cannot be validated and is allowed
+ *   (matches the historical bot behavior).
+ */
+export function validateWagerFloor(
+  input: WagerFloorCheckInput,
+): string | null {
+  const { asset, amountRaw, devSafetyCaps, solUsdE6 } = input;
+
+  if (asset === "USDC") {
+    const floor = minWagerFloorUsdcE6(devSafetyCaps);
+    if (amountRaw < floor) {
+      return `USDC wagers must be at least $${Number(floor) / 1_000_000}.`;
+    }
+    if (devSafetyCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_USDC_E6) {
+      return "USDC wagers are capped at $2.00 in dev mode.";
+    }
+    return null;
+  }
+
+  if (devSafetyCaps && amountRaw < SAFETY_LIMITS.MIN_WAGER_LAMPORTS) {
+    return "SOL wagers must be at least 0.01 SOL.";
+  }
+  if (devSafetyCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9) {
+    return "SOL wagers are capped at 0.03 SOL in dev mode.";
+  }
+  if (!devSafetyCaps && solUsdE6 !== null && solUsdE6 > 0n) {
+    const usdE6 = (amountRaw * solUsdE6) / LAMPORTS_PER_SOL;
+    if (usdE6 < MIN_PRODUCTION_WAGER_USDC_E6) {
+      return `SOL wagers must be worth at least $${Number(MIN_PRODUCTION_WAGER_USDC_E6) / 1_000_000}.`;
+    }
+  }
+  return null;
 }

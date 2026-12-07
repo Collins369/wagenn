@@ -390,14 +390,14 @@ describe("quick-bet preset clamping", () => {
     }
   });
 
-  test("production thin pool hides presets >25% but retains the $10 floor", () => {
-    // $200 pool => 25% cap = $50: $10/$25/$50 survive, $100 hidden.
+  test("production thin pool hides presets >25% but retains the $3 floor", () => {
+    // $200 pool => 25% cap = $50: the full $3/$5/$10 ladder survives.
     expect(
       getQuickBetPresets(200_000_000n, false).map((p) => p.amountUsdcE6),
-    ).toEqual([10_000_000n, 25_000_000n, 50_000_000n]);
-    // $4 pool => every production preset exceeds 25%; the $10 floor remains.
+    ).toEqual([3_000_000n, 5_000_000n, 10_000_000n]);
+    // $4 pool => every production preset exceeds 25%; the $3 floor remains.
     expect(getQuickBetPresets(4_000_000n, false)).toEqual([
-      { label: "$10", amountUsdcE6: 10_000_000n },
+      { label: "$3", amountUsdcE6: 3_000_000n },
     ]);
   });
 });

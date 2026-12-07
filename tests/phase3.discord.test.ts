@@ -419,6 +419,10 @@ describe("Discord slash commands", () => {
       expect(typeof command.description).toBe("string");
       expect(command.description.length).toBeGreaterThan(0);
     }
+    // Phase 12: the wager slash command advertises the $3 production minimum.
+    expect(commands.find((c) => c.name === "wager")!.description).toBe(
+      "Place a wager (min $3)",
+    );
   });
 
   test("/join requires a code and supports cohost/amount", () => {
@@ -439,6 +443,20 @@ describe("Discord slash commands", () => {
       | undefined;
     expect(side?.required).toBe(true);
     expect(side?.choices?.map((c) => c.value).sort()).toEqual(["NO", "YES"]);
+  });
+
+  test("/help advertises the $3 production minimum", async () => {
+    const bot = makeBot();
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "help",
+      options: makeOptions({}),
+    });
+
+    await handle.handlers.handleCommand(interaction as never);
+
+    const content = String(interaction.replyCalls.at(-1)?.content ?? "");
+    expect(content).toContain("place a wager (min $3)");
   });
 });
 
@@ -1360,7 +1378,9 @@ describe("Discord /create — Phase 10 grammar", () => {
 
     expect(raws).toEqual(["XRP above 0.50 in 15m"]);
     const content = String(interaction.editReplyCalls.at(-1)!.content ?? "");
-    expect(content).toBe("Market creation submitted.");
+    // Missing marketPda → defensive ephemeral text fallback naming the market.
+    expect(content).toContain("WGN-DDDD");
+    expect(content).not.toBe("Market creation submitted.");
   });
 
   test("invalid spec surfaces the /create usage examples", async () => {

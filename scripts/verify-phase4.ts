@@ -166,8 +166,8 @@ function checkConfigConstants(): boolean {
   let ok = true;
   const checks: Array<[string, boolean, string]> = [
     ["cap: default $25", SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6 === 25_000_000n, `${SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6}n`],
-    ["ladder: $10/$25/$50/$100", JSON.stringify(PRODUCTION_USDC_PRESETS_E6.map(String)) === JSON.stringify(["10000000", "25000000", "50000000", "100000000"]), PRODUCTION_USDC_PRESETS_E6.map(String).join(",")],
-    ["ladder: $10 floor", MIN_PRODUCTION_WAGER_USDC_E6 === 10_000_000n, `${MIN_PRODUCTION_WAGER_USDC_E6}n`],
+    ["ladder: $3/$5/$10", JSON.stringify(PRODUCTION_USDC_PRESETS_E6.map(String)) === JSON.stringify(["3000000", "5000000", "10000000"]), PRODUCTION_USDC_PRESETS_E6.map(String).join(",")],
+    ["ladder: $3 floor", MIN_PRODUCTION_WAGER_USDC_E6 === 3_000_000n, `${MIN_PRODUCTION_WAGER_USDC_E6}n`],
     ["authority: prod 50M", MAX_AUTHORITY_SOL_LAMPORTS_PROD === 50_000_000n, `${MAX_AUTHORITY_SOL_LAMPORTS_PROD}n`],
     ["authority: market-create 40M", MARKET_CREATION_MAX_SOL_LAMPORTS === 40_000_000n, `${MARKET_CREATION_MAX_SOL_LAMPORTS}n`],
     ["velocity: 5/min", SAFETY_LIMITS.VELOCITY_MAX_TX_PER_MIN === 5, `${SAFETY_LIMITS.VELOCITY_MAX_TX_PER_MIN}`],

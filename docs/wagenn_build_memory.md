@@ -667,3 +667,92 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to local/static evidence).** Stage C gate PASS; all executable/static gates green.
 - **Smallest next action:** after authorized production bot access, verify `getMe().can_read_all_group_messages`, `getMyCommands()` and a group `/predict@bot` probe; optionally remove the superseded doc phrase. No push/deploy/mainnet/bot action performed.
+
+---
+
+## [2026-12-07] Phase 11 — Telegram Group `/predict` Ephemeral & Immediate `/create` Cards (`PASS` bounded — local/static; live group delivery unverified)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Fix group `/predict` posting a persistent public hint instead of an ephemeral, dismissible reply; make `/create` (`PRICE_PYTH` and `SOCIAL`) immediately post and pin the live `WGN-XXXX` market card with bet buttons in the originating Telegram group / Discord channel, and persist the card message id for broadcaster refreshes.
+- **Baseline:** HEAD `64a7f39` (Phase 10 committed/pushed), clean tree. Phase 11 changes are uncommitted.
+- **Constraints honored:** no changes to `src/db/schema.ts`, `package.json`, `bun.lock`, `src/core/pmamm.ts`, `src/workers/pythResolver.ts`, `src/core/autoClaim.ts`, `src/core/canonical.ts`, `.env`, or Railway; no mainnet broadcast; no bot start; no push.
+
+### 2. Root Causes & Implementation
+- **`/predict` root cause:** `handlePredictCommand` attempted ephemeral only when the incoming update already had `ephemeral_message_id`; ordinary group commands fell through to an unconditional public `sendPredictGroupHint` + DM. `sendEphemeral`/`ephemeralBreakerTripped` required `ctx.callbackQuery` and were unreachable from a slash command.
+- **`/predict` fix:** new native group ephemeral `sendMessage` with `ephemeral_message_parameters.receiver_user_id`, optional `reply_parameters.ephemeral_message_id`, inline `[✕ Dismiss]` using `x:ped:<8-char nonce>` (14 bytes ≤64), receiver-bound TTL store, `deleteEphemeralMessage`/fallback `deleteMessage(messageId!==0)`, fallback ladder ephemeral → DM → one dismissible auto-deleting public notice (never results). Group browse stays ephemeral; trade actions alert DM-only. Discord remains ephemeral.
+- **`/create` root cause:** handlers discarded the create result into a single text reply; PRICE success became `"Market creation submitted."`. `authorityOps` only inserted an ORIGIN syndication with no `card_message_id`; `CardBroadcaster` skips rows without a message id (editor-only).
+- **`/create` fix:** after real success, refresh + `hydrateMarket` (new `HeliusMarketListener.subscribeMarket` load→decode→ingest→subscribe→hydrate, wired in `src/index.ts`), load market, render/post the exact `/join` card with `WGN-XXXX` + `o:` bet buttons, best-effort pin, persist real `cardMessageId` with `isDirty:false` via new card-only `src/bots/syndicationCard.ts` upsert (never clobbers `joinTier`/`adminFeeUnlocked`/`lpDepositedUsdcE6`), and send an ephemeral confirmation. Dedup-existing links without double-posting; SIMULATED/`ok:false` remains text-only with zero card/pin/DB writes. Discord posts the embed/components card and pins best-effort.
+
+### 3. Actual Files Changed
+- **New:** `src/bots/syndicationCard.ts`; `tests/phase11.predictEphemeral.test.ts` (11); `tests/phase11.createCard.test.ts` (14); phase 11 reports.
+- **Modified:** `src/bots/telegram.ts`, `src/bots/discord.ts`, `src/workers/heliusListener.ts`, `src/index.ts`; tests `jupPredict.bots`, `phase2.telegram`, `phase3.discord`, `phase2.workers`.
+- **Tracked code/test diff:** 8 files, +840/−85 (per independent test-worker; build-worker reported +842/−85 before final doc/test alignment).
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **884 pass / 0 fail / 5076 expect() / 31 files / 3.22s**.
+- Focused Phase 11 + workers → **68 pass / 0 fail / 250 expect() / 3 files**.
+- Prohibited hashes unchanged: `schema.ts`, `package.json`, `bun.lock`, `pmamm.ts`, `pythResolver.ts`, `autoClaim.ts`; `canonical.ts` diff empty; no new deps; no `.env`/Railway/scripts/mainnet/bot changes.
+- Ephemeral: group `/predict` and query use native ephemeral send; dismiss same-user deletes, other-user refused, expired handled, no `deleteMessage(chat,0)`; Discord ephemeral confirmed.
+- Card: Telegram/Discord `/create` PRICE_PYTH/SOCIAL post `WGN-XXXX` card + bet buttons, pin attempted, `cardMessageId` persisted/isDirty false; card-only upsert preserves Co-Host fields; dedup no double-post; simulated no-op; `subscribeMarket` poolCache/subscription idempotent and wired into both factories.
+- No mainnet/bot/Railway/push; Stage C gate `PASS` bounded to static/offline evidence.
+
+### 5. Findings & Dispositions
+- **No blocking findings.**
+- **Live ephemeral delivery:** **NOT VERIFIED (authorization)** — depends on bot admin status/15s window; fallback ladder covers unsupported/rejected delivery. Live `getMyCommands`/admin check not run.
+- **Pin permissions:** best-effort; Telegram `can_pin_messages`/Discord permission/50-pin errors swallowed while card/persistence succeed.
+- **Co-Host preservation:** structurally proven via card-only upsert conflict set; not exercised against live Postgres.
+- **Unknown/expired dismiss nonce:** visible quiet alert (answered once, no delete), not silent.
+- **Permanent-breaker predicate** ignores 403 permission errors; fallback attempts continue.
+- **Forum topics:** ephemeral/card sends do not pass `message_thread_id` (pre-existing; out of scope).
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to local/static evidence).** Stage C gate PASS; all executable/static gates green.
+- **Smallest next action:** after authorized production bot access, verify a group `/predict` ephemeral with a Dismiss tap (bot admin status/15s window), a group `/create` card post + pin + `/wager` interaction, and `getMyCommands`; if pinning is unavailable, confirm the card still posts and persists. No push/deploy/mainnet/bot action performed.
+
+---
+
+## [2026-12-07] Phase 12 — PREDICT pm-AMM Minimum $10 → $3 (`PASS` bounded — local/static/fake seams; no live chain/bot)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Lower the PREDICT pm-AMM production minimum wager from `$10.00` (`10_000_000n`) to `$3.00` (`3_000_000n`), including SOL USD-equivalent, across core validation, Relayer/anti-drain checks where present, Telegram/Discord bots, card quick-bet presets, `/help`, and Telegram `setMyCommands`; keep Jupiter `/predict` at `$5.00` (`5_000_000n`).
+- **Baseline:** HEAD `64a7f39`, with uncommitted Phase 11 changes preserved. Phase 12 changes are uncommitted.
+- **Decisions:** D1 approved — add production-only `$3` floor to core `assertWagerSpendCaps` for USDC and SOL USD-equivalent; keep dev `$1` absolute floor and `$2 DEV_SAFETY_CAPS` cap unchanged. D2 approved — leave beta disclosure `$10–$100 recommended` unchanged.
+- **Constraints honored:** no changes to `src/db/schema.ts`, `package.json`, `bun.lock`, `src/core/jupPredict.ts`, `src/workers/pythResolver.ts`, `src/core/autoClaim.ts`, `.env`, or Railway; no `DEV_SAFETY_CAPS`/`max_tx_usdc_e6` relaxation; no mainnet/bot/push.
+
+### 2. Findings & Implementation
+- **Premise correction:** the `$10` was a production **ticket/UI** minimum (`MIN_PRODUCTION_WAGER_USDC_E6`), not a core constant; core enforced the documented `$1` absolute floor. `$3` is now the production floor; dev remains `$1` floor / `$2` cap.
+- `src/config.ts`: `MIN_PRODUCTION_WAGER_USDC_E6 = 3_000_000n`; `PRODUCTION_USDC_PRESETS_E6 = [3_000_000n, 5_000_000n, 10_000_000n]`; decoys unchanged (`MAX_SEED_USDC_E6=10M`, `DEV_SAFETY_CAPS.MAX_WAGER_USDC_E6=2M`, `MIN_WAGER_LAMPORTS=0.01 SOL`).
+- `src/bots/assetConvert.ts`: shared `MIN_PRODUCTION_WAGER_USDC_E6`/`PRODUCTION_USDC_PRESETS_E6`; removed duplicate floor/SOL targets; `minWagerFloorUsdcE6(false)=3M`, `(true)=1M`; added shared `validateWagerFloor`.
+- `src/wallet/manager.ts` `assertWagerSpendCaps`: production-only USDC `amountRaw < 3M` and SOL `usdcEquivalentE6 < 3M` floors (`<`, exact $3 accepted); dev `$1` floor/$2 cap and user `maxTx` unchanged.
+- `src/core/pmamm.ts`/relayer: audited; no production bypass or `$10` anti-drain minimum; no logic change. `src/core/canonical.ts`: comments only (`$3/$5/$10`).
+- Bots: Telegram/Discord SOL messages, `/help`, Telegram `setMyCommands`, Discord slash description all `(min $3)`; quick-bet presets `$3/$5/$10`; USDC floor messages render `$3` from the shared constant.
+- `scripts/verify-phase4.ts`: verifier expectations updated for the new preset ladder.
+- Tests updated: `phase4.launch`, `phase3_5.regression`, `phase2.card`, `phase1.canonical`; added `tests/phase12.minWager.test.ts`; Jupiter tests prove `$3/$4.99` reject, `$5` accept; bot copy assertions.
+- `JUP_PREDICT_MIN_ORDER_USDC_E6` remains `5_000_000n`; `jupPredict.ts`/`predictUi.ts` untouched.
+
+### 3. Actual Files Changed (Phase 12 set)
+- Source/scripts: `src/config.ts`, `src/bots/assetConvert.ts`, `src/wallet/manager.ts`, `src/core/canonical.ts` (comments), `src/bots/telegram.ts`, `src/bots/discord.ts`, `scripts/verify-phase4.ts`.
+- Tests: `tests/phase4.launch.test.ts`, `phase3_5.regression.test.ts`, `phase2.card.test.ts`, `phase1.canonical.test.ts`, `jupPredict.test.ts`, `jupPredict.bots.test.ts` (static audit re-pin for canonical comments), `phase2.telegram.test.ts`, `phase3.discord.test.ts`, new `tests/phase12.minWager.test.ts`.
+- Docs: phase 12 reports; this memory entry.
+- Combined working tree still includes the earlier uncommitted Phase 11 changes; Phase 12 did not alter Phase 11 files except bot/test files it necessarily extended.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **897 pass / 0 fail / 5118 expect() / 32 files / 2.45s**.
+- Focused 8-file suite → **319 pass / 0 fail / 1673 expect() / 8 files**; Phase 11 regression → **68 pass / 0 fail / 250 expect()**.
+- Boundary evidence: `$2.99`/`2_999_999n` USDC reject, `$3`/`$5` accept; SOL USD-equiv below `$3` reject, exactly `$3`/above accept; dev `$3` rejected by `$2` cap (not min), `$1` passes, `$2.01` rejected; user cap enforced; zero tx/fake send on rejection.
+- Stale `min $10`/`at least $10` grep across `src/`/`scripts/` → no matches. Remaining `$10` references are legitimate (seed cap, beta `$10–$100` disclosure, dev/Co-Host caps, Jupiter `$5/$10` presets).
+- Six prohibited hashes unchanged; `pmamm.ts`/`predictUi.ts` no diff; `canonical.ts` comments-only; no new deps; no `.env`/Railway/scripts-mainnet/bot changes.
+- No mainnet/bot/Railway/push; Stage C gate `PASS` bounded to local/static/fake seams.
+
+### 5. Findings & Dispositions
+- **No blocking findings.**
+- **Core production floor:** implemented in `assertWagerSpendCaps`; dev path remains `$1` floor/`$2` cap. `DEV_SAFETY_CAPS_CONFLICT: YES` but mode-scoped and intentionally unchanged.
+- **Confirm-time SOL refloor** at `telegram.ts:2116` is `1n` in production — pre-existing, not a bypass; `$3` is enforced before send by `validateWagerFloor`/`assertWagerSpendCaps`.
+- **Jupiter `/predict` `$5`:** unchanged and regression-tested.
+- **Beta `$10–$100` disclosure:** intentionally left unchanged (recommendation band, not minimum).
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to local/static/fake-seam evidence).** Stage C gate PASS; all executable/static gates green.
+- **Smallest next action:** after authorized live testing, verify a `$3` production PREDICT wager end-to-end (USDC and SOL-equivalent) and confirm Jupiter `/predict` still rejects below `$5`; no push/deploy/mainnet/bot action performed.

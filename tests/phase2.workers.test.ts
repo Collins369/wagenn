@@ -506,6 +506,97 @@ describe("HeliusMarketListener — WS lifecycle, ingest, resync", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Phase 11 — subscribeMarket (one-shot hydrate + subscribe for a new /create)
+// ---------------------------------------------------------------------------
+
+describe("HeliusMarketListener — subscribeMarket hydration", () => {
+  function makeSubscribeListener(socket: FakeSocket, fetchData: (pda: string) => Promise<string | null>) {
+    const { db } = makeFakeDb();
+    return new HeliusMarketListener({
+      wsUrl: "wss://mainnet.helius-rpc.com/?api-key=test",
+      db,
+      logger: {
+        trace: () => {},
+        debug: () => {},
+        info: () => {},
+        warn: () => {},
+        error: () => {},
+        fatal: () => {},
+      },
+      now: () => 1_000_000,
+      // No startup markets: only subscribeMarket should add the PDA.
+      activeMarketPdas: [],
+      wsFactory: () => socket as never,
+      fetchAccountData: fetchData,
+    });
+  }
+
+  test("subscribes the PDA and ingests its account into poolCache", async () => {
+    const socket = new FakeSocket("ws://fake");
+    const listener = makeSubscribeListener(socket, async () => FIXTURE_443_B64);
+    const startPromise = listener.start();
+    socket.open();
+    await startPromise;
+    // Establish a fresh WS heartbeat so isMarketFresh() can be trusted.
+    socket.message({ jsonrpc: "2.0", id: 999, result: 1 });
+    await settle();
+    socket.sent.length = 0;
+
+    const state = await listener.subscribeMarket(MARKET_PDA);
+
+    expect(state).not.toBeNull();
+    expect(state!.marketPda).toBe(MARKET_PDA);
+    expect(poolCache.get(MARKET_PDA)).toBeDefined();
+    const subscribes = socket.sent.filter((m) => m.includes("accountSubscribe"));
+    expect(subscribes.length).toBe(1);
+    expect(subscribes[0]).toContain(MARKET_PDA);
+    expect(listener.isMarketFresh(MARKET_PDA)).toBe(true);
+    await listener.stop();
+  });
+
+  test("repeat subscribeMarket is idempotent (one subscription, same state)", async () => {
+    const socket = new FakeSocket("ws://fake");
+    let fetches = 0;
+    const listener = makeSubscribeListener(socket, async () => {
+      fetches += 1;
+      return FIXTURE_443_B64;
+    });
+    const startPromise = listener.start();
+    socket.open();
+    await startPromise;
+    socket.sent.length = 0;
+
+    const first = await listener.subscribeMarket(MARKET_PDA);
+    const second = await listener.subscribeMarket(MARKET_PDA);
+
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    const subscribes = socket.sent.filter((m) => m.includes("accountSubscribe"));
+    expect(subscribes.length).toBe(1);
+    // Re-ingestion is harmless and still attempted (freshness refresh).
+    expect(fetches).toBe(2);
+    await listener.stop();
+  });
+
+  test("returns null when no account data is available (still subscribes)", async () => {
+    const socket = new FakeSocket("ws://fake");
+    const listener = makeSubscribeListener(socket, async () => null);
+    const startPromise = listener.start();
+    socket.open();
+    await startPromise;
+    socket.sent.length = 0;
+
+    const state = await listener.subscribeMarket(MARKET_PDA);
+    expect(state).toBeNull();
+    expect(poolCache.get(MARKET_PDA)).toBeUndefined();
+    const subscribes = socket.sent.filter((m) => m.includes("accountSubscribe"));
+    expect(subscribes.length).toBe(1);
+    await listener.stop();
+  });
+});
+
+
+// ---------------------------------------------------------------------------
 // 3-tier policy
 // ---------------------------------------------------------------------------
 

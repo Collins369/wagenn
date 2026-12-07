@@ -667,6 +667,22 @@ describe("setMyCommands registers the Phase 3.5 command set", () => {
     for (const name of ["claim", "withdraw", "export"]) {
       expect(byName.has(name)).toBe(false);
     }
+    // Phase 12: the wager command advertises the $3 production minimum.
+    expect(String(byName.get("wager")!.description)).toBe(
+      "Place a wager (min $3)",
+    );
+  });
+
+  test("/help advertises the $3 production minimum", async () => {
+    const harness = makeHarness({ db: {} });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/help"));
+
+    const text = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(text).toContain("place a wager (min $3)");
   });
 });
 
@@ -1151,7 +1167,10 @@ describe("Phase 10 — /create grammar routing", () => {
     const replies = harness.calls
       .filter((entry) => entry.method === "sendMessage")
       .map((entry) => String(entry.payload.text ?? ""));
-    expect(replies).toContain("Market creation submitted.");
+    // Missing marketPda → defensive text fallback, but it names the new market
+    // (never the bare "Market creation submitted." stub as the only reply).
+    expect(replies.join("\n")).toContain("WGN-BBBB");
+    expect(replies).not.toContain("Market creation submitted.");
   });
 
   test("invalid spec surfaces the /create usage examples", async () => {

@@ -38,7 +38,6 @@ import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 
 import {
   DEV_SAFETY_CAPS,
-  MIN_PRODUCTION_WAGER_USDC_E6,
   SAFETY_LIMITS,
   type AppConfig,
 } from "../config";
@@ -48,7 +47,7 @@ import { getQuickBetPresets } from "../core/canonical";
 import {
   computeSolPresets,
   convertAmountPure,
-  minWagerFloorUsdcE6,
+  validateWagerFloor,
 } from "./assetConvert";
 import {
   getPoolState,
@@ -96,6 +95,7 @@ import {
 } from "./authorityOps";
 import { formatExpiryMinuteUtc } from "../core/pythCreateSpec";
 import { normalizeLinkCode, LinkCodeStore } from "./linkCodes";
+import { persistCardMessage } from "./syndicationCard";
 import {
   DiscordEditSkippedError,
   type DiscordCardApi,
@@ -170,7 +170,10 @@ interface DiscordInteractionLike {
   readonly channel?: {
     readonly id: string;
     readonly type?: number;
-    send?(payload: unknown): Promise<{ id?: string }>;
+    send?(payload: unknown): Promise<{
+      id?: string;
+      pin?(): Promise<unknown>;
+    }>;
   } | null;
   deferred?: boolean;
   replied?: boolean;
@@ -283,6 +286,12 @@ export interface DiscordBotDeps {
   readonly refreshMarketState?: (
     marketPda: string,
   ) => Promise<PoolState | null>;
+  /**
+   * Phase 11: one-shot hydrate + subscribe a freshly created market so its live
+   * channel card is correct immediately (index-wired to
+   * `HeliusMarketListener.subscribeMarket`).
+   */
+  readonly hydrateMarket?: (marketPda: string) => Promise<PoolState | null>;
   readonly liveTradingEnabled?: boolean;
   /**
    * Injected Jupiter Prediction service (Phase 8). Receives no key material.
@@ -362,7 +371,7 @@ export function buildDiscordSlashCommands(
 ): DiscordSlashCommand[] {
   const wager = new SlashCommandBuilder()
     .setName("wager")
-    .setDescription("Place a wager (min $10)")
+    .setDescription("Place a wager (min $3)")
     .addStringOption((option) =>
       option.setName("code").setDescription("Market code").setRequired(true),
     )
@@ -1728,8 +1737,94 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
             : "operator";
         return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
       }
+      if (candidate.ok === true && typeof candidate.shortCode === "string") {
+        return `✅ Market ${candidate.shortCode} created.`;
+      }
     }
     return "Market creation submitted.";
+  }
+
+  /** Extract the fields the card-post path needs from a typed create result. */
+  function extractCreateSuccess(result: unknown): {
+    shortCode: string;
+    marketPda: string;
+    existing: boolean;
+  } | null {
+    if (typeof result !== "object" || result === null) return null;
+    const candidate = result as {
+      ok?: unknown;
+      existing?: unknown;
+      shortCode?: unknown;
+      marketPda?: unknown;
+    };
+    if (candidate.ok !== true) return null;
+    if (typeof candidate.shortCode !== "string") return null;
+    if (typeof candidate.marketPda !== "string") return null;
+    return {
+      shortCode: candidate.shortCode,
+      marketPda: candidate.marketPda,
+      existing: candidate.existing === true,
+    };
+  }
+
+  /**
+   * Short confirmation following a posted card. A dedup hit links the existing
+   * WGN code. Never reduces a real create to only "Market creation submitted."
+   */
+  function createCardConfirmation(result: unknown, linkExisting: boolean): string {
+    if (typeof result === "object" && result !== null) {
+      const candidate = result as {
+        existing?: unknown;
+        marketType?: unknown;
+        shortCode?: unknown;
+        question?: unknown;
+        expiryTs?: unknown;
+        resolverHandle?: unknown;
+      };
+      const code =
+        typeof candidate.shortCode === "string"
+          ? candidate.shortCode
+          : "WGN-????";
+      if (linkExisting || candidate.existing === true) {
+        return `Market ${code} already exists; this channel joined it. Use the card above to trade.`;
+      }
+      if (candidate.marketType === "SOCIAL") {
+        const question =
+          typeof candidate.question === "string" ? candidate.question : "";
+        const expiry = formatSocialExpiry(candidate.expiryTs);
+        const handle =
+          typeof candidate.resolverHandle === "string" &&
+          candidate.resolverHandle.length > 0
+            ? candidate.resolverHandle
+            : "operator";
+        return `✅ SOCIAL market ${code} is live: "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
+      }
+      return `✅ Market ${code} is live. Use the card above to trade.`;
+    }
+    return "✅ Market is live. Use the card above to trade.";
+  }
+
+  /** Read the persisted card message id for `(marketPda, DISCORD, channelId)`. */
+  async function loadSyndicationCardId(
+    marketPda: string,
+    chatId: string,
+  ): Promise<string | null> {
+    try {
+      const rows = await deps.db
+        .select({ cardMessageId: groupSyndications.cardMessageId })
+        .from(groupSyndications)
+        .where(
+          and(
+            eq(groupSyndications.marketPda, marketPda),
+            eq(groupSyndications.platform, "DISCORD"),
+            eq(groupSyndications.chatId, chatId),
+          ),
+        )
+        .limit(1);
+      return rows[0]?.cardMessageId ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /** Format a SOCIAL expiry (bigint/number/string seconds) as `YYYY-MM-DD HH:MM`. */
@@ -1784,7 +1879,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         await replyEphemeral(interaction, failure);
         return;
       }
-      await replyEphemeral(interaction, createSuccessMessage(result));
+      await finishCreateSuccess(interaction, result);
     } catch (error) {
       if (error instanceof OperatorDisabledError) {
         await replyEphemeral(
@@ -1795,6 +1890,85 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       }
       await replyEphemeral(interaction, "Market creation is unavailable right now.");
     }
+  }
+
+  /**
+   * Post the live `/join` channel card for a just-created market, best-effort
+   * pin it, and persist its real message id via a card-only upsert. Never
+   * double-posts (an existing card is linked instead). Falls back to an
+   * ephemeral text confirmation when the channel/card is unavailable.
+   */
+  async function finishCreateSuccess(
+    interaction: ChatInputLike,
+    result: unknown,
+  ): Promise<void> {
+    const data = extractCreateSuccess(result);
+    if (!data) {
+      await replyEphemeral(interaction, createSuccessMessage(result));
+      return;
+    }
+    // Fresh price + WS subscription so the new card is correct immediately.
+    try {
+      await deps.refreshMarketState?.(data.marketPda);
+    } catch {
+      // Cached/default state is acceptable.
+    }
+    try {
+      await deps.hydrateMarket?.(data.marketPda);
+    } catch {
+      // Hydration is best-effort; the listener resyncs on reconnect.
+    }
+    const channelId = interaction.channelId ?? interaction.channel?.id ?? "";
+    if (!channelId) {
+      await replyEphemeral(interaction, createSuccessMessage(result));
+      return;
+    }
+    const existingCardId = await loadSyndicationCardId(data.marketPda, channelId);
+    if (existingCardId) {
+      await replyEphemeral(interaction, createCardConfirmation(result, true));
+      return;
+    }
+    const market = await loadMarket(data.shortCode);
+    if (!market) {
+      await replyEphemeral(interaction, createSuccessMessage(result));
+      return;
+    }
+    const model = await buildDiscordModel(market, channelId);
+    const card = renderDiscordMarketCard(model);
+    const channel = interaction.channel;
+    let messageId: string | null = null;
+    if (channel && typeof channel.send === "function") {
+      try {
+        const sent = await channel.send({
+          embeds: [card.embed],
+          components: toDiscordComponents(card.rows),
+        });
+        messageId = sent?.id ?? null;
+        // Best-effort pin; a missing permission / 50-pin cap is swallowed.
+        try {
+          if (typeof sent?.pin === "function") await sent.pin();
+        } catch {
+          // Pin is best-effort; the card still posted.
+        }
+      } catch {
+        messageId = null;
+      }
+    }
+    if (!messageId) {
+      // channel.send unavailable/failed → ephemeral confirmation only, no id.
+      await replyEphemeral(interaction, createSuccessMessage(result));
+      return;
+    }
+    await persistCardMessage({
+      db: deps.db,
+      platform: "DISCORD",
+      marketPda: market.marketPda,
+      chatId: channelId,
+      messageId,
+      renderedBps: model.yesPriceBps,
+      nowMs: now(),
+    });
+    await replyEphemeral(interaction, createCardConfirmation(result, false));
   }
 
   // ---- /wager (all users) -------------------------------------------------
@@ -1867,31 +2041,21 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     user: { maxTxUsdcE6?: bigint | null } | null,
   ): Promise<string | null> {
     const devCaps = deps.config.devSafetyCaps;
-    if (asset === "USDC") {
-      const floor = minWagerFloorUsdcE6(devCaps);
-      if (amountRaw < floor) return `USDC wagers must be at least $${Number(floor) / 1_000_000}.`;
-      if (devCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_USDC_E6) {
-        return "USDC wagers are capped at $2.00 in dev mode.";
-      }
-      if (user?.maxTxUsdcE6 && amountRaw > user.maxTxUsdcE6) {
-        return "That exceeds your per-transaction cap.";
-      }
-      return null;
-    }
-    if (devCaps && amountRaw < SAFETY_LIMITS.MIN_WAGER_LAMPORTS) {
-      return "SOL wagers must be at least 0.01 SOL.";
-    }
-    if (devCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9) {
-      return "SOL wagers are capped at 0.03 SOL in dev mode.";
-    }
-    if (!devCaps) {
-      const solUsdE6 = deps.getSolUsdE6 ? await deps.getSolUsdE6() : 0n;
-      if (solUsdE6 > 0n) {
-        const usdE6 = (amountRaw * solUsdE6) / 1_000_000_000n;
-        if (usdE6 < MIN_PRODUCTION_WAGER_USDC_E6) {
-          return "SOL wagers must be worth at least $10.";
-        }
-      }
+    const solUsdE6 =
+      !devCaps && asset === "SOL"
+        ? deps.getSolUsdE6
+          ? await deps.getSolUsdE6()
+          : 0n
+        : null;
+    const floorError = validateWagerFloor({
+      asset,
+      amountRaw,
+      devSafetyCaps: devCaps,
+      solUsdE6,
+    });
+    if (floorError) return floorError;
+    if (asset === "USDC" && user?.maxTxUsdcE6 && amountRaw > user.maxTxUsdcE6) {
+      return "That exceeds your per-transaction cap.";
     }
     return null;
   }
@@ -1932,7 +2096,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
   ): Promise<void> {
     const help =
       "⚡ **Wagenn help**\n" +
-      "/wager <code> <yes|no> <amount> — place a wager (min $10)\n" +
+      "/wager <code> <yes|no> <amount> — place a wager (min $3)\n" +
       "/join <code> — post a market card here\n" +
       "/wallet — create/import/manage your wallet\n" +
       "/portfolio — view positions & balances\n" +

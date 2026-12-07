@@ -30,7 +30,6 @@ import type { Connection } from "@solana/web3.js";
 
 import {
   DEV_SAFETY_CAPS,
-  MIN_PRODUCTION_WAGER_USDC_E6,
   SAFETY_LIMITS,
   resolveOperatorUserIds,
   type AppConfig,
@@ -41,6 +40,7 @@ import {
   computeSolPresets,
   convertAmountPure,
   minWagerFloorUsdcE6,
+  validateWagerFloor,
 } from "./assetConvert";
 import {
   groupSyndications,
@@ -92,6 +92,7 @@ import {
 } from "./confirmNonce";
 import { LinkCodeStore } from "./linkCodes";
 import { OperatorDisabledError } from "./authorityOps";
+import { persistCardMessage } from "./syndicationCard";
 import { formatExpiryMinuteUtc } from "../core/pythCreateSpec";
 import {
   resolveSocialMarket as defaultResolveSocialMarket,
@@ -200,6 +201,12 @@ export interface TelegramBotDeps {
   readonly refreshMarketState?: (
     marketPda: string,
   ) => Promise<PoolState | null>;
+  /**
+   * Phase 11: one-shot hydrate + subscribe a freshly created market so its live
+   * card is correct immediately and WS-live without a restart (index-wired to
+   * `HeliusMarketListener.subscribeMarket`).
+   */
+  readonly hydrateMarket?: (marketPda: string) => Promise<PoolState | null>;
   /** Estimate missing outcome ATAs + dynamic USDC rent reimbursement for quotes. */
   readonly estimateAtaSetup?: (
     userId: string,
@@ -306,6 +313,29 @@ export function isEphemeralUnavailable(error: unknown): boolean {
   );
 }
 
+/**
+ * True ONLY for a PERMANENT ephemeral rejection ("not supported" / "not
+ * allowed"). A 15-second-window "too old" rejection is transient and must never
+ * trip the process-wide breaker.
+ */
+export function isEphemeralPermanentlyUnsupported(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as {
+    error_code?: number;
+    status?: number;
+    description?: string;
+    message?: string;
+  };
+  const code = candidate.error_code ?? candidate.status;
+  if (code !== 400) return false;
+  const description = `${candidate.description ?? ""} ${
+    candidate.message ?? ""
+  }`.toLowerCase();
+  if (/too old/.test(description)) return false;
+  if (!/ephemeral/.test(description)) return false;
+  return /(not supported|not allowed)/.test(description);
+}
+
 function sanitizeDescription(value: string): string {
   return value
     .slice(0, 160)
@@ -355,6 +385,21 @@ function hasInsert(db: unknown): db is Database {
 // ---------------------------------------------------------------------------
 // Bot factory
 // ---------------------------------------------------------------------------
+
+const PREDICT_DISMISS_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/** 8-char base62 nonce → `x:ped:<nonce>` is 14 UTF-8 bytes (≤64). */
+function predictDismissNonce(): string {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let nonce = "";
+  for (let i = 0; i < bytes.length; i++) {
+    nonce +=
+      PREDICT_DISMISS_ALPHABET[bytes[i]! % PREDICT_DISMISS_ALPHABET.length];
+  }
+  return nonce;
+}
 
 export function createTelegramBot(
   config: AppConfig,
@@ -539,6 +584,33 @@ export function createTelegramBot(
     }
     const timer = setTimeout(fn, delayMs);
     (timer as { unref?: () => void }).unref?.();
+  }
+
+  // ---- group `/predict` ephemeral dismiss store (Phase 11) ----------------
+  //
+  // The dismiss button is `x:ped:<nonce>` (6 + 8 = 14 UTF-8 bytes, well under
+  // the 64-byte callback-data limit). Entries are receiver-bound and expire
+  // after ~5 minutes; capacity is bounded so a long-lived process cannot leak.
+  const PREDICT_EPHEMERAL_TTL_MS = 300_000;
+  const PREDICT_EPHEMERAL_CAPACITY = 1_000;
+  interface PredictEphemeralEntry {
+    readonly chatId: number | string;
+    readonly receiverUserId: number;
+    readonly ephemeralMessageId?: number;
+    /** Public-fallback message id (only for `kind:"public"`). */
+    readonly messageId?: number;
+    readonly kind: "ephemeral" | "public";
+    readonly expiresAtMs: number;
+  }
+  const predictEphemerals = new Map<string, PredictEphemeralEntry>();
+
+  function issuePredictEphemeralNonce(): string {
+    if (predictEphemerals.size >= PREDICT_EPHEMERAL_CAPACITY) {
+      // Evict the oldest insertion (Map preserves insertion order).
+      const oldest = predictEphemerals.keys().next();
+      if (!oldest.done) predictEphemerals.delete(oldest.value);
+    }
+    return predictDismissNonce();
   }
 
   /** Sensible ceiling for a self-service per-transaction USDC cap ($1,000). */
@@ -915,6 +987,7 @@ export function createTelegramBot(
     joinTier: "ORIGIN" | "CO_HOST" | "MIRROR";
     adminFeeUnlocked: boolean;
     lpDepositedUsdcE6: bigint;
+    cardMessageId: string | null;
   } | null> {
     if (!hasSelect(deps.db)) return null;
     const chatId = ctx.chat?.id;
@@ -925,6 +998,7 @@ export function createTelegramBot(
           joinTier: groupSyndications.joinTier,
           adminFeeUnlocked: groupSyndications.adminFeeUnlocked,
           lpDepositedUsdcE6: groupSyndications.lpDepositedUsdcE6,
+          cardMessageId: groupSyndications.cardMessageId,
         })
         .from(groupSyndications)
         .where(
@@ -936,6 +1010,30 @@ export function createTelegramBot(
         )
         .limit(1);
       return rows[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Read the persisted card message id for `(marketPda, TELEGRAM, chatId)`. */
+  async function loadSyndicationCardId(
+    marketPda: string,
+    chatId: string,
+  ): Promise<string | null> {
+    if (!hasSelect(deps.db)) return null;
+    try {
+      const rows = await deps.db
+        .select({ cardMessageId: groupSyndications.cardMessageId })
+        .from(groupSyndications)
+        .where(
+          and(
+            eq(groupSyndications.marketPda, marketPda),
+            eq(groupSyndications.platform, "TELEGRAM"),
+            eq(groupSyndications.chatId, chatId),
+          ),
+        )
+        .limit(1);
+      return rows[0]?.cardMessageId ?? null;
     } catch {
       return null;
     }
@@ -2319,12 +2417,17 @@ export function createTelegramBot(
     ctx: Context,
     rendered: { text: string; buttons: CardButton[][] },
   ): Promise<void> {
-    await ctx.reply(rendered.text, {
-      parse_mode: "HTML",
-      ...(rendered.buttons.length > 0
-        ? { reply_markup: toInlineKeyboard(rendered.buttons) }
-        : {}),
-    });
+    if (ctx.chat?.type === "private") {
+      await ctx.reply(rendered.text, {
+        parse_mode: "HTML",
+        ...(rendered.buttons.length > 0
+          ? { reply_markup: toInlineKeyboard(rendered.buttons) }
+          : {}),
+      });
+      return;
+    }
+    // Group / supergroup: NEVER post a persistent public prediction result.
+    await deliverPredictGroup(ctx, rendered);
   }
 
   function predictErrorCode(error: unknown): string {
@@ -2401,39 +2504,82 @@ export function createTelegramBot(
     });
   }
 
-  /** True when the incoming update already carries an ephemeral message context. */
-  function hasPredictEphemeralContext(ctx: Context): boolean {
-    const message = ctx.message as { ephemeral_message_id?: unknown } | undefined;
-    if (typeof message?.ephemeral_message_id === "number") return true;
-    const callbackMessage = ctx.callbackQuery?.message as
-      | { ephemeral_message_id?: unknown }
-      | undefined;
-    return typeof callbackMessage?.ephemeral_message_id === "number";
-  }
-
-  /** Reply with the rendered result as an ephemeral message to `ctx.from`. */
-  async function sendPredictRenderedEphemeral(
+  /**
+   * Send `rendered` as an ephemeral message to `ctx.from` in the current chat.
+   * Appends a `[ ✕ Dismiss ]` row bound to a receiver-scoped nonce and stores
+   * the delivery so the dismiss callback can delete it. Returns the stored
+   * entry on success, `null` on failure. A transient 15s-window error never
+   * trips the process-wide breaker; only a permanent "not supported"/"not
+   * allowed" rejection counts toward it.
+   */
+  async function sendPredictEphemeral(
     ctx: Context,
     rendered: { text: string; buttons: CardButton[][] },
-  ): Promise<boolean> {
+  ): Promise<PredictEphemeralEntry | null> {
     const chatId = ctx.chat?.id;
     const userId = ctx.from?.id;
-    if (chatId == null || userId == null) return false;
+    if (chatId == null || userId == null) return null;
+    // Process-wide breaker: a permanently unsupported deployment stops trying.
+    if (ephemeralBreakerTripped) return null;
+    const nonce = issuePredictEphemeralNonce();
+    const callback = ctx.callbackQuery;
+    const incomingEphemeralId =
+      (ctx.message as { ephemeral_message_id?: unknown } | undefined)
+        ?.ephemeral_message_id ??
+      (
+        ctx.callbackQuery?.message as
+          | { ephemeral_message_id?: unknown }
+          | undefined
+      )?.ephemeral_message_id;
+    const buttons: CardButton[][] = [
+      ...rendered.buttons,
+      [{ text: "✕ Dismiss", callbackData: `x:ped:${nonce}` }],
+    ];
     try {
-      await ctx.api.sendMessage(chatId, rendered.text, {
+      const message = await ctx.api.sendMessage(chatId, rendered.text, {
         parse_mode: "HTML",
-        ...(rendered.buttons.length > 0
-          ? { reply_markup: toInlineKeyboard(rendered.buttons) }
+        link_preview_options: { is_disabled: true },
+        reply_markup: toInlineKeyboard(buttons),
+        ephemeral_message_parameters: {
+          receiver_user_id: userId,
+          ...(callback
+            ? {
+                callback_query_id: callback.id,
+                replace_callback_query_message: false,
+              }
+            : {}),
+        },
+        ...(typeof incomingEphemeralId === "number"
+          ? {
+              reply_parameters: { ephemeral_message_id: incomingEphemeralId },
+            }
           : {}),
-        ephemeral_message_parameters: { receiver_user_id: userId },
-      } as never);
-      return true;
+      });
+      ephemeralUnsupportedStreak = 0;
+      const eid = (message as { ephemeral_message_id?: number })
+        .ephemeral_message_id;
+      const entry: PredictEphemeralEntry = {
+        chatId,
+        receiverUserId: userId,
+        ephemeralMessageId: typeof eid === "number" ? eid : undefined,
+        kind: "ephemeral",
+        expiresAtMs: now() + PREDICT_EPHEMERAL_TTL_MS,
+      };
+      predictEphemerals.set(nonce, entry);
+      return entry;
     } catch (error) {
+      if (isEphemeralPermanentlyUnsupported(error)) {
+        ephemeralUnsupportedStreak += 1;
+        if (ephemeralUnsupportedStreak >= 2) {
+          ephemeralBreakerTripped = true;
+          logger?.warn?.("telegram: ephemeral breaker tripped");
+        }
+      }
       logger?.warn?.(
         "telegram: predict ephemeral reply failed",
         JSON.stringify(describeTelegramError(error)),
       );
-      return false;
+      return null;
     }
   }
 
@@ -2461,21 +2607,55 @@ export function createTelegramBot(
     }
   }
 
-  /** Zero-leak generic hint posted in a group so the command is never silent. */
-  async function sendPredictGroupHint(ctx: Context): Promise<void> {
+  /**
+   * Last-resort zero-leak group notice (only when both ephemeral AND DM fail):
+   * exactly one public message with a self-destructing Dismiss button. It never
+   * contains prediction results.
+   */
+  async function sendPredictPublicNotice(ctx: Context): Promise<void> {
     const chatId = ctx.chat?.id;
+    const userId = ctx.from?.id;
     if (chatId == null) return;
+    const nonce = issuePredictEphemeralNonce();
     try {
-      await ctx.api.sendMessage(
+      const message = await ctx.api.sendMessage(
         chatId,
-        "Prediction browsing is in a private chat with me: /predict",
+        "Prediction results are sent in a private message. Open /predict in a DM with me.",
+        {
+          reply_markup: toInlineKeyboard([
+            [{ text: "✕ Dismiss", callbackData: `x:ped:${nonce}` }],
+          ]),
+        },
       );
+      predictEphemerals.set(nonce, {
+        chatId,
+        receiverUserId: userId ?? 0,
+        messageId: message.message_id,
+        kind: "public",
+        expiresAtMs: now() + PREDICT_EPHEMERAL_TTL_MS,
+      });
+      const messageId = message.message_id;
+      scheduleDelete(() => {
+        void ctx.api.deleteMessage(chatId, messageId).catch(() => undefined);
+      }, 60_000);
     } catch (error) {
       logger?.warn?.(
-        "telegram: predict group hint failed",
+        "telegram: predict public notice failed",
         JSON.stringify(describeTelegramError(error)),
       );
     }
+  }
+
+  /** Group delivery ladder: ephemeral → DM → one dismissible public notice. */
+  async function deliverPredictGroup(
+    ctx: Context,
+    rendered: { text: string; buttons: CardButton[][] },
+  ): Promise<void> {
+    const ephemeral = await sendPredictEphemeral(ctx, rendered);
+    if (ephemeral) return;
+    const dmSent = await sendPredictDm(ctx, rendered);
+    if (dmSent) return;
+    await sendPredictPublicNotice(ctx);
   }
 
   /** Log + surface a prediction error without leaking into a group. */
@@ -2494,8 +2674,8 @@ export function createTelegramBot(
       await ctx.reply(message);
       return;
     }
-    await sendPredictGroupHint(ctx);
-    await sendPredictDm(ctx, { text: message, buttons: [] });
+    // Zero-leak ladder: ephemeral → DM → dismissible public notice.
+    await deliverPredictGroup(ctx, { text: message, buttons: [] });
   }
 
   async function handlePredictCommand(
@@ -2503,7 +2683,14 @@ export function createTelegramBot(
     rawArgs?: string,
   ): Promise<void> {
     if (!predictEnabled || !deps.prediction) {
-      await ctx.reply(predictDisabledText());
+      if (ctx.chat?.type === "private") {
+        await ctx.reply(predictDisabledText());
+      } else {
+        await deliverPredictGroup(ctx, {
+          text: predictDisabledText(),
+          buttons: [],
+        });
+      }
       return;
     }
     const from = ctx.from;
@@ -2539,14 +2726,9 @@ export function createTelegramBot(
       return;
     }
 
-    // Group / supergroup: NEVER silently return.
-    if (hasPredictEphemeralContext(ctx)) {
-      const delivered = await sendPredictRenderedEphemeral(ctx, rendered);
-      if (delivered) return;
-    }
-    // Zero-leak public hint + a DM carrying the actual rendered result.
-    await sendPredictGroupHint(ctx);
-    await sendPredictDm(ctx, rendered);
+    // Group / supergroup: ephemeral first, then DM, then one dismissible notice.
+    // Never a persistent public prediction result.
+    await deliverPredictGroup(ctx, rendered);
   }
 
   async function handlePredictEvent(
@@ -2864,6 +3046,62 @@ export function createTelegramBot(
     }
   }
 
+  /**
+   * `x:ped:<nonce>` — dismiss a `/predict` ephemeral (or its public fallback
+   * notice). Receiver-bound: only the original user may delete it. Owns its own
+   * acknowledgement so the caller never double-answers the callback.
+   */
+  async function handlePredictDismiss(
+    ctx: Context,
+    nonce: string,
+  ): Promise<void> {
+    const entry = predictEphemerals.get(nonce);
+    if (!entry) {
+      await showAlert(ctx, "This message has already expired.");
+      return;
+    }
+    const fromId = ctx.from?.id;
+    if (fromId == null || fromId !== entry.receiverUserId) {
+      await showAlert(ctx, "This message belongs to another user");
+      return;
+    }
+    if (now() >= entry.expiresAtMs) {
+      predictEphemerals.delete(nonce);
+      await showAlert(ctx, "This message has already expired.");
+      return;
+    }
+    predictEphemerals.delete(nonce);
+    await answerQuiet(ctx);
+    if (entry.kind === "ephemeral" && entry.ephemeralMessageId != null) {
+      // Prefer the context helper (it derives chat/receiver/id from the tapped
+      // ephemeral message); fall back to an explicit API call. Never
+      // `deleteMessage(chat, 0)` for an ephemeral message.
+      try {
+        await ctx.deleteEphemeralMessage();
+        return;
+      } catch {
+        // Fall through to the explicit ids.
+      }
+      try {
+        await ctx.api.deleteEphemeralMessage(
+          entry.chatId,
+          entry.receiverUserId,
+          entry.ephemeralMessageId,
+        );
+      } catch {
+        // Deletion is best-effort; the message also expires server-side.
+      }
+      return;
+    }
+    if (entry.messageId != null && entry.messageId !== 0) {
+      try {
+        await ctx.api.deleteMessage(entry.chatId, entry.messageId);
+      } catch {
+        // Best-effort for the non-ephemeral public fallback.
+      }
+    }
+  }
+
   async function handlePredictCallback(
     ctx: Context,
     raw: string,
@@ -2873,11 +3111,7 @@ export function createTelegramBot(
       await answerQuiet(ctx);
       return;
     }
-    if (ctx.chat?.type !== "private") {
-      await answerQuiet(ctx);
-      await sendDm(ctx, "Open /predict in a private chat with me.");
-      return;
-    }
+    const isPrivate = ctx.chat?.type === "private";
     const userId = String(from.id);
     const parsed = parsePredictCallback(raw);
     if (!parsed) {
@@ -2895,6 +3129,30 @@ export function createTelegramBot(
       return;
     }
     const action = probe.binding.action;
+
+    // Group policy: browsing (event/market/page) may stay ephemeral in the
+    // group; every trade action is DM-only and never executes here.
+    if (!isPrivate) {
+      if (action === "event" || action === "market" || action === "page") {
+        await answerQuiet(ctx);
+        const entry = predictTokens.peek(parsed.token, {
+          platform: "TELEGRAM",
+          userId,
+          action,
+        });
+        if (!entry) return;
+        if (action === "event") {
+          await handlePredictEvent(ctx, entry, userId);
+        } else if (action === "market") {
+          await handlePredictMarket(ctx, entry.binding.payload, userId);
+        } else {
+          await handlePredictCommand(ctx, "");
+        }
+        return;
+      }
+      await showAlert(ctx, "Open /predict in DM to trade.");
+      return;
+    }
 
     if (action === "event" || action === "market" || action === "page") {
       await answerQuiet(ctx);
@@ -2984,6 +3242,12 @@ export function createTelegramBot(
       // Ticket cancel owns its acknowledgement (never double-answered).
       if (/^x:tktcancel(?::[^:]+:[yn])?$/.test(raw)) {
         await handleTicketCancel(ctx);
+        return;
+      }
+      // `/predict` dismiss owns its acknowledgement (delete or alert, once).
+      const ped = /^x:ped:([A-Za-z0-9]{8})$/.exec(raw);
+      if (ped) {
+        await handlePredictDismiss(ctx, ped[1] ?? "");
         return;
       }
       await answerQuiet(ctx);
@@ -3506,8 +3770,72 @@ export function createTelegramBot(
             : "operator";
         return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
       }
+      if (candidate.ok === true && typeof candidate.shortCode === "string") {
+        return `✅ Market ${candidate.shortCode} created.`;
+      }
     }
     return "Market creation submitted.";
+  }
+
+  /** Extract the fields the card-post path needs from a typed create result. */
+  function extractCreateSuccess(result: unknown): {
+    shortCode: string;
+    marketPda: string;
+    existing: boolean;
+  } | null {
+    if (typeof result !== "object" || result === null) return null;
+    const candidate = result as {
+      ok?: unknown;
+      existing?: unknown;
+      shortCode?: unknown;
+      marketPda?: unknown;
+    };
+    if (candidate.ok !== true) return null;
+    if (typeof candidate.shortCode !== "string") return null;
+    if (typeof candidate.marketPda !== "string") return null;
+    return {
+      shortCode: candidate.shortCode,
+      marketPda: candidate.marketPda,
+      existing: candidate.existing === true,
+    };
+  }
+
+  /**
+   * Short confirmation that follows a posted card. Kept distinct from the bare
+   * `createSuccessMessage` fallback so a real create NEVER answers with only
+   * "Market creation submitted." A dedup hit links the existing WGN code.
+   */
+  function createCardConfirmation(result: unknown, linkExisting: boolean): string {
+    if (typeof result === "object" && result !== null) {
+      const candidate = result as {
+        existing?: unknown;
+        marketType?: unknown;
+        shortCode?: unknown;
+        question?: unknown;
+        expiryTs?: unknown;
+        resolverHandle?: unknown;
+      };
+      const code =
+        typeof candidate.shortCode === "string"
+          ? candidate.shortCode
+          : "WGN-????";
+      if (linkExisting || candidate.existing === true) {
+        return `Market ${code} already exists; this chat joined it. Use the card above to trade.`;
+      }
+      if (candidate.marketType === "SOCIAL") {
+        const question =
+          typeof candidate.question === "string" ? candidate.question : "";
+        const expiry = formatSocialExpiry(candidate.expiryTs);
+        const handle =
+          typeof candidate.resolverHandle === "string" &&
+          candidate.resolverHandle.length > 0
+            ? candidate.resolverHandle
+            : "operator";
+        return `✅ SOCIAL market ${code} is live: "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
+      }
+      return `✅ Market ${code} is live. Use the card above to trade.`;
+    }
+    return "✅ Market is live. Use the card above to trade.";
   }
 
   /** Format a SOCIAL expiry (bigint/number/string seconds) as `YYYY-MM-DD HH:MM`. */
@@ -3557,7 +3885,7 @@ export function createTelegramBot(
         await ctx.reply(failure);
         return;
       }
-      await ctx.reply(createSuccessMessage(result));
+      await finishCreateSuccess(ctx, result);
     } catch (error) {
       if (error instanceof OperatorDisabledError) {
         await ctx.reply("Market creation is currently disabled (operator-gated).");
@@ -3565,6 +3893,105 @@ export function createTelegramBot(
       }
       await ctx.reply("Market creation is unavailable right now.");
     }
+  }
+
+  /** Confirmation delivery: ephemeral in a group when possible, else DM, else text. */
+  async function sendCreateConfirmation(
+    ctx: Context,
+    text: string,
+  ): Promise<void> {
+    if (ctx.chat?.type === "private") {
+      await ctx.reply(text);
+      return;
+    }
+    const ephemeral = await sendPredictEphemeral(ctx, { text, buttons: [] });
+    if (ephemeral) return;
+    const dm = await sendPredictDm(ctx, { text, buttons: [] });
+    if (dm) return;
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return;
+    try {
+      await ctx.api.sendMessage(chatId, text);
+    } catch {
+      // Best-effort; the card itself already posted.
+    }
+  }
+
+  /**
+   * Post the live `/join` card for a just-created market, best-effort pin it,
+   * and persist its real message id via a card-only upsert. Never double-posts
+   * (an existing card is linked instead). Falls back to a text confirmation on
+   * any missing data / send failure.
+   */
+  async function finishCreateSuccess(
+    ctx: Context,
+    result: unknown,
+  ): Promise<void> {
+    if (!ctx.chat) return;
+    const data = extractCreateSuccess(result);
+    if (!data) {
+      await ctx.reply(createSuccessMessage(result));
+      return;
+    }
+    // Fresh price + WS subscription so the new card is correct immediately.
+    try {
+      await deps.refreshMarketState?.(data.marketPda);
+    } catch {
+      // Cached/default state is acceptable.
+    }
+    try {
+      await deps.hydrateMarket?.(data.marketPda);
+    } catch {
+      // Hydration is best-effort; the listener resyncs on reconnect.
+    }
+
+    // Target defect is groups; keep private `/create` as a text confirmation.
+    if (ctx.chat.type === "private") {
+      await ctx.reply(createSuccessMessage(result));
+      return;
+    }
+
+    const chatId = String(ctx.chat.id);
+    const chatTitle = (ctx.chat as { title?: string }).title ?? null;
+
+    const existingCardId = await loadSyndicationCardId(data.marketPda, chatId);
+    if (existingCardId) {
+      // Dedup: this chat already has a card for the market — link, don't repost.
+      await sendCreateConfirmation(ctx, createCardConfirmation(result, true));
+      return;
+    }
+
+    const market = await loadMarket(data.shortCode);
+    if (!market) {
+      await ctx.reply(createSuccessMessage(result));
+      return;
+    }
+    const model = await buildCardModelForChat(market, ctx.chat.id);
+    let sent: { messageId: number; renderedBps: number } | null = null;
+    try {
+      sent = await sendCard(ctx, model);
+    } catch (error) {
+      logger?.warn?.(
+        "telegram: create card send failed",
+        JSON.stringify(describeTelegramError(error)),
+      );
+      sent = null;
+    }
+    if (!sent) {
+      await ctx.reply(createSuccessMessage(result));
+      return;
+    }
+    await persistCardMessage({
+      db: deps.db,
+      platform: "TELEGRAM",
+      marketPda: market.marketPda,
+      chatId,
+      messageId: String(sent.messageId),
+      renderedBps: sent.renderedBps,
+      chatTitle,
+      nowMs: now(),
+    });
+    await sendCreateConfirmation(ctx, createCardConfirmation(result, false));
   }
 
   function resolveUserAsset(
@@ -3665,41 +4092,23 @@ export function createTelegramBot(
       return;
     }
     const devCaps = config.devSafetyCaps;
-    if (asset === "USDC") {
-      const floor = minWagerFloorUsdcE6(devCaps);
-      if (amountRaw < floor) {
-        await ctx.reply(`USDC wagers must be at least ${formatUsdc(floor)}.`);
-        return;
-      }
-      if (devCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_USDC_E6) {
-        await ctx.reply("USDC wagers are capped at $2.00 in dev mode.");
-        return;
-      }
-      if (amountRaw > user.maxTxUsdcE6) {
-        await ctx.reply(
-          `That exceeds your per-transaction cap (${formatUsdc(user.maxTxUsdcE6)}).`,
-        );
-        return;
-      }
-    } else {
-      if (devCaps && amountRaw < SAFETY_LIMITS.MIN_WAGER_LAMPORTS) {
-        await ctx.reply("SOL wagers must be at least 0.01 SOL.");
-        return;
-      }
-      if (devCaps && amountRaw > DEV_SAFETY_CAPS.MAX_WAGER_LAMPORTS_E9) {
-        await ctx.reply("SOL wagers are capped at 0.03 SOL in dev mode.");
-        return;
-      }
-      if (!devCaps) {
-        const solUsdE6 = await resolveSolUsdE6();
-        if (solUsdE6 && solUsdE6 > 0n) {
-          const usdE6 = (amountRaw * solUsdE6) / 1_000_000_000n;
-          if (usdE6 < MIN_PRODUCTION_WAGER_USDC_E6) {
-            await ctx.reply("SOL wagers must be worth at least $10.");
-            return;
-          }
-        }
-      }
+    const solUsdE6 =
+      !devCaps && asset === "SOL" ? await resolveSolUsdE6() : null;
+    const floorError = validateWagerFloor({
+      asset,
+      amountRaw,
+      devSafetyCaps: devCaps,
+      solUsdE6,
+    });
+    if (floorError) {
+      await ctx.reply(floorError);
+      return;
+    }
+    if (asset === "USDC" && amountRaw > user.maxTxUsdcE6) {
+      await ctx.reply(
+        `That exceeds your per-transaction cap (${formatUsdc(user.maxTxUsdcE6)}).`,
+      );
+      return;
     }
     const binding: ConfirmBinding = {
       platform: "TELEGRAM",
@@ -4272,7 +4681,7 @@ export function createTelegramBot(
   async function handleHelpCommand(ctx: Context): Promise<void> {
     const help =
       "⚡ <b>Wagenn help</b>\n" +
-      "/wager &lt;code&gt; &lt;yes|no&gt; &lt;amount&gt; — place a wager (min $10)\n" +
+      "/wager &lt;code&gt; &lt;yes|no&gt; &lt;amount&gt; — place a wager (min $3)\n" +
       "/join &lt;code&gt; — post a market card in this chat\n" +
       "/wallet — create/import/manage your wallet\n" +
       "/portfolio — view positions &amp; balances\n" +
@@ -4686,7 +5095,7 @@ export function createTelegramBot(
   const commandsWithEphemeral: BotCommand[] = [
     {
       command: "wager",
-      description: "Place a wager (min $10)",
+      description: "Place a wager (min $3)",
       is_ephemeral: true,
     },
     { command: "join", description: "Post a market card by code" },

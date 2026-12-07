@@ -532,36 +532,59 @@ describe("Telegram /predict delivery (Phase 10)", () => {
     expect(String(dm.at(-1)?.payload.text ?? "")).toContain("Bitcoin");
   });
 
-  test("group /predict posts a zero-leak hint AND DMs the result", async () => {
+  test("group /predict sends one ephemeral message (no public result, no DM)", async () => {
     const { service } = makePrediction();
     const harness = makeTelegram({ on: true, prediction: service });
     await harness.bot.init();
 
     await harness.bot.handleUpdate(groupMessageUpdate("/predict"));
-    const group = sendsTo(harness, -1_000);
-    expect(group.length).toBe(1);
-    expect(String(group[0]!.payload.text ?? "")).toContain("private chat");
-    expect(String(group[0]!.payload.text ?? "")).toContain("/predict");
-
-    const dm = sendsTo(harness, DM_USER_ID);
-    expect(dm.length).toBe(1);
-    expect(String(dm[0]!.payload.text ?? "")).toContain("Bitcoin");
+    const ephemeral = harness.calls.filter(
+      (call) =>
+        call.method === "sendMessage" &&
+        Boolean(call.payload.ephemeral_message_parameters),
+    );
+    expect(ephemeral.length).toBe(1);
+    const params = ephemeral[0]!.payload.ephemeral_message_parameters as {
+      receiver_user_id?: number;
+    };
+    expect(params.receiver_user_id).toBe(DM_USER_ID);
+    expect(String(ephemeral[0]!.payload.text ?? "")).toContain("Bitcoin");
+    // Last row is a `x:ped:` Dismiss button (14 UTF-8 bytes → ≤64).
+    const rows = (
+      ephemeral[0]!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(rows.at(-1)!.map((b) => b.text)).toEqual(["✕ Dismiss"]);
+    const dismiss = rows.at(-1)![0]!.callback_data;
+    expect(dismiss).toMatch(/^x:ped:[A-Za-z0-9]{8}$/);
+    expect(Buffer.byteLength(dismiss, "utf8")).toBeLessThanOrEqual(64);
+    // Never a persistent public prediction result, and no DM fallback needed.
+    const publicSends = sendsTo(harness, -1_000).filter(
+      (call) => !call.payload.ephemeral_message_parameters,
+    );
+    expect(publicSends).toEqual([]);
+    expect(sendsTo(harness, DM_USER_ID).length).toBe(0);
   });
 
-  test("group /predict <query> does not post results to the group", async () => {
+  test("group /predict <query> sends results ephemerally, never publicly", async () => {
     const { service } = makePrediction();
     const harness = makeTelegram({ on: true, prediction: service });
     await harness.bot.init();
 
-    await harness.bot.handleUpdate(
-      groupMessageUpdate("/predict bitcoin"),
+    await harness.bot.handleUpdate(groupMessageUpdate("/predict bitcoin"));
+    const ephemeral = harness.calls.filter(
+      (call) =>
+        call.method === "sendMessage" &&
+        Boolean(call.payload.ephemeral_message_parameters),
     );
-    const group = sendsTo(harness, -1_000);
-    expect(String(group[0]!.payload.text ?? "")).not.toContain("Bitcoin");
-
-    const dm = sendsTo(harness, DM_USER_ID);
-    expect(String(dm[0]!.payload.text ?? "")).toContain("Results for");
-    expect(String(dm[0]!.payload.text ?? "")).toContain("Bitcoin");
+    expect(ephemeral.length).toBe(1);
+    expect(String(ephemeral[0]!.payload.text ?? "")).toContain("Results for");
+    expect(String(ephemeral[0]!.payload.text ?? "")).toContain("Bitcoin");
+    const publicSends = sendsTo(harness, -1_000).filter(
+      (call) => !call.payload.ephemeral_message_parameters,
+    );
+    expect(publicSends).toEqual([]);
   });
 
   test("ephemeral context replies ephemerally (no public hint)", async () => {
@@ -584,7 +607,7 @@ describe("Telegram /predict delivery (Phase 10)", () => {
     ).toBe(false);
   });
 
-  test("ephemeral send failure falls back to public hint + DM", async () => {
+  test("ephemeral send failure falls back to a DM (never a public result)", async () => {
     const { service } = makePrediction();
     const harness = makeTelegram({
       on: true,
@@ -597,8 +620,7 @@ describe("Telegram /predict delivery (Phase 10)", () => {
     const publicSends = sendsTo(harness, -1_000).filter(
       (call) => !call.payload.ephemeral_message_parameters,
     );
-    expect(publicSends.length).toBe(1);
-    expect(String(publicSends[0]!.payload.text ?? "")).toContain("private chat");
+    expect(publicSends).toEqual([]);
 
     const dm = sendsTo(harness, DM_USER_ID);
     expect(dm.length).toBe(1);
@@ -606,26 +628,32 @@ describe("Telegram /predict delivery (Phase 10)", () => {
     expect(harness.warnings.join("\n")).toContain("predict ephemeral reply failed");
   });
 
-  test("DM failure still leaves the public hint and logs a warning", async () => {
+  test("ephemeral+DM failure leaves exactly one dismissible public notice", async () => {
     const { service } = makePrediction();
     const harness = makeTelegram({
       on: true,
       prediction: service,
+      failEphemeral: true,
       failDm: true,
     });
     await harness.bot.init();
 
     await harness.bot.handleUpdate(groupMessageUpdate("/predict"));
-    const group = sendsTo(harness, -1_000);
-    expect(group.length).toBe(1);
-    expect(String(group[0]!.payload.text ?? "")).toContain("private chat");
-    // The DM attempt is made (and recorded) but the delivery failed.
-    expect(
-      harness.calls.some(
-        (call) =>
-          call.method === "sendMessage" && call.payload.chat_id === DM_USER_ID,
-      ),
-    ).toBe(true);
+    const publicSends = sendsTo(harness, -1_000).filter(
+      (call) => !call.payload.ephemeral_message_parameters,
+    );
+    expect(publicSends.length).toBe(1);
+    const notice = String(publicSends[0]!.payload.text ?? "");
+    expect(notice).toContain("private message");
+    // Zero-leak: the public fallback never carries prediction results.
+    expect(notice).not.toContain("Bitcoin");
+    const rows = (
+      publicSends[0]!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(rows.at(-1)!.map((b) => b.text)).toEqual(["✕ Dismiss"]);
+    expect(rows.at(-1)![0]!.callback_data).toMatch(/^x:ped:[A-Za-z0-9]{8}$/);
     expect(harness.warnings.join("\n")).toContain("predict DM delivery failed");
   });
 
@@ -1209,6 +1237,11 @@ describe("static audits", () => {
   // content guard fails on ANY change (committed or uncommitted), independent
   // of working-tree/HEAD state. `src/core/pythCreateSpec.ts` is explicitly
   // allowed to change in Phase 10 and is NOT protected here.
+  //
+  // Phase 12 re-pins `src/core/canonical.ts`: the approved Phase 12 Stage A
+  // plan changes its quick-bet doc comments from `$10/$25/$50/$100` to
+  // `$3/$5/$10` (comment-only; no logic change). The hash below is the Phase 12
+  // content-addressed baseline.
   const PROTECTED_FILE_HASHES: Record<string, string> = {
     "src/db/schema.ts":
       "908ff7a497e98a77a837405dd1ae8388ab2328e937940306b146a9738fe5c11b",
@@ -1223,8 +1256,15 @@ describe("static audits", () => {
     "src/core/autoClaim.ts":
       "787d71549ee218840d7f72361e331c1c6da317fa55aea94abe44863e6ee0679d",
     "src/core/canonical.ts":
-      "b814f2868a97795d8db0b7f5e51147333f9e5c8fb92b825fb4bdbb13a59aaeb7",
+      "b348f8b4de85840e130497119056ebf9a0c5c6170b38e04bd724b248ad804cf0",
   };
+
+  // `canonical.ts` is intentionally modified in the uncommitted Phase 12 tree
+  // (comment-only), so it is excluded from the pre-commit "diff vs HEAD" gate;
+  // its exact content is still enforced byte-for-byte by the hash test above.
+  const DIFF_VS_HEAD_TARGETS = Object.keys(PROTECTED_FILE_HASHES).filter(
+    (file) => file !== "src/core/canonical.ts",
+  );
 
   test("prohibited files are byte-identical to the Stage A baseline (sha256)", async () => {
     expect(Object.keys(PROTECTED_FILE_HASHES)).toHaveLength(7);
@@ -1248,7 +1288,7 @@ describe("static audits", () => {
         "--name-only",
         "HEAD",
         "--",
-        ...Object.keys(PROTECTED_FILE_HASHES),
+        ...DIFF_VS_HEAD_TARGETS,
         "src/workers/cardBroadcaster.ts",
       ],
       { stdout: "pipe", stderr: "pipe" },

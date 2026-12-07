@@ -443,6 +443,33 @@ export class HeliusMarketListener {
   }
 
   /**
+   * Phase 11: one-shot hydrate + subscribe a single market so a freshly created
+   * market is correct immediately and WS-live without a restart. Idempotent —
+   * re-subscribing the same PDA is a no-op and re-ingesting is harmless.
+   * Returns the resulting `poolCache` state, or `null` when the account data is
+   * unavailable/undecodable.
+   */
+  async subscribeMarket(marketPda: string): Promise<PoolState | null> {
+    let state: PoolState | null = null;
+    const data = await this.loadData(marketPda);
+    if (data != null) {
+      try {
+        const account = decodeMarketAccountData(data);
+        await this.ingest(marketPda, account);
+        state = poolCache.get(marketPda) ?? null;
+      } catch {
+        this.lastError = "decode_failed";
+        this.logger?.warn?.("helius: subscribeMarket decode failed");
+      }
+    }
+    this.subscribe(marketPda);
+    // `ingest` marks the market hydrated on success; keep that signal only for
+    // a real state so freshness never trusts an empty cache entry.
+    if (state != null) this.syncedMarkets.add(marketPda);
+    return state;
+  }
+
+  /**
    * A market is fresh ONLY when the socket is connected, a recent heartbeat
    * arrived, and this market completed hydration after the last reconnect.
    */

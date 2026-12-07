@@ -282,8 +282,8 @@ const BASE_QUICK_BET_PRESETS: readonly bigint[] = [
  *
  * - Dev (`DEV_SAFETY_CAPS=true`): presets are capped at $2.00 and always
  *   include the $1.00 canary floor (unchanged Phase 1–3 behavior).
- * - Production (`DEV_SAFETY_CAPS=false`): the $10/$25/$50/$100 ladder filtered
- *   to ≤25% of the pool, always retaining the $10 floor.
+ * - Production (`DEV_SAFETY_CAPS=false`): the $3/$5/$10 ladder filtered
+ *   to ≤25% of the pool, always retaining the $3 floor.
  *
  * Presets larger than 25% of a thin pool are hidden so a single tap cannot
  * dominate the book.
@@ -315,7 +315,7 @@ export function getQuickBetPresets(
     return presets;
   }
 
-  // Production ladder: $10 / $25 / $50 / $100, bounded by pool depth.
+  // Production ladder: $3 / $5 / $10, bounded by pool depth.
   for (const amount of PRODUCTION_USDC_PRESETS_E6) {
     if (poolCap > 0n && amount > poolCap) continue;
     presets.push({

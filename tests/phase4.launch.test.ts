@@ -3,7 +3,7 @@
  *
  * Covers the production-config contract that only matters with
  * `DEV_SAFETY_CAPS=false` and the Phase-4 operational seams:
- *   - prod config: default $25 cap, $10/$25/$50/$100 ladder + $10 floor,
+ *   - prod config: default $25 cap, $3/$5/$10 ladder + $3 floor,
  *     `RELAYER_LOW_BALANCE_LAMPORTS` default 250M / env override + `.env.example`.
  *   - velocity: 5/min + 40/day on the live guarded send path; dry-run consumes
  *     nothing; SOL wager consumes 2 tokens; authority limiter is separate.
@@ -121,27 +121,26 @@ describe("P4-T1 production config", () => {
     expect(SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6).toBe(25_000_000n);
   });
 
-  test("production ladder is $10/$25/$50/$100 with a $10 floor", () => {
+  test("production ladder is $3/$5/$10 with a $3 floor", () => {
     expect(PRODUCTION_USDC_PRESETS_E6).toEqual([
+      3_000_000n,
+      5_000_000n,
       10_000_000n,
-      25_000_000n,
-      50_000_000n,
-      100_000_000n,
     ]);
-    expect(MIN_PRODUCTION_WAGER_USDC_E6).toBe(10_000_000n);
+    expect(MIN_PRODUCTION_WAGER_USDC_E6).toBe(3_000_000n);
 
     // Deep pool → the full ladder.
     expect(getQuickBetPresets(1_000_000_000n, false).map((p) => p.label)).toEqual(
-      ["$10", "$25", "$50", "$100"],
+      ["$3", "$5", "$10"],
     );
-    // 25% pool cap filters the upper rungs (pool 100M → cap 25M).
-    expect(getQuickBetPresets(100_000_000n, false).map((p) => p.label)).toEqual([
-      "$10",
-      "$25",
+    // 25% pool cap filters the upper rung (pool 30M → cap 7.5M keeps $3/$5).
+    expect(getQuickBetPresets(30_000_000n, false).map((p) => p.label)).toEqual([
+      "$3",
+      "$5",
     ]);
-    // Thin pool (cap 7.5M) → the $10 floor always remains.
-    const floor = getQuickBetPresets(30_000_000n, false);
-    expect(floor).toEqual([{ label: "$10", amountUsdcE6: 10_000_000n }]);
+    // Thin pool (cap 1M) → the $3 floor always remains.
+    const floor = getQuickBetPresets(4_000_000n, false);
+    expect(floor).toEqual([{ label: "$3", amountUsdcE6: 3_000_000n }]);
   });
 
   test("relayer low-balance threshold defaults to 250M and honors an env override", () => {

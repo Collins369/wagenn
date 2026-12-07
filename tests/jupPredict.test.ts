@@ -382,6 +382,19 @@ describe("buildBuyOrder guards", () => {
     ).rejects.toMatchObject({ code: "MIN_ORDER" });
   });
 
+  test("Phase 12: Jupiter PREDICT stays at $5.00 ($3.00/$4.99 reject, $5.00 accepts)", async () => {
+    expect(JUP_PREDICT_MIN_ORDER_USDC_E6).toBe(5_000_000n);
+    const { client } = makeClient(() => ({ body: orderBody() }));
+    for (const below of [3_000_000n, 4_990_000n]) {
+      await expect(
+        client.buildBuyOrder(buyParams({ depositUsdcE6: below })),
+      ).rejects.toMatchObject({ code: "MIN_ORDER" });
+    }
+    await expect(
+      client.buildBuyOrder(buyParams({ depositUsdcE6: 5_000_000n })),
+    ).resolves.toBeDefined();
+  });
+
   test("rejects amounts above the per-transaction cap", async () => {
     const { client } = makeClient(() => ({ body: orderBody() }));
     await expect(

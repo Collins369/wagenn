@@ -41,6 +41,7 @@ import {
   MAX_PRIORITY_FEE_MICRO_LAMPORTS_CEILING,
   MAX_PRIORITY_FEE_MICRO_LAMPORTS_DEV,
   MAX_TX_BYTES,
+  MIN_PRODUCTION_WAGER_USDC_E6,
   PREDICT_PROGRAM_ID,
   SAFETY_LIMITS,
   applyApiKeyQuery,
@@ -1870,7 +1871,14 @@ export interface WagerSpendCapsParams {
   readonly usdcEquivalentE6: bigint;
 }
 
-/** Enforce floor, per-user cap, and DEV_SAFETY_CAPS before signing. */
+/**
+ * Enforce floor, per-user cap, and DEV_SAFETY_CAPS before signing.
+ *
+ * Production (`DEV_SAFETY_CAPS=false`) additionally enforces a $3.00 ticket
+ * minimum for both USDC and SOL (USD-equivalent) wagers. Dev keeps the $1.00
+ * absolute floor and is bounded by the $2.00 `DEV_SAFETY_CAPS` ceiling; the
+ * production minimum never applies under dev caps.
+ */
 export function assertWagerSpendCaps(params: WagerSpendCapsParams): void {
   const { config, userMaxTxUsdcE6, inputAsset, amountRaw, usdcEquivalentE6 } =
     params;
@@ -1884,6 +1892,13 @@ export function assertWagerSpendCaps(params: WagerSpendCapsParams): void {
         `USDC wager below the $1.00 floor (${SAFETY_LIMITS.MIN_WAGER_USDC_E6}n)`,
       );
     }
+    // Production-only ticket minimum ($3.00). Under dev caps the $2.00 ceiling
+    // (below) rejects oversized wagers instead, so $1–$2 stays valid in dev.
+    if (!config.devSafetyCaps && amountRaw < MIN_PRODUCTION_WAGER_USDC_E6) {
+      throw new Error(
+        `USDC wager below the $3.00 production minimum (${MIN_PRODUCTION_WAGER_USDC_E6}n micro-USDC)`,
+      );
+    }
   } else if (amountRaw < SAFETY_LIMITS.MIN_WAGER_LAMPORTS) {
     throw new Error(
       `SOL wager below the 0.01 SOL floor (${SAFETY_LIMITS.MIN_WAGER_LAMPORTS}n lamports)`,
@@ -1892,6 +1907,17 @@ export function assertWagerSpendCaps(params: WagerSpendCapsParams): void {
 
   if (usdcEquivalentE6 <= 0n) {
     throw new Error("USDC-equivalent wager value must be positive");
+  }
+  // Production-only USD-equivalent floor for SOL wagers, checked after the
+  // 0.01 SOL absolute floor and conversion. Exactly $3.00 is accepted (`<`).
+  if (
+    !config.devSafetyCaps &&
+    inputAsset === "SOL" &&
+    usdcEquivalentE6 < MIN_PRODUCTION_WAGER_USDC_E6
+  ) {
+    throw new Error(
+      `SOL wager is worth $${(Number(usdcEquivalentE6) / 1_000_000).toFixed(2)}, below the $3.00 production minimum`,
+    );
   }
   if (usdcEquivalentE6 > userMaxTxUsdcE6) {
     throw new Error(
