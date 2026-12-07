@@ -126,6 +126,17 @@ export const CREATOR_FEE_SPLIT_BPS = Object.freeze({
 export const MIN_PRODUCTION_WAGER_USDC_E6 = 3_000_000n;
 
 /**
+ * Phase 13 — minimum upfront `/create <pool>` seed ($2.00 USDC, micro-USDC).
+ *
+ * `/create` accepts an optional leading pool seed between this floor and
+ * `DEV_SAFETY_CAPS.MAX_SEED_USDC_E6` ($10.00) **regardless of dev-cap mode**.
+ * This is a create-time seed range, not a relaxation of any wager/seed cap:
+ * the existing `MAX_SEED_USDC_E6` ($10) and user `maxTxUsdcE6` caps still apply.
+ * Amounts like `50` remain unsupported and reject before any create/seed.
+ */
+export const MIN_POOL_SEED_USDC_E6 = 2_000_000n;
+
+/**
  * USD preset ladder for the production stake ticket. Filtered by pool depth
  * (≤25%) at render time; the $3 floor always remains available.
  */

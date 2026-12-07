@@ -31,7 +31,8 @@ export type PythCreateSpecErrorCode =
   | "INVALID_DURATION"
   | "INVALID_EXPIRY"
   | "INVALID_QUESTION"
-  | "SOCIAL_QUOTE_REQUIRED";
+  | "SOCIAL_QUOTE_REQUIRED"
+  | "INVALID_POOL";
 
 /** Typed, user-safe parse error. */
 export class PythCreateSpecError extends Error {
@@ -50,11 +51,15 @@ export interface PythCreateSpec {
   readonly strikePriceE6: bigint;
   readonly expiryTs: bigint;
   readonly question: string;
+  /** Phase 13: optional upfront LP pool seed (micro-USDC), else `null`. */
+  readonly poolUsdcE6: bigint | null;
 }
 
 export interface SocialCreateSpec {
   readonly question: string;
   readonly expiryTs: bigint;
+  /** Phase 13: optional upfront LP pool seed (micro-USDC), else `null`. */
+  readonly poolUsdcE6: bigint | null;
 }
 
 export interface CreateSpecParseOptions {
@@ -79,14 +84,16 @@ const DURATION_UNIT_SECONDS: Record<string, number> = {
 // Shared usage / error strings (used verbatim by both bots)
 // ---------------------------------------------------------------------------
 
-/** Full `/create` usage with natural PRICE_PYTH, legacy, and SOCIAL examples. */
+/** Full `/create` usage with natural PRICE_PYTH, legacy, seeded, and SOCIAL examples. */
 export const CREATE_USAGE_TEXT =
   "Usage: /create <spec>\n" +
   "• PRICE_PYTH: XRP above 0.50 in 15m\n" +
   "• PRICE_PYTH: XRP above 0.50 by Mon 15:00 UTC\n" +
   "• PRICE_PYTH: XRP above 0.50 by 2026-12-07 15:00 UTC\n" +
   "• Legacy: PRICE_PYTH XRP ABOVE 0.50 2026-12-07\n" +
-  '• SOCIAL: "Will Wagenn complete live social auto-payout?" 15m';
+  "• Seeded: 5 XRP above 0.50 in 15m (optional $2–$10 pool)\n" +
+  '• SOCIAL: "Will Wagenn complete live social auto-payout?" 15m\n' +
+  '• Seeded SOCIAL: 5 "Will ...?" 15m (optional $2–$10 pool)';
 
 /** Shown when a social-like question was typed without quotes. */
 export const SOCIAL_QUOTE_REQUIRED_HINT =
@@ -128,6 +135,78 @@ export function parseStrikeToE6(text: string): bigint {
     );
   }
   return e6;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 13 — optional leading pool seed
+// ---------------------------------------------------------------------------
+
+/** A strictly valid pool token: optional `$`, up to 6 decimals, `_`/`,` groups. */
+const POOL_TOKEN_PATTERN = /^\$?[0-9][0-9,_]*(?:\.[0-9]{1,6})?$/;
+/** A numeric-ish first token that may only be a pool (never a ticker like 1INCH). */
+const POOL_LIKE_PATTERN = /^\$?[0-9][0-9,_]*(?:\.[0-9]*)?$/;
+
+/**
+ * Parse a leading pool seed token into integer micro-USDC.
+ *
+ * Accepts `$`, `_`/`,` thousands separators, and up to 6 fractional digits.
+ * Rejects malformed, non-positive, and >6-decimal values as `INVALID_POOL`.
+ * The $2–$10 range is enforced by the create pre-flight, not here.
+ */
+export function parsePoolToE6(text: string): bigint {
+  const cleaned = text.trim().replace(/[_,]/g, "").replace(/^\$/, "");
+  if (!POOL_TOKEN_PATTERN.test(cleaned)) {
+    throw new PythCreateSpecError(
+      "INVALID_POOL",
+      `Invalid pool seed "${text.trim()}": use a positive USDC amount with at most 6 decimals.`,
+    );
+  }
+  const [wholePart = "0", fractionPart = ""] = cleaned.split(".");
+  const fractionPadded = fractionPart.padEnd(6, "0");
+  const e6 = BigInt(wholePart) * MICRO + BigInt(fractionPadded);
+  if (e6 < 1n) {
+    throw new PythCreateSpecError(
+      "INVALID_POOL",
+      `Pool seed "${text.trim()}" must be a positive USDC amount.`,
+    );
+  }
+  return e6;
+}
+
+/** Whether `rest` begins with a recognized legacy/natural/SOCIAL head. */
+function startsWithRecognizedHead(rest: string): boolean {
+  if (rest.length === 0) return false;
+  const first = rest.charAt(0);
+  if (first === '"' || first === "'" || first === "\u201c" || first === "\u2018") {
+    return true;
+  }
+  if (/^PRICE_PYTH\b/i.test(rest)) return true;
+  return /^\$?[A-Za-z0-9]{1,12}\s+(above|below)\b/i.test(rest);
+}
+
+/**
+ * Split an optional leading numeric pool seed off the create argument.
+ *
+ * The prefix is only consumed when the remainder starts with a recognized
+ * legacy/natural/SOCIAL head, so a ticker such as `1INCH` is never a pool.
+ * Pool-less input is returned unchanged (`poolText: null`), preserving the
+ * byte-identical legacy behavior.
+ */
+function splitPoolPrefix(trimmed: string): {
+  poolText: string | null;
+  rest: string;
+} {
+  const spaceIdx = trimmed.search(/\s/);
+  if (spaceIdx < 0) return { poolText: null, rest: trimmed };
+  const first = trimmed.slice(0, spaceIdx);
+  const rest = trimmed.slice(spaceIdx + 1).replace(/^\s+/, "");
+  if (!POOL_LIKE_PATTERN.test(first)) {
+    return { poolText: null, rest: trimmed };
+  }
+  if (!startsWithRecognizedHead(rest)) {
+    return { poolText: null, rest: trimmed };
+  }
+  return { poolText: first, rest };
 }
 
 /** Format an integer micro-USD value back to a compact decimal string. */
@@ -349,7 +428,11 @@ function buildNaturalQuestion(
   )} by ${formatExpiryMinuteUtc(expiryTs)} UTC?`;
 }
 
-function parseLegacyPythSpec(tokens: readonly string[], nowSecs: number): PythCreateSpec {
+function parseLegacyPythSpec(
+  tokens: readonly string[],
+  nowSecs: number,
+  poolUsdcE6: bigint | null = null,
+): PythCreateSpec {
   if (tokens.length !== 5) {
     throw new PythCreateSpecError("INVALID_SPEC", CREATE_USAGE_TEXT);
   }
@@ -393,10 +476,15 @@ function parseLegacyPythSpec(tokens: readonly string[], nowSecs: number): PythCr
     strikePriceE6,
     expiryTs,
     question,
+    poolUsdcE6,
   };
 }
 
-function parseNaturalPythSpec(trimmed: string, nowSecs: number): PythCreateSpec {
+function parseNaturalPythSpec(
+  trimmed: string,
+  nowSecs: number,
+  poolUsdcE6: bigint | null = null,
+): PythCreateSpec {
   const durationRe = new RegExp(
     `^${NATURAL_ASSET}\\s+(above|below)\\s+${NATURAL_STRIKE}\\s+in\\s+(\\d+)\\s*([mhd])\\s*$`,
     "i",
@@ -423,6 +511,7 @@ function parseNaturalPythSpec(trimmed: string, nowSecs: number): PythCreateSpec 
       strikePriceE6,
       expiryTs,
       question: buildNaturalQuestion(asset, operator, strikePriceE6, expiryTs),
+      poolUsdcE6,
     };
   }
 
@@ -443,6 +532,7 @@ function parseNaturalPythSpec(trimmed: string, nowSecs: number): PythCreateSpec 
       strikePriceE6,
       expiryTs,
       question: buildNaturalQuestion(asset, operator, strikePriceE6, expiryTs),
+      poolUsdcE6,
     };
   }
 
@@ -460,12 +550,13 @@ export function parsePythCreateSpec(
   options: CreateSpecParseOptions = {},
 ): PythCreateSpec {
   const nowSecs = resolveNowSeconds(options);
-  const trimmed = raw.trim();
-  const tokens = trimmed.split(/\s+/).filter(Boolean);
+  const { poolText, rest } = splitPoolPrefix(raw.trim());
+  const poolUsdcE6 = poolText == null ? null : parsePoolToE6(poolText);
+  const tokens = rest.split(/\s+/).filter(Boolean);
   if (tokens[0]?.toUpperCase() === "PRICE_PYTH") {
-    return parseLegacyPythSpec(tokens, nowSecs);
+    return parseLegacyPythSpec(tokens, nowSecs, poolUsdcE6);
   }
-  return parseNaturalPythSpec(trimmed, nowSecs);
+  return parseNaturalPythSpec(rest, nowSecs, poolUsdcE6);
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +576,8 @@ export function parseSocialCreateSpec(
   options: CreateSpecParseOptions = {},
 ): SocialCreateSpec {
   const nowSecs = resolveNowSeconds(options);
-  const trimmed = raw.trim();
+  const { poolText, rest: trimmed } = splitPoolPrefix(raw.trim());
+  const poolUsdcE6 = poolText == null ? null : parsePoolToE6(poolText);
   const first = trimmed.charAt(0);
   const closeQuote = CLOSE_QUOTE[first];
   if (!closeQuote) {
@@ -541,7 +633,7 @@ export function parseSocialCreateSpec(
   const expiryTs = BigInt(nowSecs + seconds);
   applyExpiryGuard(expiryTs, nowSecs);
 
-  return { question, expiryTs };
+  return { question, expiryTs, poolUsdcE6 };
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +656,11 @@ const QUOTE_OPENERS = new Set(['"', "'", "\u201c", "\u2018"]);
  *   - otherwise → INVALID
  */
 export function classifyCreateSpec(raw: string): CreateSpecKind {
-  const trimmed = raw.replace(/^[\s]+/, "");
+  const stripped = raw.replace(/^[\s]+/, "");
+  if (stripped.length === 0) return "INVALID";
+  // Phase 13: an optional leading pool seed is classified by what follows it.
+  const { rest } = splitPoolPrefix(stripped);
+  const trimmed = rest;
   if (trimmed.length === 0) return "INVALID";
   if (QUOTE_OPENERS.has(trimmed.charAt(0))) return "SOCIAL";
   if (/^PRICE_PYTH\b/i.test(trimmed)) return "PRICE_PYTH";

@@ -74,6 +74,7 @@ interface CardModel {
   creatorName?: string | null;
   cohostName?: string | null;
   isCohosted?: boolean;
+  cohostCount?: number;
   resolutionProofUrl?: string | null;
 }
 
@@ -95,6 +96,7 @@ function model(overrides: Partial<CardModel> = {}): CardModel {
     presetAsset: "USDC",
     winningSide: null,
     nowSecs: NOW,
+    cohostCount: 0,
     ...overrides,
   };
 }
@@ -122,7 +124,7 @@ describe("Group Market Card layout", () => {
     expect(lines[0]).toBe("🎟️ <code>WGN-AB12</code> · LIVE");
     expect(lines[1]).toBe("");
     expect(lines[2]).toBe("├ Creator: <b>@alice</b>");
-    expect(lines[3]).toBe("└ Co-host: <b>unclaimed</b>");
+    expect(lines[3]).toBe("└ Co-hosts: <b>0</b>");
     expect(lines[4]).toBe("");
     // Question blockquote.
     expect(text).toContain("<blockquote><b>Will SOL close above $200 on Friday?</b>");
@@ -144,28 +146,27 @@ describe("Group Market Card layout", () => {
     expect(text).not.toMatch(/unaudited|Beta caution|Beta/i);
   });
 
-  test("claimed Co-host renders its name", () => {
+  test("renders the distinct Co-host count, not a single name", () => {
     const text = renderMarketCard(
       model({
         isCohosted: true,
         cohostName: "@bob",
+        cohostCount: 3,
       }),
     );
-    expect(text).toContain("└ Co-host: <b>@bob</b>");
-    expect(text).not.toContain("Co-host: <b>unclaimed</b>");
+    expect(text).toContain("└ Co-hosts: <b>3</b>");
+    expect(text).not.toContain("@bob");
+    expect(text).not.toContain("unclaimed");
   });
 
-  test("HTML-escapes creator, co-host and question", () => {
+  test("HTML-escapes creator and question", () => {
     const text = renderMarketCard(
       model({
         creatorName: "<b>alice</b>",
-        cohostName: "<script>bob</script>",
-        isCohosted: true,
         question: "Will <img src=x> resolve?",
       }),
     );
     expect(text).toContain("&lt;b&gt;alice&lt;/b&gt;");
-    expect(text).toContain("&lt;script&gt;bob&lt;/script&gt;");
     expect(text).toContain("Will &lt;img src=x&gt; resolve?");
     expect(text).not.toContain("<b>alice</b>");
     expect(text).not.toContain("<script>bob</script>");
@@ -740,7 +741,7 @@ describe("buildCardButtons — exact refined rows/labels/styles", () => {
     expect(rows.map((row) => row.map((button) => button.text))).toEqual([
       ["🟢 YES", "🔴 NO"],
       ["📊 Portfolio", "🔄 Refresh"],
-      ["🔗 Co-Host"],
+      ["💧 Co-Host"],
     ]);
     expect(rows[0]!.map((button) => decodeCallbackData(button.callbackData))).toEqual([
       { type: "ticket", shortCode: "WGN-AB12", side: "YES" },
@@ -761,12 +762,13 @@ describe("buildCardButtons — exact refined rows/labels/styles", () => {
     expect(rows.flat().some((button) => button.style === "primary")).toBe(true);
   });
 
-  test("hides the Co-Host button completely when isCohosted", () => {
-    const rows = buildCardButtons(model({ isCohosted: true }));
-    expect(rows.length).toBe(2);
+  test("keeps the Co-Host button when already co-hosted (persistent multi-user)", () => {
+    const rows = buildCardButtons(model({ isCohosted: true, cohostCount: 2 }));
+    expect(rows.length).toBe(3);
     expect(rows.flat().some((button) => /Co-Host/i.test(button.text))).toBe(
-      false,
+      true,
     );
+    expect(rows[2]!.map((b) => b.text)).toEqual(["💧 Co-Host"]);
   });
 
   for (const asset of ["USDC", "SOL"] as const) {
@@ -835,7 +837,7 @@ describe("resolveCreatorName", () => {
 describe("Telegram/Discord redesign contract", () => {
   const BRANCH_MARKERS = [
     "├ Creator:",
-    "└ Co-host:",
+    "└ Co-hosts:",
     "├ Pool:",
     "├ VOL:",
     "├ Mirrors:",
@@ -851,6 +853,7 @@ describe("Telegram/Discord redesign contract", () => {
       creatorName: "@alice",
       isCohosted: true,
       cohostName: "@bob",
+      cohostCount: 2,
       poolUsdcE6: 1_200_000_000n,
       volumeUsdcE6: 2_200_000n,
       chatCount: 4,
@@ -859,7 +862,7 @@ describe("Telegram/Discord redesign contract", () => {
 
     const tg = renderMarketCard(m);
     expect(tg).toContain("├ Creator: <b>@alice</b>");
-    expect(tg).toContain("└ Co-host: <b>@bob</b>");
+    expect(tg).toContain("└ Co-hosts: <b>2</b>");
     expect(tg).toContain("├ Pool: <b>$1.2K</b>");
     expect(tg).toContain("├ VOL: <b>$2.20</b>");
     expect(tg).toContain("├ Mirrors: <b>4</b>");
@@ -867,7 +870,7 @@ describe("Telegram/Discord redesign contract", () => {
 
     const dc = renderDiscordMarketCard(m).embed.description;
     expect(dc).toContain("├ Creator: **@alice**");
-    expect(dc).toContain("└ Co-host: **@bob**");
+    expect(dc).toContain("└ Co-hosts: **2**");
     expect(dc).toContain("├ Pool: **$1.2K**");
     expect(dc).toContain("├ VOL: **$2.20**");
     expect(dc).toContain("├ Mirrors: **4**");

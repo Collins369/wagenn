@@ -38,11 +38,12 @@ import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 
 import {
   DEV_SAFETY_CAPS,
+  MIN_POOL_SEED_USDC_E6,
   SAFETY_LIMITS,
   type AppConfig,
 } from "../config";
 import type { Database } from "../db";
-import { groupSyndications, markets, trades, users } from "../db/schema";
+import { groupSyndications, lpPositions, markets, trades, users } from "../db/schema";
 import { getQuickBetPresets } from "../core/canonical";
 import {
   computeSolPresets,
@@ -60,8 +61,11 @@ import type { PmAmmClient } from "@pm-amm/sdk";
 import type { Connection } from "@solana/web3.js";
 import {
   claimResultMessage,
+  formatClaimUsdc,
+  withdrawLpResultMessage,
   type ClaimWinningsFn,
   type ClaimWinningsResult,
+  type WithdrawLpResult,
 } from "../core/autoClaim";
 import {
   exportUserSecretKeyBase58,
@@ -150,6 +154,7 @@ export interface DiscordMarketLookup {
   readonly creatorName?: string | null;
   readonly cohostName?: string | null;
   readonly isCohosted?: boolean;
+  readonly cohostCount?: number;
 }
 
 export interface DiscordWagerRequest {
@@ -275,7 +280,13 @@ export interface DiscordBotDeps {
     chatId: string;
     amountUsdcE6: bigint;
     idempotencyKey?: string;
-  }) => Promise<{ executed: boolean; signature?: string | null; reason?: string }>;
+  }) => Promise<{
+    executed: boolean;
+    signature?: string | null;
+    reason?: string;
+    /** Phase 14 — `false` when the on-chain deposit landed but the ledger row did not. */
+    ledgerPersisted?: boolean;
+  }>;
   readonly refreshCardNow?: (request: {
     marketPda: string;
     chatId: string;
@@ -303,6 +314,16 @@ export interface DiscordBotDeps {
    * `interaction.user.id`; no user id travels in the (≤100-char) callback data.
    */
   readonly claimWinnings?: ClaimWinningsFn;
+  /**
+   * Phase 13: shared DM LP-withdraw service (same autoClaim deps as claims).
+   * The user is derived from `interaction.user.id`; the callback carries no id.
+   */
+  readonly withdrawLiquidity?: (request: {
+    userId: string;
+    marketPda?: string;
+    shortCode: string;
+    source: "manual";
+  }) => Promise<WithdrawLpResult>;
 }
 
 export interface DiscordHandlers {
@@ -1012,6 +1033,53 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     }
   }
 
+  /**
+   * Phase 13: DM-only LP-withdraw buttons for resolved markets where the caller
+   * still has a non-withdrawn `lp_positions` row (e.g. creator seed). Callback
+   * grammar `c:<code>:LP` (≤14 bytes) — identity is re-derived server-side.
+   */
+  async function loadLpClaimRows(
+    user: { id: string } | null,
+  ): Promise<CardButton[][]> {
+    if (!user) return [];
+    try {
+      const lpRows = await deps.db
+        .selectDistinct({
+          marketPda: lpPositions.marketPda,
+          shortCode: markets.shortCode,
+          status: markets.status,
+        })
+        .from(lpPositions)
+        .innerJoin(markets, eq(markets.marketPda, lpPositions.marketPda))
+        .where(
+          and(
+            eq(lpPositions.userId, user.id),
+            eq(lpPositions.withdrawn, false),
+          ),
+        );
+      const seen = new Set<string>();
+      const rows: CardButton[][] = [];
+      for (const lpRow of lpRows) {
+        if (lpRow.status !== "RESOLVED") continue;
+        if (seen.has(lpRow.shortCode)) continue;
+        seen.add(lpRow.shortCode);
+        rows.push([
+          {
+            text: `💧 Withdraw LP ${lpRow.shortCode}`,
+            callbackData: encodeCallbackData({
+              type: "claim",
+              shortCode: lpRow.shortCode,
+              asset: "LP",
+            }),
+          },
+        ]);
+      }
+      return rows;
+    } catch {
+      return [];
+    }
+  }
+
   // ---- /wallet ------------------------------------------------------------
 
   async function handleWallet(interaction: DiscordInteractionLike): Promise<void> {
@@ -1100,6 +1168,13 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       const claimRows = await loadClaimRows(user);
       if (claimRows.length > 0) {
         components.push(...toDiscordComponents(claimRows));
+      }
+    }
+    // Phase 13: DM-only LP-withdraw buttons for resolved funded markets.
+    if (isDirectMessage(interaction) && deps.withdrawLiquidity) {
+      const lpRows = await loadLpClaimRows(user);
+      if (lpRows.length > 0) {
+        components.push(...toDiscordComponents(lpRows));
       }
     }
 
@@ -1702,11 +1777,49 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
   }
 
   /**
+   * Phase 13: optional pool-seed hint appended to create success/confirmation
+   * text. A dedup hit (EXISTING_MARKET) adds nothing — the market was not seeded.
+   */
+  function seedOutcomeHint(result: unknown): string {
+    if (typeof result !== "object" || result === null) return "";
+    const candidate = result as { shortCode?: unknown; seed?: unknown };
+    const seed = candidate.seed;
+    if (typeof seed !== "object" || seed === null) return "";
+    const detail = seed as {
+      executed?: unknown;
+      amountUsdcE6?: unknown;
+      reason?: unknown;
+      warning?: unknown;
+    };
+    if (detail.executed === true) {
+      let text =
+        typeof detail.amountUsdcE6 === "bigint"
+          ? `\n💧 Pool seeded with ${formatClaimUsdc(detail.amountUsdcE6)} USDC.`
+          : "\n💧 Pool seeded.";
+      if (typeof detail.warning === "string" && detail.warning.length > 0) {
+        text += `\n⚠️ ${detail.warning}`;
+      }
+      return text;
+    }
+    const reason =
+      typeof detail.reason === "string" && detail.reason.length > 0
+        ? detail.reason
+        : "not executed";
+    if (reason === "EXISTING_MARKET") return "";
+    const code =
+      typeof candidate.shortCode === "string"
+        ? candidate.shortCode
+        : "WGN-????";
+    return `\n⚠️ Pool seed was not deposited (${reason}). Market is live but unfunded — retry with /join ${code} cohost <amount>.`;
+  }
+
+  /**
    * Map a typed create result to a success-side reply. On a dedup hit we must
    * NOT claim a new market was created — the canonical market already existed
    * and this chat merely joined/syndicated it.
    */
   function createSuccessMessage(result: unknown): string {
+    const hint = seedOutcomeHint(result);
     if (typeof result === "object" && result !== null) {
       const candidate = result as {
         ok?: unknown;
@@ -1719,8 +1832,8 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       };
       if (candidate.ok === true && candidate.existing === true) {
         return typeof candidate.shortCode === "string"
-          ? `Market ${candidate.shortCode} already exists; this chat joined it.`
-          : "This market already exists; this chat joined it.";
+          ? `Market ${candidate.shortCode} already exists; this chat joined it.${hint}`
+          : `This market already exists; this chat joined it.${hint}`;
       }
       if (candidate.ok === true && candidate.marketType === "SOCIAL") {
         const code =
@@ -1735,13 +1848,13 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
           candidate.resolverHandle.length > 0
             ? candidate.resolverHandle
             : "operator";
-        return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
+        return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.${hint}`;
       }
       if (candidate.ok === true && typeof candidate.shortCode === "string") {
-        return `✅ Market ${candidate.shortCode} created.`;
+        return `✅ Market ${candidate.shortCode} created.${hint}`;
       }
     }
-    return "Market creation submitted.";
+    return `Market creation submitted.${hint}`;
   }
 
   /** Extract the fields the card-post path needs from a typed create result. */
@@ -1772,6 +1885,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
    * WGN code. Never reduces a real create to only "Market creation submitted."
    */
   function createCardConfirmation(result: unknown, linkExisting: boolean): string {
+    const hint = seedOutcomeHint(result);
     if (typeof result === "object" && result !== null) {
       const candidate = result as {
         existing?: unknown;
@@ -1786,7 +1900,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
           ? candidate.shortCode
           : "WGN-????";
       if (linkExisting || candidate.existing === true) {
-        return `Market ${code} already exists; this channel joined it. Use the card above to trade.`;
+        return `Market ${code} already exists; this channel joined it. Use the card above to trade.${hint}`;
       }
       if (candidate.marketType === "SOCIAL") {
         const question =
@@ -1797,11 +1911,11 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
           candidate.resolverHandle.length > 0
             ? candidate.resolverHandle
             : "operator";
-        return `✅ SOCIAL market ${code} is live: "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
+        return `✅ SOCIAL market ${code} is live: "${question}" · resolves ${expiry} UTC · admin @${handle}.${hint}`;
       }
-      return `✅ Market ${code} is live. Use the card above to trade.`;
+      return `✅ Market ${code} is live. Use the card above to trade.${hint}`;
     }
-    return "✅ Market is live. Use the card above to trade.";
+    return `✅ Market is live. Use the card above to trade.${hint}`;
   }
 
   /** Read the persisted card message id for `(marketPda, DISCORD, channelId)`. */
@@ -2531,6 +2645,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     let cohostName: string | null = market.cohostName ?? null;
     let isCohosted = market.isCohosted ?? false;
     let mirrors = market.chatCount ?? 0;
+    let cohostCount = market.cohostCount ?? 0;
     let resolver: MarketCardModel["resolver"] = { kind: "AUTO" };
     let proofUrl: string | null = market.resolutionProofUrl ?? null;
     try {
@@ -2559,6 +2674,19 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         .from(groupSyndications)
         .where(eq(groupSyndications.marketPda, market.marketPda));
       mirrors = countRows[0]?.count ?? mirrors;
+      // Phase 14: one aggregate for distinct active Co-Hosts (repeat = once).
+      const lpRows = await deps.db
+        .select({
+          count: sql<number>`count(distinct ${lpPositions.userId})::int`,
+        })
+        .from(lpPositions)
+        .where(
+          and(
+            eq(lpPositions.marketPda, market.marketPda),
+            eq(lpPositions.withdrawn, false),
+          ),
+        );
+      cohostCount = Number(lpRows[0]?.count ?? cohostCount);
       if (channelId) {
         const syn = await deps.db
           .select({
@@ -2608,6 +2736,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       creatorName,
       cohostName,
       isCohosted,
+      cohostCount,
       resolutionProofUrl: proofUrl,
     };
   }
@@ -3178,6 +3307,358 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     return true;
   }
 
+  // ---- Phase 14: ephemeral multi-user Co-Host panel -----------------------
+
+  const COHOST_PRESETS_USDC_E6 = [2_000_000n, 5_000_000n, 10_000_000n] as const;
+  const COHOST_MODAL_PREFIX = "d:modal:cohost:";
+  const COHOST_MODAL_AMOUNT = "d:modal:cohost:amount";
+
+  function isCohostTerminalStatus(status: string | null | undefined): boolean {
+    return status === "LOCKED" || status === "RESOLVED" || status === "REFUNDED";
+  }
+
+  function parseBase36BigInt(raw: string): bigint | null {
+    if (!/^[0-9a-z]+$/.test(raw)) return null;
+    let total = 0n;
+    for (const char of raw) {
+      const digit = "0123456789abcdefghijklmnopqrstuvwxyz".indexOf(char);
+      if (digit < 0) return null;
+      total = total * 36n + BigInt(digit);
+    }
+    return total > 0n ? total : null;
+  }
+
+  async function countMarketCohosts(marketPda: string): Promise<number> {
+    try {
+      const rows = await deps.db
+        .select({
+          count: sql<number>`count(distinct ${lpPositions.userId})::int`,
+        })
+        .from(lpPositions)
+        .where(
+          and(
+            eq(lpPositions.marketPda, marketPda),
+            eq(lpPositions.withdrawn, false),
+          ),
+        );
+      return Number(rows[0]?.count ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  async function readCohostBalance(
+    user: { walletPubkey?: string | null } | null,
+  ): Promise<bigint | null> {
+    if (!user?.walletPubkey || !deps.loadWalletBalances) return null;
+    try {
+      const balances = await deps.loadWalletBalances(user.walletPubkey);
+      return balances.usdcE6;
+    } catch {
+      return null;
+    }
+  }
+
+  function cohostReceiptText(params: {
+    shortCode: string;
+    amountUsdcE6: bigint;
+    poolUsdcE6: bigint;
+    signature: string;
+  }): string {
+    return (
+      `💧 Co-Hosted ${formatUsdc(params.amountUsdcE6)} into ${params.shortCode}\n` +
+      `Pool now ${formatUsdc(params.poolUsdcE6)}\n` +
+      `https://solscan.io/tx/${params.signature}`
+    );
+  }
+
+  function buildCohostAmountModal(shortCode: string): ModalBuilder {
+    const input = new TextInputBuilder()
+      .setCustomId(COHOST_MODAL_AMOUNT)
+      .setLabel("Amount (USDC, $2–$10)")
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true)
+      .setMaxLength(12);
+    return new ModalBuilder()
+      .setCustomId(`${COHOST_MODAL_PREFIX}${shortCode}`)
+      .setTitle("Custom Co-Host amount")
+      .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input));
+  }
+
+  function buildCohostPanelComponents(
+    shortCode: string,
+    presets: readonly bigint[],
+  ): ActionRowBuilder<ButtonBuilder>[] {
+    const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+    if (presets.length > 0) {
+      rows.push(
+        new ActionRowBuilder<ButtonBuilder>().addComponents(
+          ...presets.map((amount) =>
+            new ButtonBuilder()
+              .setCustomId(`d:cohost:p:${shortCode}:${amount.toString(36)}`)
+              .setLabel(`$${Number(amount) / 1_000_000}`)
+              .setStyle(ButtonStyle.Primary),
+          ),
+        ),
+      );
+    }
+    rows.push(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`d:cohost:c:${shortCode}`)
+          .setLabel("✏️ Custom Amount")
+          .setStyle(ButtonStyle.Primary),
+        new ButtonBuilder()
+          .setCustomId("d:cohost:d")
+          .setLabel("✕ Dismiss")
+          .setStyle(ButtonStyle.Secondary),
+      ),
+    );
+    return rows;
+  }
+
+  /** Public-card `[ 💧 Co-Host ]` (`c:<CODE>`) → private ephemeral panel. */
+  async function handleCohostButton(
+    interaction: ButtonLike,
+    shortCode: string,
+  ): Promise<void> {
+    await deferEphemeral(interaction);
+    const market = await loadMarket(shortCode);
+    if (!market) {
+      await replyEphemeral(interaction, "Market not found.");
+      return;
+    }
+    if (isCohostTerminalStatus(market.status)) {
+      await replyEphemeral(
+        interaction,
+        "This market is closed; Co-Host is unavailable.",
+      );
+      return;
+    }
+    const user = await loadUser(interaction.user.id);
+    const balance = await readCohostBalance(user);
+    const cohostCount = await countMarketCohosts(market.marketPda);
+    const hasWallet = Boolean(user?.walletPubkey);
+    const userCap = user?.maxTxUsdcE6 ?? 0n;
+    const presets = hasWallet
+      ? COHOST_PRESETS_USDC_E6.filter(
+          (amount) =>
+            amount >= MIN_POOL_SEED_USDC_E6 &&
+            amount <= DEV_SAFETY_CAPS.MAX_SEED_USDC_E6 &&
+            amount <= userCap &&
+            (balance === null || balance >= amount),
+        )
+      : [];
+    const lines = [
+      `💧 Co-Host ${shortCode}`,
+      `Pool: ${formatUsdc(market.poolUsdcE6)}`,
+      `Co-hosts: ${cohostCount}`,
+      hasWallet
+        ? `Your balance: ${balance === null ? "unavailable" : formatUsdc(balance)} USDC`
+        : "Open /wallet to create or import a wallet before Co-Hosting.",
+      "",
+      hasWallet
+        ? `Seed a private tranche (${formatUsdc(MIN_POOL_SEED_USDC_E6)}–${formatUsdc(DEV_SAFETY_CAPS.MAX_SEED_USDC_E6)}):`
+        : "Then tap Co-Host again.",
+    ];
+    await interaction.editReply({
+      content: lines.join("\n"),
+      components: hasWallet ? buildCohostPanelComponents(shortCode, presets) : buildCohostPanelComponents(shortCode, []),
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  /**
+   * Phase 14 — shared pre-flight + deposit + receipt. The interaction must
+   * already be deferred ephemerally; rejections spend no deposit / DB write.
+   */
+  async function completeCohostDeposit(
+    interaction: ButtonLike | ModalSubmitLike,
+    shortCode: string,
+    amountUsdcE6: bigint,
+  ): Promise<void> {
+    if (deps.liveTradingEnabled === false) {
+      await replyEphemeral(interaction, "Live trading is disabled.");
+      return;
+    }
+    const market = await loadMarket(shortCode);
+    if (!market) {
+      await replyEphemeral(interaction, "Unknown market code.");
+      return;
+    }
+    if (isCohostTerminalStatus(market.status)) {
+      await replyEphemeral(
+        interaction,
+        "This market is closed; Co-Host is unavailable.",
+      );
+      return;
+    }
+    const user = await loadUser(interaction.user.id);
+    if (
+      !user?.id ||
+      !user.walletPubkey ||
+      !user.encSecretKeyB64 ||
+      !user.encIvB64 ||
+      !user.encAuthTagB64
+    ) {
+      await replyEphemeral(
+        interaction,
+        "Open /wallet to create a wallet before Co-Hosting.",
+      );
+      return;
+    }
+    if (amountUsdcE6 < MIN_POOL_SEED_USDC_E6) {
+      await replyEphemeral(
+        interaction,
+        `Co-Host amount must be at least ${formatUsdc(MIN_POOL_SEED_USDC_E6)}.`,
+      );
+      return;
+    }
+    if (amountUsdcE6 > DEV_SAFETY_CAPS.MAX_SEED_USDC_E6) {
+      await replyEphemeral(
+        interaction,
+        `Co-Host amount must be at most ${formatUsdc(DEV_SAFETY_CAPS.MAX_SEED_USDC_E6)}.`,
+      );
+      return;
+    }
+    if (amountUsdcE6 > user.maxTxUsdcE6) {
+      await replyEphemeral(
+        interaction,
+        `That exceeds your per-transaction cap (${formatUsdc(user.maxTxUsdcE6)}).`,
+      );
+      return;
+    }
+    const balance = await readCohostBalance(user);
+    if (balance !== null && balance < amountUsdcE6) {
+      await replyEphemeral(
+        interaction,
+        `Insufficient USDC: you have ${formatUsdc(balance)}, need ${formatUsdc(amountUsdcE6)}.`,
+      );
+      return;
+    }
+    const deposit = deps.depositLiquidity;
+    if (!deposit) {
+      await replyEphemeral(
+        interaction,
+        "Co-Host deposits are unavailable in this build.",
+      );
+      return;
+    }
+    const chatId = interaction.channelId ?? interaction.channel?.id ?? "";
+    let result: {
+      executed: boolean;
+      signature?: string | null;
+      reason?: string;
+      ledgerPersisted?: boolean;
+    };
+    try {
+      result = await deposit({
+        userId: user.id,
+        marketPda: market.marketPda,
+        shortCode: market.shortCode,
+        chatId,
+        amountUsdcE6,
+        idempotencyKey: `cohost:${interaction.user.id}:${now()}`,
+      });
+    } catch {
+      result = { executed: false, reason: "deposit failed" };
+    }
+    if (!result.executed || !result.signature) {
+      await replyEphemeral(
+        interaction,
+        `Co-Host deposit was not executed${result.reason ? ` (${result.reason})` : ""}.`,
+      );
+      return;
+    }
+    if (result.ledgerPersisted === false) {
+      await replyEphemeral(
+        interaction,
+        "Deposit confirmed on-chain; ledger reconciliation pending — contact support.",
+      );
+      return;
+    }
+    try {
+      await deps.hydrateMarket?.(market.marketPda);
+    } catch {
+      // Hydration is best-effort.
+    }
+    try {
+      await deps.refreshMarketState?.(market.marketPda);
+    } catch {
+      // Cached state is acceptable.
+    }
+    try {
+      await deps.db
+        .update(groupSyndications)
+        .set({ isDirty: true, lastActivityAt: new Date() })
+        .where(eq(groupSyndications.marketPda, market.marketPda));
+    } catch {
+      // Best-effort: the broadcaster has the direct ledger aggregate.
+    }
+    const refreshed = await loadMarket(shortCode);
+    const poolUsdcE6 =
+      refreshed?.poolUsdcE6 ?? market.poolUsdcE6 + amountUsdcE6;
+    await replyEphemeral(
+      interaction,
+      cohostReceiptText({
+        shortCode: market.shortCode,
+        amountUsdcE6,
+        poolUsdcE6,
+        signature: result.signature,
+      }),
+    );
+  }
+
+  /** Route `d:cohost:*` button custom ids. */
+  async function handleCohostButtonCustomId(
+    interaction: ButtonLike,
+    customId: string,
+  ): Promise<void> {
+    if (customId === "d:cohost:d") {
+      await replyEphemeral(interaction, "Dismissed.", []);
+      return;
+    }
+    const custom = /^d:cohost:c:(.+)$/.exec(customId);
+    if (custom?.[1]) {
+      // Modal must be shown immediately — never after deferReply.
+      await interaction.showModal(buildCohostAmountModal(custom[1]));
+      return;
+    }
+    const preset = /^d:cohost:p:([^:]+):([0-9a-z]+)$/.exec(customId);
+    if (preset?.[1]) {
+      const amountUsdcE6 = parseBase36BigInt(preset[2] ?? "");
+      await deferEphemeral(interaction);
+      if (amountUsdcE6 === null) {
+        await replyEphemeral(interaction, "That Co-Host amount is invalid.");
+        return;
+      }
+      await completeCohostDeposit(interaction, preset[1], amountUsdcE6);
+      return;
+    }
+    await replyEphemeral(interaction, "This action is no longer available.");
+  }
+
+  /** Handle the custom Co-Host amount modal; returns true when consumed. */
+  async function handleCohostModal(
+    interaction: ModalSubmitLike,
+  ): Promise<boolean> {
+    if (!interaction.customId.startsWith(COHOST_MODAL_PREFIX)) return false;
+    const code = interaction.customId.slice(COHOST_MODAL_PREFIX.length);
+    // Defer ephemerally BEFORE any on-chain work.
+    await deferEphemeral(interaction);
+    const raw = interaction.fields.getTextInputValue(COHOST_MODAL_AMOUNT);
+    const amountUsdcE6 = parseMinorUnits(raw, 6);
+    if (amountUsdcE6 === null) {
+      await replyEphemeral(
+        interaction,
+        `Enter a USDC amount between ${formatUsdc(MIN_POOL_SEED_USDC_E6)} and ${formatUsdc(DEV_SAFETY_CAPS.MAX_SEED_USDC_E6)}.`,
+      );
+      return true;
+    }
+    await completeCohostDeposit(interaction, code, amountUsdcE6);
+    return true;
+  }
+
   // ---- wallet action nonces (delete/export confirmation) ------------------
 
   interface WalletNonceEntry {
@@ -3517,6 +3998,10 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         return;
       }
       case "claim": {
+        if (payload.asset === "LP") {
+          await handleLpWithdrawButton(interaction, payload.shortCode);
+          return;
+        }
         await deferEphemeral(interaction);
         // DM-only; identity is server-derived from the interaction.
         if (!isDirectMessage(interaction)) {
@@ -3555,25 +4040,8 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         return;
       }
       case "cohost": {
-        // Defensive stale-callback guard: fail closed on terminal markets
-        // before showing any Co-Host instructions.
-        const market = await loadMarket(payload.shortCode);
-        if (
-          market &&
-          (market.status === "LOCKED" ||
-            market.status === "RESOLVED" ||
-            market.status === "REFUNDED")
-        ) {
-          await replyEphemeral(
-            interaction,
-            "This market is closed; Co-Host is unavailable.",
-          );
-          return;
-        }
-        await replyEphemeral(
-          interaction,
-          `Use /join ${payload.shortCode} cohost [amount] to Co-Host this market.`,
-        );
+        // Phase 14: private ephemeral panel (stale/terminal fails closed inside).
+        await handleCohostButton(interaction, payload.shortCode);
         return;
       }
       default:
@@ -3583,6 +4051,51 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
 
   const REFRESH_DEBOUNCE_MS = 3_000;
   const refreshCooldown = new Map<string, number>();
+
+  /**
+   * Phase 13: DM fail-safe LP withdraw (`c:<CODE>:LP`). DM-only, server-derived
+   * identity; group/forged taps are refused. A successful withdraw marks
+   * syndications dirty inside the shared service.
+   */
+  async function handleLpWithdrawButton(
+    interaction: ButtonLike,
+    shortCode: string,
+  ): Promise<void> {
+    await deferEphemeral(interaction);
+    if (!isDirectMessage(interaction)) {
+      await replyEphemeral(
+        interaction,
+        "Open /portfolio in a DM to withdraw LP.",
+      );
+      return;
+    }
+    if (!deps.withdrawLiquidity) {
+      await replyEphemeral(
+        interaction,
+        "LP withdrawal is unavailable in this build.",
+      );
+      return;
+    }
+    const user = await loadUser(interaction.user.id);
+    if (!user?.id) {
+      await replyEphemeral(
+        interaction,
+        "Open /wallet to create a wallet first.",
+      );
+      return;
+    }
+    let result: WithdrawLpResult;
+    try {
+      result = await deps.withdrawLiquidity({
+        userId: user.id,
+        shortCode,
+        source: "manual",
+      });
+    } catch {
+      result = { status: "RPC_ERROR" };
+    }
+    await replyEphemeral(interaction, withdrawLpResultMessage(shortCode, result));
+  }
 
   async function handleRefreshButton(
     interaction: ButtonLike,
@@ -3684,6 +4197,10 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     },
     async handleButton(interaction) {
       const customId = interaction.customId;
+      if (customId.startsWith("d:cohost:")) {
+        await handleCohostButtonCustomId(interaction, customId);
+        return;
+      }
       if (customId.startsWith("d:wallet:")) {
         await handleWalletButton(interaction);
         return;
@@ -3747,6 +4264,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     },
     async handleModal(interaction) {
       if (await handleTicketModal(interaction)) return;
+      if (await handleCohostModal(interaction)) return;
       if (interaction.customId !== IMPORT_KEY_MODAL_ID) return;
       // LOCKED: defer ephemeral FIRST, then read + provision the raw input.
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });

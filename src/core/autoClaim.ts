@@ -21,13 +21,24 @@
  * straight into `buildClaimWinningsInstruction`.
  */
 import { getAssociatedTokenAddressSync } from "@solana/spl-token";
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
-import type { MarketAccount, PmAmmClient } from "@pm-amm/sdk";
+import {
+  ComputeBudgetProgram,
+  Connection,
+  Keypair,
+  PublicKey,
+} from "@solana/web3.js";
+import type { LpPositionAccount, MarketAccount, PmAmmClient } from "@pm-amm/sdk";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 
-import type { AppConfig } from "../config";
+import { MAINNET_USDC_MINT, type AppConfig } from "../config";
 import type { Database } from "../db";
-import { markets, trades, users } from "../db/schema";
+import {
+  groupSyndications,
+  lpPositions,
+  markets,
+  trades,
+  users,
+} from "../db/schema";
 import {
   loadRelayerKeypair,
   sendGuardedTransaction,
@@ -36,7 +47,12 @@ import {
   type GuardedTransactionResult,
   type WalletSigningKeypair,
 } from "../wallet/manager";
-import { buildClaimWinningsInstruction } from "./pmamm";
+import {
+  buildAtaCreateInstructions,
+  buildClaimLpResidualsInstruction,
+  buildClaimWinningsInstruction,
+  markLpPositionsWithdrawnForUser,
+} from "./pmamm";
 
 // ---------------------------------------------------------------------------
 // Public constants / pure helpers (proof formatting is asserted by tests)
@@ -111,11 +127,64 @@ export function claimResultMessage(
   }
 }
 
+/**
+ * Canonical, user-facing outcome text for a manual (DM `/portfolio`) LP withdraw
+ * tap. Shared by Telegram and Discord so the wording cannot drift.
+ */
+export function withdrawLpResultMessage(
+  shortCode: string,
+  result: WithdrawLpResult,
+): string {
+  switch (result.status) {
+    case "WITHDRAWN":
+      return result.amountUsdcE6 != null
+        ? `💧 Withdrew LP from ${shortCode} — ${formatClaimUsdc(
+            result.amountUsdcE6,
+          )} USDC returned\n${result.solscanUrl}`
+        : `💧 Withdrew LP from ${shortCode} — USDC returned\n${result.solscanUrl}`;
+    case "NOTHING_TO_WITHDRAW":
+      return `No LP liquidity to withdraw for ${shortCode} — it was already withdrawn or never deposited.`;
+    case "NOT_RESOLVED":
+      return `${shortCode} is not resolved yet. Check back after it settles.`;
+    case "LIVE_TRADING_DISABLED":
+      return "LP withdrawal is disabled while live trading is off.";
+    case "USER_NOT_FOUND":
+      return "Open /wallet in DM to create or import a wallet first.";
+    case "RPC_ERROR":
+    default:
+      return "LP withdrawal failed on the network. Please try again in a moment.";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Contracts
 // ---------------------------------------------------------------------------
 
 export type ClaimSource = "auto" | "manual";
+
+/** Phase 13 — post-resolution LP settlement result. */
+export type WithdrawLpResult =
+  | {
+      readonly status: "WITHDRAWN";
+      readonly amountUsdcE6: bigint | null;
+      readonly signature: string;
+      readonly solscanUrl: string;
+    }
+  | {
+      readonly status: "NOTHING_TO_WITHDRAW";
+      readonly reason: "NO_LP_POSITION" | "ZERO_SHARES" | "ALREADY_SETTLED";
+    }
+  | { readonly status: "NOT_RESOLVED" }
+  | { readonly status: "LIVE_TRADING_DISABLED" }
+  | { readonly status: "USER_NOT_FOUND" }
+  | { readonly status: "RPC_ERROR"; readonly message?: string };
+
+export type WithdrawLiquidityFn = (request: {
+  userId: string;
+  marketPda?: string;
+  shortCode?: string;
+  source: ClaimSource;
+}) => Promise<WithdrawLpResult>;
 
 export interface ClaimWinningsRequest {
   readonly userId: string;
@@ -182,6 +251,10 @@ export interface AutoClaimSummary {
   readonly skipped: number;
   readonly failed: number;
   readonly signatures: readonly string[];
+  /** Phase 13: post-resolution LP settlement counters. */
+  readonly lpWithdrawn: number;
+  readonly lpSkipped: number;
+  readonly lpFailed: number;
 }
 
 export interface AutoClaimDeps {
@@ -221,6 +294,25 @@ export interface AutoClaimDeps {
     signature: string;
     proofUrl: string;
   }) => Promise<void>;
+
+  // ---- Phase 13 LP settlement seams (production defaults when omitted) ----
+  readonly fetchLpPosition?: (
+    marketPda: string,
+    owner: PublicKey,
+  ) => Promise<LpPositionAccount | null>;
+  readonly getUsdcBalance?: (owner: PublicKey) => Promise<bigint | null>;
+  readonly missingOutcomeMints?: (params: {
+    owner: PublicKey;
+    market: MarketAccount;
+  }) => Promise<PublicKey[]>;
+  readonly markLpWithdrawn?: (params: {
+    marketPda: string;
+    userId: string;
+  }) => Promise<unknown>;
+  readonly markSyndicationsDirty?: (marketPda: string) => Promise<void>;
+  readonly listLpParticipants?: (
+    marketPda: string,
+  ) => Promise<readonly AutoClaimParticipant[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -231,6 +323,17 @@ const inFlight = new Map<string, Promise<ClaimWinningsResult>>();
 /** Test/observability helper: number of claims currently in flight. */
 export function inFlightClaimCount(): number {
   return inFlight.size;
+}
+
+/**
+ * Phase 13 — separate per-`(marketPda, userId)` in-flight map for LP settlement,
+ * so a manual retry never races an automatic LP withdraw into two sends.
+ */
+const inFlightLp = new Map<string, Promise<WithdrawLpResult>>();
+
+/** Test/observability helper: number of LP withdraws currently in flight. */
+export function inFlightLpCount(): number {
+  return inFlightLp.size;
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +448,86 @@ async function defaultAppendProofUrl(
     );
 }
 
+/** Phase 13: distinct LP contributors (creator + Co-Hosts) with usable key material. */
+async function defaultListLpParticipants(
+  db: Database,
+  marketPda: string,
+): Promise<readonly AutoClaimParticipant[]> {
+  const rows = await db
+    .selectDistinct({
+      userId: lpPositions.userId,
+      tgId: users.tgId,
+      discordId: users.discordId,
+    })
+    .from(lpPositions)
+    .innerJoin(users, eq(users.id, lpPositions.userId))
+    .where(
+      and(
+        eq(lpPositions.marketPda, marketPda),
+        eq(lpPositions.withdrawn, false),
+        isNotNull(users.walletPubkey),
+        isNotNull(users.encSecretKeyB64),
+        isNotNull(users.encIvB64),
+        isNotNull(users.encAuthTagB64),
+      ),
+    );
+  return rows.map((row) => {
+    const platform: "TELEGRAM" | "DISCORD" | null =
+      row.tgId != null ? "TELEGRAM" : row.discordId != null ? "DISCORD" : null;
+    const platformUserId =
+      row.tgId != null
+        ? String(row.tgId)
+        : row.discordId != null
+          ? String(row.discordId)
+          : null;
+    return { userId: row.userId, platform, platformUserId };
+  });
+}
+
+async function defaultMarkSyndicationsDirty(
+  db: Database,
+  marketPda: string,
+): Promise<void> {
+  await db
+    .update(groupSyndications)
+    .set({ isDirty: true, lastActivityAt: new Date() })
+    .where(eq(groupSyndications.marketPda, marketPda));
+}
+
+/** Read the owner's USDC ATA balance, treating a missing ATA/read error as null. */
+async function defaultGetUsdcBalance(
+  connection: Connection,
+  owner: PublicKey,
+): Promise<bigint | null> {
+  try {
+    const ata = getAssociatedTokenAddressSync(
+      new PublicKey(MAINNET_USDC_MINT),
+      owner,
+    );
+    const info = await connection.getTokenAccountBalance(ata);
+    return BigInt(info.value.amount);
+  } catch {
+    return null;
+  }
+}
+
+/** Mints (YES/NO) the owner is missing an ATA for — idempotent ATA creates. */
+async function defaultMissingOutcomeMints(
+  connection: Connection,
+  params: { owner: PublicKey; market: MarketAccount },
+): Promise<PublicKey[]> {
+  const yesAta = getAssociatedTokenAddressSync(params.market.yesMint, params.owner);
+  const noAta = getAssociatedTokenAddressSync(params.market.noMint, params.owner);
+  const [yesInfo, noInfo] = await connection.getMultipleAccountsInfo([
+    yesAta,
+    noAta,
+  ]);
+  const mints: PublicKey[] = [];
+  if (!yesInfo) mints.push(params.market.yesMint);
+  if (!noInfo) mints.push(params.market.noMint);
+  return mints;
+}
+
 function resolveSeams(deps: AutoClaimDeps) {
   return {
     findMarket: deps.findMarket ?? ((req) => defaultFindMarket(deps.db, req)),
@@ -371,6 +554,29 @@ function resolveSeams(deps: AutoClaimDeps) {
       deps.appendProofUrl ??
       ((params: { marketPda: string; signature: string; proofUrl: string }) =>
         defaultAppendProofUrl(deps.db, params)),
+    // ---- Phase 13 LP settlement seams ----
+    fetchLpPosition:
+      deps.fetchLpPosition ??
+      ((marketPda: string, owner: PublicKey) =>
+        deps.client.fetchLpPosition(new PublicKey(marketPda), owner)),
+    getUsdcBalance:
+      deps.getUsdcBalance ??
+      ((owner: PublicKey) => defaultGetUsdcBalance(deps.connection, owner)),
+    missingOutcomeMints:
+      deps.missingOutcomeMints ??
+      ((params: { owner: PublicKey; market: MarketAccount }) =>
+        defaultMissingOutcomeMints(deps.connection, params)),
+    markLpWithdrawn:
+      deps.markLpWithdrawn ??
+      ((params: { marketPda: string; userId: string }) =>
+        markLpPositionsWithdrawnForUser(deps.db, params)),
+    markSyndicationsDirty:
+      deps.markSyndicationsDirty ??
+      ((marketPda: string) =>
+        defaultMarkSyndicationsDirty(deps.db, marketPda)),
+    listLpParticipants:
+      deps.listLpParticipants ??
+      ((marketPda: string) => defaultListLpParticipants(deps.db, marketPda)),
   };
 }
 
@@ -558,6 +764,238 @@ export async function claimUserMarketWinnings(
 }
 
 // ---------------------------------------------------------------------------
+// Phase 13 — post-resolution LP settlement (claimLpResiduals → claimWinnings)
+// ---------------------------------------------------------------------------
+
+async function executeLpWithdraw(
+  deps: AutoClaimDeps,
+  seams: ReturnType<typeof resolveSeams>,
+  market: AutoClaimMarket,
+  user: AutoClaimUser,
+  source: ClaimSource,
+): Promise<WithdrawLpResult> {
+  if (market.winningSide == null || user.walletPubkey == null) {
+    return { status: "NOT_RESOLVED" };
+  }
+  let owner: PublicKey;
+  try {
+    owner = new PublicKey(user.walletPubkey);
+  } catch {
+    return { status: "USER_NOT_FOUND" };
+  }
+
+  // Raw share/checkpoint/excess reads — never the DB scaled shares.
+  let lp: LpPositionAccount | null;
+  try {
+    lp = await seams.fetchLpPosition(market.marketPda, owner);
+  } catch (error) {
+    deps.logger?.warn?.("autoClaim: LP position fetch failed", {
+      marketPda: market.marketPda,
+      reason: safeErrorMessage(error),
+    });
+    return { status: "RPC_ERROR", message: "LP position unavailable" };
+  }
+  if (!lp) {
+    return { status: "NOTHING_TO_WITHDRAW", reason: "NO_LP_POSITION" };
+  }
+
+  const shares = BigInt(lp.shares.toString());
+  const excessYes = BigInt(lp.excessYes.toString());
+  const excessNo = BigInt(lp.excessNo.toString());
+  if (shares === 0n && excessYes === 0n && excessNo === 0n) {
+    return { status: "NOTHING_TO_WITHDRAW", reason: "ZERO_SHARES" };
+  }
+
+  let account: MarketAccount | null;
+  try {
+    account = await seams.fetchMarketAccount(market.marketPda);
+  } catch (error) {
+    deps.logger?.warn?.("autoClaim: market account fetch failed (LP)", {
+      marketPda: market.marketPda,
+      reason: safeErrorMessage(error),
+    });
+    return { status: "RPC_ERROR", message: "market account unavailable" };
+  }
+  if (!account) {
+    return { status: "RPC_ERROR", message: "market account unavailable" };
+  }
+
+  const ckYes = BigInt(lp.yesPerShareCheckpoint.toString());
+  const ckNo = BigInt(lp.noPerShareCheckpoint.toString());
+  const cumYes = BigInt(account.cumYesPerShare.toString());
+  const cumNo = BigInt(account.cumNoPerShare.toString());
+  if (ckYes === cumYes && ckNo === cumNo && excessYes === 0n && excessNo === 0n) {
+    return { status: "NOTHING_TO_WITHDRAW", reason: "ALREADY_SETTLED" };
+  }
+
+  const before = await seams
+    .getUsdcBalance(owner)
+    .catch(() => null as bigint | null);
+
+  try {
+    const outcome = await seams.withUserWallet(user.id, async (wallet) => {
+      const missingMints = await seams.missingOutcomeMints({
+        owner: wallet.publicKey,
+        market: account as MarketAccount,
+      });
+      const relayer = seams.loadRelayer();
+      try {
+        const ataCreates = buildAtaCreateInstructions({
+          payer: relayer.publicKey,
+          owner: wallet.publicKey,
+          mints: missingMints,
+        });
+        const claimLp = await buildClaimLpResidualsInstruction(deps.client, {
+          signer: wallet.publicKey,
+          market: new PublicKey(market.marketPda),
+        });
+        const claimWinnings = await buildClaimWinningsInstruction({
+          client: deps.client,
+          signer: wallet.publicKey,
+          market: new PublicKey(market.marketPda),
+        });
+        return await seams.sendGuarded({
+          connection: deps.connection,
+          config: deps.config,
+          feePayer: relayer.publicKey,
+          signers: [relayer, wallet],
+          instructions: [
+            ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+            ...ataCreates,
+            claimLp,
+            claimWinnings,
+          ],
+          idempotencyKey: `lp:${market.marketPda}:${user.id}`,
+          dryRunOnly: false,
+          userId: source === "auto" ? `auto:${user.id}` : user.id,
+        });
+      } finally {
+        relayer.secretKey.fill(0);
+      }
+    });
+
+    if (outcome.sent === true && outcome.signature) {
+      const proofUrl = solscanTxUrl(outcome.signature);
+      const after = await seams
+        .getUsdcBalance(owner)
+        .catch(() => null as bigint | null);
+      let amountUsdcE6: bigint | null = null;
+      if (before != null && after != null) {
+        amountUsdcE6 = after > before ? after - before : 0n;
+      }
+
+      // Append a proof only when the market already carries a resolution proof
+      // (the LP settlement never invents a base proof for an unproven market).
+      if ((market.resolutionProofUrl ?? "").trim().length > 0) {
+        try {
+          await seams.appendProofUrl({
+            marketPda: market.marketPda,
+            signature: outcome.signature,
+            proofUrl,
+          });
+        } catch (error) {
+          deps.logger?.warn?.("autoClaim: LP proof append failed", {
+            marketPda: market.marketPda,
+            reason: safeErrorMessage(error),
+          });
+        }
+      }
+
+      try {
+        await seams.markLpWithdrawn({
+          marketPda: market.marketPda,
+          userId: user.id,
+        });
+      } catch (error) {
+        deps.logger?.warn?.("autoClaim: LP withdraw mark failed", {
+          marketPda: market.marketPda,
+          reason: safeErrorMessage(error),
+        });
+      }
+      try {
+        await seams.markSyndicationsDirty(market.marketPda);
+      } catch (error) {
+        deps.logger?.warn?.("autoClaim: syndication dirty mark failed", {
+          marketPda: market.marketPda,
+          reason: safeErrorMessage(error),
+        });
+      }
+
+      return {
+        status: "WITHDRAWN",
+        amountUsdcE6,
+        signature: outcome.signature,
+        solscanUrl: proofUrl,
+      };
+    }
+
+    if (outcome.simulated) {
+      return { status: "LIVE_TRADING_DISABLED" };
+    }
+    return { status: "RPC_ERROR", message: "LP settlement was not sent" };
+  } catch (error) {
+    deps.logger?.warn?.("autoClaim: LP send failed", {
+      marketPda: market.marketPda,
+      reason: safeErrorMessage(error),
+    });
+    return { status: "RPC_ERROR", message: safeErrorMessage(error) };
+  }
+}
+
+/**
+ * Settle a single user's resolved-market LP via `claimLpResiduals` →
+ * `claimWinnings` in one guarded transaction.
+ *
+ * Returns `LIVE_TRADING_DISABLED` before touching the DB/chain when live
+ * trading is off. Zero shares / already-settled LP state is a pure read — no
+ * decrypt or send. Auto + manual calls for the same `(marketPda, userId)`
+ * coalesce onto one in-flight promise; a failed settlement can be retried.
+ */
+export async function withdrawUserMarketLiquidity(
+  deps: AutoClaimDeps,
+  request: { userId: string; marketPda: string; source: ClaimSource },
+): Promise<WithdrawLpResult> {
+  if (!deps.config.liveTradingEnabled) {
+    return { status: "LIVE_TRADING_DISABLED" };
+  }
+
+  const seams = resolveSeams(deps);
+
+  const market = await seams.findMarket({ marketPda: request.marketPda });
+  if (
+    !market ||
+    market.status !== "RESOLVED" ||
+    market.winningSide == null
+  ) {
+    return { status: "NOT_RESOLVED" };
+  }
+
+  const user = await seams.loadUser(request.userId);
+  if (
+    !user ||
+    !user.walletPubkey ||
+    !user.encSecretKeyB64 ||
+    !user.encIvB64 ||
+    !user.encAuthTagB64
+  ) {
+    return { status: "USER_NOT_FOUND" };
+  }
+
+  const key = `${market.marketPda}:${user.id}`;
+  const existing = inFlightLp.get(key);
+  if (existing) return existing;
+
+  const promise = (async () =>
+    executeLpWithdraw(deps, seams, market, user, request.source))();
+  inFlightLp.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (inFlightLp.get(key) === promise) inFlightLp.delete(key);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Auto-claim a whole market
 // ---------------------------------------------------------------------------
 
@@ -576,6 +1014,9 @@ export async function autoClaimResolvedMarket(
     skipped: 0,
     failed: 0,
     signatures: [] as string[],
+    lpWithdrawn: 0,
+    lpSkipped: 0,
+    lpFailed: 0,
   };
 
   try {
@@ -639,11 +1080,69 @@ export async function autoClaimResolvedMarket(
       }
     }
 
+    // Phase 13 — post-resolution LP settlement. Kept in its own try/catch so an
+    // LP failure never alters the trader summary or propagates into the resolver.
+    try {
+      const lpParticipants = await seams.listLpParticipants(market.marketPda);
+      for (const participant of lpParticipants) {
+        try {
+          const lpResult = await withdrawUserMarketLiquidity(deps, {
+            userId: participant.userId,
+            marketPda: market.marketPda,
+            source: "auto",
+          });
+          if (lpResult.status === "WITHDRAWN") {
+            summary.lpWithdrawn += 1;
+            if (
+              deps.notify &&
+              participant.platform &&
+              participant.platformUserId
+            ) {
+              const amountText =
+                lpResult.amountUsdcE6 != null
+                  ? `${formatClaimUsdc(lpResult.amountUsdcE6)} `
+                  : "";
+              try {
+                await deps.notify({
+                  platform: participant.platform,
+                  platformUserId: participant.platformUserId,
+                  text: `💧 Auto-withdrew ${amountText}LP USDC from ${market.shortCode} — already in your wallet\n${lpResult.solscanUrl}`,
+                });
+              } catch (error) {
+                deps.logger?.warn?.("autoClaim: LP notify failed", {
+                  marketPda: market.marketPda,
+                  reason: safeErrorMessage(error),
+                });
+              }
+            }
+          } else if (lpResult.status === "RPC_ERROR") {
+            summary.lpFailed += 1;
+          } else {
+            summary.lpSkipped += 1;
+          }
+        } catch (error) {
+          summary.lpFailed += 1;
+          deps.logger?.warn?.("autoClaim: participant LP withdraw threw", {
+            marketPda: params.marketPda,
+            reason: safeErrorMessage(error),
+          });
+        }
+      }
+    } catch (error) {
+      deps.logger?.warn?.("autoClaim: LP participant query failed", {
+        marketPda: params.marketPda,
+        reason: safeErrorMessage(error),
+      });
+    }
+
     deps.logger?.info?.("autoClaim: market processed", {
       marketPda: market.marketPda,
       claimed: summary.claimed,
       skipped: summary.skipped,
       failed: summary.failed,
+      lpWithdrawn: summary.lpWithdrawn,
+      lpSkipped: summary.lpSkipped,
+      lpFailed: summary.lpFailed,
     });
     return summary;
   } catch (error) {

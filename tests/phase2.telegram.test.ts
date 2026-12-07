@@ -2729,11 +2729,11 @@ describe("P2.5-B4 — immediate group refresh", () => {
 });
 
 // ---------------------------------------------------------------------------
-// P2.5-B4 — Co-Host join re-renders with Co-host: @... and no Co-Host button
+// P2.5-B4 — Co-Host join re-renders Co-hosts count and keeps the button
 // ---------------------------------------------------------------------------
 
 describe("P2.5-B4 — Co-Host join re-render", () => {
-  test("shows Co-host: @bob and hides the Co-Host button", async () => {
+  test("shows Co-hosts: N and keeps the persistent Co-Host button", async () => {
     const { db, inserts } = makeTelegramDb([
       [walletUserRow()],
       [],
@@ -2741,6 +2741,7 @@ describe("P2.5-B4 — Co-Host join re-render", () => {
       [{ count: 1 }],
       [{ joinTier: "CO_HOST", adminUserId: "u-cohost" }],
       [{ username: "bob" }],
+      [{ count: 2 }],
     ]);
     const harness = makeHarness({
       db,
@@ -2759,7 +2760,8 @@ describe("P2.5-B4 — Co-Host join re-render", () => {
         String(entry.payload.text ?? "").includes("├ Pool:"),
     );
     expect(card).toBeDefined();
-    expect(String(card!.payload.text)).toContain("└ Co-host: <b>@bob</b>");
+    expect(String(card!.payload.text)).toContain("└ Co-hosts: <b>2</b>");
+    expect(String(card!.payload.text)).not.toContain("@bob");
     // Market-card sends suppress link previews (brand/proof links are inline).
     expect(card!.payload.link_preview_options).toEqual({ is_disabled: true });
     const labels = (
@@ -2767,7 +2769,7 @@ describe("P2.5-B4 — Co-Host join re-render", () => {
         inline_keyboard: Array<Array<{ text: string }>>;
       }
     ).inline_keyboard.flat().map((button) => button.text);
-    expect(labels.some((label) => /Co-Host/i.test(label))).toBe(false);
+    expect(labels.some((label) => /Co-Host/i.test(label))).toBe(true);
   });
 });
 
@@ -3127,7 +3129,7 @@ describe("stale c:<CODE> Co-Host callback fails closed (Telegram)", () => {
     });
   }
 
-  test("non-terminal still returns /join cohost instructions (Telegram)", async () => {
+  test("non-terminal opens the private ephemeral Co-Host panel (Telegram)", async () => {
     const harness = makeHarness({
       db: {},
       loadMarketByCode: async () => marketLookup(),
@@ -3136,11 +3138,22 @@ describe("stale c:<CODE> Co-Host callback fails closed (Telegram)", () => {
     await harness.bot.handleUpdate(
       callbackUpdate("c:WGN-AB12", -1_000, 700, true),
     );
-    const texts = harness.calls
-      .filter((e) => e.method === "sendMessage")
+    const sends = harness.calls.filter((e) => e.method === "sendMessage");
+    const texts = sends
       .map((e) => String((e.payload as { text?: unknown }).text ?? ""))
       .join("\n");
-    expect(texts).toContain("/join WGN-AB12 cohost");
+    expect(texts).toContain("Co-Host WGN-AB12");
+    expect(texts).toContain("Co-hosts:");
+    expect(texts).not.toContain("/join WGN-AB12 cohost");
+    // Delivered as a receiver-bound ephemeral (zero-leak), never a public edit.
+    const ephemeral = sends.find(
+      (e) => (e.payload as { ephemeral_message_parameters?: unknown })
+        .ephemeral_message_parameters,
+    );
+    expect(ephemeral).toBeDefined();
+    expect(
+      harness.calls.filter((e) => e.method === "editMessageText"),
+    ).toEqual([]);
   });
 });
 

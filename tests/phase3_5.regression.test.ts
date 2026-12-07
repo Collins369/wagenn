@@ -342,7 +342,7 @@ describe("buildDiscordCardButtons — visual uniformity", () => {
       "📊 Portfolio",
       "🔄 Refresh\u2002\u2002",
     ]);
-    expect(rows[2]!.map((b) => b.text)).toEqual(["🔗 Co-Host"]);
+    expect(rows[2]!.map((b) => b.text)).toEqual(["💧 Co-Host"]);
     // Explicit padding bytes.
     expect(rows[0]![0]!.text.endsWith("\u2002")).toBe(true);
     expect(rows[0]![0]!.text.endsWith("\u2002\u2002")).toBe(false);
@@ -354,10 +354,13 @@ describe("buildDiscordCardButtons — visual uniformity", () => {
     for (const b of rows.flat()) expect([...b.text].length).toBeLessThanOrEqual(80);
   });
 
-  test("Row 3 hidden when isCohosted", () => {
-    const rows = buildDiscordCardButtons(model({ isCohosted: true }));
-    expect(rows.length).toBe(2);
-    expect(rows.flat().some((b) => /Co-Host/.test(b.text))).toBe(false);
+  test("Row 3 persists when isCohosted (multi-user Co-Host)", () => {
+    const rows = buildDiscordCardButtons(
+      model({ isCohosted: true, cohostCount: 2 }),
+    );
+    expect(rows.length).toBe(3);
+    expect(rows.flat().some((b) => /Co-Host/.test(b.text))).toBe(true);
+    expect(rows[2]!.map((b) => b.text)).toEqual(["💧 Co-Host"]);
   });
 
   test("terminal hides Buy YES/NO but keeps Portfolio/Refresh (padded)", () => {
@@ -442,7 +445,7 @@ describe("terminal Co-Host suppression (both platforms)", () => {
   const hasCohost = (rows: Array<Array<{ text: string }>>) =>
     rows.flat().some((b) => /Co-Host/.test(b.text));
 
-  test("terminal statuses never render 🔗 Co-Host (both platforms)", () => {
+  test("terminal statuses never render 💧 Co-Host (both platforms)", () => {
     for (const status of TERMINAL) {
       const m = model({ status });
       expect(hasCohost(buildCardButtons(m))).toBe(false);
@@ -460,7 +463,7 @@ describe("terminal Co-Host suppression (both platforms)", () => {
     }
   });
 
-  test("open statuses render 🔗 Co-Host when isCohosted=false", () => {
+  test("open statuses render 💧 Co-Host when isCohosted=false", () => {
     for (const status of OPEN) {
       const m = model({ status });
       expect(hasCohost(buildCardButtons(m))).toBe(true);
@@ -468,8 +471,13 @@ describe("terminal Co-Host suppression (both platforms)", () => {
     }
   });
 
-  test("isCohosted=true hides 🔗 Co-Host in all statuses", () => {
-    for (const status of [...OPEN, ...TERMINAL]) {
+  test("isCohosted=true keeps 💧 Co-Host on open statuses, never terminal", () => {
+    for (const status of OPEN) {
+      const m = model({ status, isCohosted: true, cohostCount: 1 });
+      expect(hasCohost(buildCardButtons(m))).toBe(true);
+      expect(hasCohost(buildDiscordCardButtons(m))).toBe(true);
+    }
+    for (const status of TERMINAL) {
       const m = model({ status, isCohosted: true });
       expect(hasCohost(buildCardButtons(m))).toBe(false);
       expect(hasCohost(buildDiscordCardButtons(m))).toBe(false);

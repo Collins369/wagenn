@@ -1233,15 +1233,35 @@ describe("static audits", () => {
     expect(offenders).toEqual([]);
   });
 
-  // Six Phase 10 prohibited files + the canonical-invariant file. A SHA-256
+  // Phase 13 prohibited files + invariant/authorized-change files. A SHA-256
   // content guard fails on ANY change (committed or uncommitted), independent
   // of working-tree/HEAD state. `src/core/pythCreateSpec.ts` is explicitly
   // allowed to change in Phase 10 and is NOT protected here.
   //
   // Phase 12 re-pins `src/core/canonical.ts`: the approved Phase 12 Stage A
   // plan changes its quick-bet doc comments from `$10/$25/$50/$100` to
-  // `$3/$5/$10` (comment-only; no logic change). The hash below is the Phase 12
-  // content-addressed baseline.
+  // `$3/$5/$10` (comment-only; no logic change).
+  //
+  // Phase 13 re-pins the two files the approved Phase 13 plan authorizes
+  // changing: `src/core/pmamm.ts` (adds `markLpPositionsWithdrawnForUser` +
+  // pre-resolution-only doc on `withdrawLiquidity`) and `src/core/autoClaim.ts`
+  // (adds post-resolution `claimLpResiduals → claimWinnings` settlement). Their
+  // hash entries are re-pinned to the Phase 13 content-addressed baseline and
+  // both are excluded from the pre-commit "diff vs HEAD" gate — they are
+  // uncommitted authorized edits, so the diff gate would always fail. Their
+  // exact content is still enforced byte-for-byte by the hash test above.
+  //
+  // `src/core/jupPredict.ts` (a Phase 13 prohibited file) is additionally
+  // hash-locked here so all five prohibited files are covered by this guard.
+  //
+  // Phase 14 re-pins the two files the approved Phase 14 plan authorizes
+  // changing: `src/core/pmamm.ts` (reliable LP ledger persistence +
+  // `countActiveCohosts`) and `src/workers/cardBroadcaster.ts` (batched
+  // `Co-hosts: N` distinct-count aggregate). Both are re-pinned to their
+  // Phase 14 content-addressed baseline and excluded from the pre-commit
+  // "diff vs HEAD" gate (they are uncommitted authorized edits), while their
+  // exact bytes stay enforced by the hash test above. The five prohibited
+  // files remain in BOTH the hash guard and the diff gate.
   const PROTECTED_FILE_HASHES: Record<string, string> = {
     "src/db/schema.ts":
       "908ff7a497e98a77a837405dd1ae8388ab2328e937940306b146a9738fe5c11b",
@@ -1250,24 +1270,38 @@ describe("static audits", () => {
     "bun.lock":
       "349552a1969942778d2f3d9a3025dd1537a79c6d626d22dfe68ee462953e8e52",
     "src/core/pmamm.ts":
-      "fe29340457097844fc133097f37d1d96c113291c33885708387fcc973cdfd083",
+      "c35f17f73a96f581e1edf3abfa5f06f91f7889f3330efd4380a207abdacc8b7d",
+    "src/workers/cardBroadcaster.ts":
+      "04c1bdb330ac9daba306354f3cd143d61aec8e6949d9ad91cf18b3a5dab1a1f8",
     "src/workers/pythResolver.ts":
       "f6ae630e08c7dd77808d4065cc1ae673647d06075dfa8da4bb331e060b9c24a3",
     "src/core/autoClaim.ts":
-      "787d71549ee218840d7f72361e331c1c6da317fa55aea94abe44863e6ee0679d",
+      "c6e7e4b7f54f2dcc85f8da58dabc6bbb779fc33bdde8c04df01828eb014880d8",
     "src/core/canonical.ts":
       "b348f8b4de85840e130497119056ebf9a0c5c6170b38e04bd724b248ad804cf0",
+    "src/core/jupPredict.ts":
+      "d45012971240e024737602ea26211490da03614e52524fa90e72bd8c09b3fe77",
   };
 
-  // `canonical.ts` is intentionally modified in the uncommitted Phase 12 tree
-  // (comment-only), so it is excluded from the pre-commit "diff vs HEAD" gate;
-  // its exact content is still enforced byte-for-byte by the hash test above.
+  // Files intentionally modified in the uncommitted working tree by their
+  // authorized phases are excluded from the pre-commit "diff vs HEAD" gate;
+  // their exact content is still enforced byte-for-byte by the hash test above:
+  //   - canonical.ts       : Phase 12 comment-only edit,
+  //   - pmamm.ts           : Phase 13 + Phase 14 authorized edits,
+  //   - autoClaim.ts       : Phase 13 authorized edit,
+  //   - cardBroadcaster.ts : Phase 14 authorized edit.
+  const UNCOMMITTED_AUTHORIZED = new Set([
+    "src/core/canonical.ts",
+    "src/core/pmamm.ts",
+    "src/core/autoClaim.ts",
+    "src/workers/cardBroadcaster.ts",
+  ]);
   const DIFF_VS_HEAD_TARGETS = Object.keys(PROTECTED_FILE_HASHES).filter(
-    (file) => file !== "src/core/canonical.ts",
+    (file) => !UNCOMMITTED_AUTHORIZED.has(file),
   );
 
   test("prohibited files are byte-identical to the Stage A baseline (sha256)", async () => {
-    expect(Object.keys(PROTECTED_FILE_HASHES)).toHaveLength(7);
+    expect(Object.keys(PROTECTED_FILE_HASHES)).toHaveLength(9);
     const offenders: Array<{ file: string; expected: string; actual: string }> =
       [];
     for (const [file, expected] of Object.entries(PROTECTED_FILE_HASHES)) {
@@ -1289,7 +1323,6 @@ describe("static audits", () => {
         "HEAD",
         "--",
         ...DIFF_VS_HEAD_TARGETS,
-        "src/workers/cardBroadcaster.ts",
       ],
       { stdout: "pipe", stderr: "pipe" },
     );

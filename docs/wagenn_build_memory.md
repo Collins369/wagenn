@@ -756,3 +756,92 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to local/static/fake-seam evidence).** Stage C gate PASS; all executable/static gates green.
 - **Smallest next action:** after authorized live testing, verify a `$3` production PREDICT wager end-to-end (USDC and SOL-equivalent) and confirm Jupiter `/predict` still rejects below `$5`; no push/deploy/mainnet/bot action performed.
+
+---
+
+## [2026-12-07] Phase 13 — `/create <pool>` Seeding + Resolved-LP Settlement (`PASS` bounded — local/static/fake seams; no live chain/bot)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Support optional upfront USDC pool seeding inside `/create` for `PRICE_PYTH` and `SOCIAL` using the existing deposit path; automate creator/Co-Host LP settlement after resolution; add a DM `/portfolio` LP fail-safe.
+- **Baseline:** HEAD `608f5c5`, clean tree. Phase 13 changes are uncommitted.
+- **Decisions:** D1 — resolved markets reject `withdrawLiquidity`; use the validated **`claimLpResiduals` → `claimWinnings`** path. D2 — seed range **$2.00–$10.00 USDC** for now/testing; no `MAX_SEED`/user-cap increase; `50` examples rejected under defaults. D3 — reuse the Phase 9 guarded relayer claim path; no separate `CloseAccount`.
+- **Constraints honored:** no changes to `src/db/schema.ts`, `package.json`, `bun.lock`, `src/core/jupPredict.ts`, `src/workers/pythResolver.ts`, `.env`, or Railway; no mainnet/bot/push.
+
+### 2. Root Findings & Implementation
+- **Parser:** optional leading pool (`$`, `_`/`,`, ≤6 decimals) for seeded `PRICE_PYTH`/natural/SOCIAL; `poolUsdcE6:null` for pool-less forms; malformed → `INVALID_POOL`; `1INCH` remains a ticker; legacy/natural/SOCIAL preserved.
+- **Pre-flight (before `createMarketWithAuthority`):** creator DM wallet + encrypted keys; `$2 <= seed <= $10`; `seed <= user.maxTxUsdcE6`; live USDC ATA balance `>= seed`. Deterministic failure → zero create/seed/DB writes. `50` intentionally rejected; tests use `$2/$5/$10` and reject `$1.99`/`$10.01`/`50`.
+- **Create-then-seed:** create → simulation gate → persist market/syndication → inject `seedLiquidity` (`executeDepositLiquidity`) only on `sent===true && signature`; `seed:<pda>` idempotency; verify `lp_positions`; dedup `EXISTING_MARKET` no seed; seed failure keeps the market/card and adds `/join ... cohost` retry hint. Card hint success `💧 Pool seeded with $X.XX USDC.`.
+- **LP tracking:** existing `lp_positions` (creator + Co-Host); no schema change. `markLpPositionsWithdrawnForUser` sets `withdrawn=true` and decrements `markets.poolUsdcE6` clamped at 0.
+- **Corrected resolved-LP settlement:** `withdrawUserMarketLiquidity` uses raw `BigInt(lp.shares)` + checkpoint/cum; zero/checkpoint-equal → `NOTHING_TO_WITHDRAW` with 0 decrypt/send; non-zero → one guarded tx with idempotent YES/NO ATA creates, 1.4M CU, `claimLpResiduals` + `claimWinnings`; **no `withdrawLiquidity`/`executeWithdrawLiquidity`/separate `CloseAccount`**; USDC delta receipt; separate `inFlightLp` coalesces auto+manual to 1 send/1 decrypt; live gate/retry/per-user isolation.
+- **Auto:** `autoClaimResolvedMarket` runs trader claims first, then an isolated LP participant loop with `lpWithdrawn/lpSkipped/lpFailed`; LP failure never alters trader summary.
+- **DM fail-safe:** `c:<CODE>:LP` (14 bytes ≤64/≤100), DM-only/server-derived; group/forged refused; `WITHDRAWN`/`NOTHING_TO_WITHDRAW`/retry copy; mark syndications dirty after settlement.
+
+### 3. Actual Files Changed
+- **Source:** `src/config.ts` (`MIN_POOL_SEED_USDC_E6=2M`, no cap raise), `src/core/pythCreateSpec.ts`, `src/bots/authorityOps.ts`, `src/core/pmamm.ts`, `src/core/autoClaim.ts`, `src/bots/cardRenderer.ts`, `src/bots/telegram.ts`, `src/bots/discord.ts`, `src/index.ts`.
+- **Tests:** six new `tests/phase13.*` files; `tests/jupPredict.bots.test.ts` guard re-pin for the authorized `pmamm`/`autoClaim` changes and added `jupPredict` to the protected hash set (length 8).
+- **Docs:** phase 13 reports; this memory entry.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **951 pass / 0 fail / 5404 expect() / 38 files / 3.18s**.
+- Focused 4-file → **69 pass / 0 fail / 347 expect()**; Phase 13 six files → **54 pass / 0 fail / 286 expect()**.
+- Prohibited hashes unchanged: `schema.ts`, `package.json`, `bun.lock`, `jupPredict.ts`, `pythResolver.ts`. `pmamm.ts`/`autoClaim.ts` changed only under the authorized Phase 13 scope; guard re-pinned and still hash-locks prohibited files.
+- Evidence: seed `$1.99`/`$10.01`/`50` reject with 0 create/seed/DB writes; `$2/$5/$10` accepted (caps/balance permitting); create→seed→hydrate→card; seed failure card fallback; zero/checkpoint-equal LP no-op; race 1 send/1 decrypt; live-off 0 sends; auto/manual retry; DM LP callback binding.
+- No mainnet/bot/Railway/push; Stage C gate `PASS` bounded to offline/static/fake seams.
+
+### 5. Findings & Dispositions
+- **No blocking findings.** The original `withdrawLiquidity` post-resolution request was corrected to `claimLpResiduals → claimWinnings` with explicit user approval.
+- **Live tier:** **NOT VERIFIED (authorization)** — no on-chain seed/claim/withdraw was broadcast; all evidence is offline/static/fake-seam.
+- **Seed policy:** `$2–$10`; `50` unsupported under current caps; no cap increase.
+- **LP economics:** auto-return is current claimable LP value, not guaranteed to equal the original seed; LP position PDA rent remains (protocol).
+- **DB ledger risk:** `executeDepositLiquidity` may swallow `lp_positions` write errors; seed path verifies/warns but full reconciliation is a follow-up.
+- **Single-process locks:** `inFlightLp` is process-local; DB `withdrawn` + on-chain state provide retry safety; multi-instance reconciliation is future work.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to local/static/fake-seam evidence).** Stage C gate PASS; all executable/static gates green.
+- **Smallest next action:** after explicit live authorization, run a controlled `$5` seeded PRICE_PYTH market + resolution/LP settlement canary and verify the DM LP fail-safe; no push/deploy/mainnet/bot action performed.
+
+---
+
+## [2026-12-07] Phase 14 — Multi-Co-Host UX, Reliable LP Ledger & Multi-LP Settlement (`PASS` bounded — offline/static/fake seams; no live chain/bot)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Any user (multiple per group/mirrored groups) can tap `[ 💧 Co-Host ]`, seed USDC via a private ephemeral card (presets + custom), cards show `Co-hosts: N`, and every co-host receives Phase 13’s automatic `claimLpResiduals` → `claimWinnings` settlement.
+- **Baseline:** HEAD `608f5c5`, with uncommitted Phase 13 changes preserved. Phase 14 changes are uncommitted.
+- **Constraints honored:** no schema change (`lp_positions` proven multi-user), no `package.json`/`bun.lock`/`jupPredict.ts`/`pythResolver.ts`/Railway changes; no post-resolution `withdrawLiquidity`; no mainnet/bot/push.
+
+### 2. Findings & Implementation
+- **`lp_positions` reuse (PROVEN):** non-unique `(market_pda,user_id)` index; multiple distinct users and repeated same-user deposits are supported; one row per (market,user) with accumulated `usdcContributedE6`; creator seed + co-hosts share the table. **No schema change.**
+- **Ledger reliability:** `executeDepositLiquidity` no longer silently swallows the DB write after on-chain success. New persistence path uses row locks/`FOR UPDATE`, bounded transient retry, post-failure re-read verification (no double count), `ledgerPersisted` + loud secret-free `LEDGER_WRITE_FAILED`, and marks syndications dirty. Bots warn privately if ledger persistence needs reconciliation.
+- **Card/UI:** `MarketCardModel.cohostCount`; `Co-hosts: N` (Telegram/Discord) from `COUNT(DISTINCT user_id)` active `lp_positions`; repeated deposits count once; broadcaster uses one batched query (no N+1); `[ 💧 Co-Host ]` is visible on all non-terminal cards (`FUNDING`/`ACTIVE`/`LIVE`) even when count>0 and hidden/rejected on `LOCKED`/`RESOLVED`/`REFUNDED`.
+- **Ephemeral Co-Host UX:** public `c:<CODE>` opens a private panel with pool/co-host count, USDC balance, presets `$2/$5/$10` filtered by `$2–$10`/user cap/live balance, `[ ✏️ Custom Amount ]`, and receiver-bound `[ ✕ Dismiss ]` (`x:ped`).
+  * Telegram custom amount uses a dedicated `pendingCohostAmount` DM prompt checked before `handleImportText`, mutually exclusive with key import; a numeric amount is never parsed as key material; non-numeric does not reach import.
+  * Discord uses native `ModalBuilder`/`TextInputBuilder`; custom IDs ≤100.
+  * Pre-flight before deposit: non-terminal market, wallet/keys, `$2–$10`, user cap, live USDC, live-trading gate; rejection → 0 deposit/DB writes. Success → reliable ledger row, hydrate/refresh, card dirty, private receipt with amount/pool/Solscan.
+- **Multi-LP settlement:** Phase 13 `defaultListLpParticipants`/`autoClaimResolvedMarket` already discovers all distinct `lp_positions` users, uses per-user isolation, zero-residual short-circuit, `inFlightLp`, and `c:<CODE>:LP`; no settlement-path change required. Tests prove 3 co-hosts settle, one error does not block others, zero-residual = 0 decrypt/send, no `withdrawLiquidity` post-resolution.
+
+### 3. Actual Files Changed
+- **Source:** `src/core/pmamm.ts` (ledger reliability/count), `src/index.ts` (pass-through/count/hydration), `src/bots/cardRenderer.ts` (count/render/button), `src/workers/cardBroadcaster.ts` (batched count), `src/bots/telegram.ts`/`src/bots/discord.ts` (ephemeral panel/presets/custom/modal/Dismiss/pre-flight/receipt).
+- **Tests:** new `tests/phase14.cohostLedger.test.ts`, `.cohostCard`, `.cohostEphemeral.telegram`, `.cohostEphemeral.discord`, `.multiLpSettlement`; updated legacy `phase2.card`, `phase2.telegram`, `phase3.discord`, `phase3_5.regression`; `tests/jupPredict.bots.test.ts` guard re-pin for authorized `pmamm`/`cardBroadcaster`.
+- **Docs:** phase 14 reports; this memory entry.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **998 pass / 0 fail / 5620 expect() / 43 files / 2.37s**.
+- Focused 6-file (guard + Phase 14) → **77 pass / 0 fail / 323 expect()**; Phase 14 5 files → **47 pass / 0 fail / 205 expect()**.
+- Prohibited hashes unchanged: `schema.ts`, `package.json`, `bun.lock`, `jupPredict.ts`, `pythResolver.ts`. No `.env`/Railway/scripts/mainnet; no new deps.
+- Evidence: ledger failure/retry/re-read tests; `Co-hosts:3` and repeat-deposit count once; button visible non-terminal/hidden terminal; Telegram import-isolation and Discord modal; preflight zero-send/DB; 3 co-hosts settle with per-user isolation; `c:<CODE>:LP`; `withdrawLiquidity` trap count 0.
+- No mainnet/bot/Railway/push; Stage C gate `PASS` bounded to offline/static/fake seams.
+
+### 5. Findings & Dispositions
+- **No blocking findings.**
+- **Real Postgres `FOR UPDATE`/SQL** not exercised; fakes model it. Residual for release integration.
+- **Multi-LP participant query** is injected in tests, not executed against a live DB.
+- **Same-ms ledger marker under-count across restart** remains DEFERRED; exactly-once would need an idempotency column/schema change.
+- **No DB UNIQUE** on `(market_pda,user_id)`; application upsert keeps one row per user/market; future unique constraint would require migration.
+- **Live tier NOT VERIFIED** (no on-chain deposit/settlement/bot).
+- **Legacy card tests** updated to `Co-hosts: N`/persistent button; not weakened.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static/fake-seam evidence).** Stage C gate PASS; all executable/static gates green.
+- **Smallest next action:** after live authorization, verify a 3-co-host same-group market updates `Co-hosts: 3` and all 3 receive Phase 13 auto-settlement; optionally add a Postgres-backed ledger test. No push/deploy/mainnet/bot action performed.

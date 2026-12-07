@@ -803,30 +803,32 @@ function baseModel(overrides: Partial<MarketCardModel> = {}): MarketCardModel {
     creatorName: null,
     cohostName: null,
     isCohosted: false,
+    cohostCount: 0,
     ...overrides,
   };
 }
 
 describe("renderDiscordMarketCard — Phase 2.5 parity", () => {
-  test("Creator defaults to Wagenn, Co-host to unclaimed, no Beta, no Asset button", () => {
+  test("Creator defaults to Wagenn, Co-hosts to 0, no Beta, no Asset button", () => {
     const card = renderDiscordMarketCard(baseModel());
     expect(card.embed.description).toContain("├ Creator: **Wagenn**");
-    expect(card.embed.description).toContain("└ Co-host: **unclaimed**");
+    expect(card.embed.description).toContain("└ Co-hosts: **0**");
     expect(card.embed.description).not.toContain("Beta · PREDICT");
     expect(card.embed.description).not.toContain("unaudited");
     const labels = card.rows.flatMap((row) => row.map((b) => b.text));
-    expect(labels).toContain("🔗 Co-Host");
+    expect(labels).toContain("💧 Co-Host");
     expect(labels.some((l) => l.includes("Asset"))).toBe(false);
     expect(labels.some((l) => l.includes("Beta"))).toBe(false);
   });
 
-  test("isCohosted hides the Co-Host button and shows the co-host name", () => {
+  test("isCohosted keeps the persistent Co-Host button and renders count", () => {
     const card = renderDiscordMarketCard(
-      baseModel({ isCohosted: true, cohostName: "Alice" }),
+      baseModel({ isCohosted: true, cohostName: "Alice", cohostCount: 2 }),
     );
-    expect(card.embed.description).toContain("└ Co-host: **Alice**");
+    expect(card.embed.description).toContain("└ Co-hosts: **2**");
+    expect(card.embed.description).not.toContain("Alice");
     const labels = card.rows.flatMap((row) => row.map((b) => b.text));
-    expect(labels).not.toContain("🔗 Co-Host");
+    expect(labels).toContain("💧 Co-Host");
   });
 
   test("odds/volume/pool mirror the Telegram body layout", () => {
@@ -842,11 +844,11 @@ describe("renderDiscordMarketCard — Phase 2.5 parity", () => {
     );
   });
 
-  test("buildCardButtons hides Co-Host when isCohosted", () => {
-    const labels = buildCardButtons(baseModel({ isCohosted: true })).flatMap(
-      (row) => row.map((b) => b.text),
-    );
-    expect(labels).not.toContain("🔗 Co-Host");
+  test("buildCardButtons keeps Co-Host when isCohosted", () => {
+    const labels = buildCardButtons(
+      baseModel({ isCohosted: true, cohostCount: 1 }),
+    ).flatMap((row) => row.map((b) => b.text));
+    expect(labels).toContain("💧 Co-Host");
   });
 });
 
@@ -1230,28 +1232,32 @@ describe("stale c:<CODE> Co-Host callback fails closed (Discord)", () => {
         }),
       });
       await handle.handlers.handleButton(interaction as never);
-      const reply = String(interaction.replyCalls.at(-1)?.content ?? "");
+      const reply = String(interaction.editReplyCalls.at(-1)?.content ?? "");
       expect(reply).toMatch(/closed; Co-Host is unavailable/i);
       expect(reply).not.toContain("/join");
-      expect(interaction.editReplyCalls).toEqual([]);
+      expect(interaction.deferCalls[0]?.flags).toBe(64);
       expect((interaction.channel as { send?: unknown })?.send).toBeUndefined();
     });
   }
 
-  test("non-terminal still returns /join cohost instructions (Discord)", async () => {
-    const { db } = makeDb();
+  test("non-terminal opens the private Co-Host panel (not /join text)", async () => {
+    const { db } = makeDb([[userRow()]]);
     const bot = makeBot({
       db,
       loadMarketByCode: async () => ({ ...marketLookup(), status: "LIVE" }),
+      depositLiquidity: async () => ({ executed: true, signature: "S" }),
     });
     const handle = createDiscordBot(withRecording(bot));
     const interaction = makeInteraction({
       customId: encodeCallbackData({ type: "cohost", shortCode: "WGN-TEST" }),
     });
     await handle.handlers.handleButton(interaction as never);
-    expect(String(interaction.replyCalls.at(-1)?.content ?? "")).toContain(
-      "Use /join WGN-TEST cohost",
-    );
+    const content = String(interaction.editReplyCalls.at(-1)?.content ?? "");
+    expect(content).toContain("Co-Host WGN-TEST");
+    expect(content).toContain("Co-hosts:");
+    expect(content).not.toContain("Use /join WGN-TEST cohost");
+    // No deposit happens just from opening the panel.
+    expect(bot.depositCalls).toEqual([]);
   });
 });
 

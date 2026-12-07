@@ -46,10 +46,12 @@ export interface MarketCardModel {
   readonly nowSecs?: bigint;
   /** Market creator display name (`@username` or fallback `"Wagenn"`). */
   readonly creatorName?: string | null;
-  /** Current group's co-host display name, or `null` for `"unclaimed"`. */
+  /** Legacy group co-host display name (no longer rendered). */
   readonly cohostName?: string | null;
-  /** True when this group's `join_tier === "CO_HOST"` (hides Co-Host button). */
+  /** Legacy group join-tier flag (no longer gates the Co-Host button). */
   readonly isCohosted?: boolean;
+  /** Phase 14 — distinct active Co-Host count for the market (`Co-hosts: N`). */
+  readonly cohostCount?: number;
   /** Public Solscan/Hermes proof (Solscan tx or Pyth Hermes) on a RESOLVED card. */
   readonly resolutionProofUrl?: string | null;
 }
@@ -469,10 +471,7 @@ function presetLabels(model: MarketCardModel): string[] {
 function renderMarketBody(model: MarketCardModel): string {
   const nowSecs = model.nowSecs ?? BigInt(Math.floor(Date.now() / 1000));
   const creator = model.creatorName?.trim() || "Wagenn";
-  const cohost =
-    model.isCohosted && model.cohostName?.trim()
-      ? model.cohostName.trim()
-      : "unclaimed";
+  const cohostCount = Math.max(0, Math.trunc(model.cohostCount ?? 0));
   const bps = clampBps(model.yesPriceBps);
   const yesPct = Math.round(bps / 100);
   const noPct = 100 - yesPct;
@@ -496,7 +495,7 @@ function renderMarketBody(model: MarketCardModel): string {
     `🎟️ <code>${escapeHtml(model.shortCode)}</code> · ${compactStatus(model)}${hot}`,
     "",
     `├ Creator: <b>${escapeHtml(creator)}</b>`,
-    `└ Co-host: <b>${escapeHtml(cohost)}</b>`,
+    `└ Co-hosts: <b>${cohostCount}</b>`,
     "",
     `<blockquote>${quoteLines.join("\n")}</blockquote>`,
     "",
@@ -592,7 +591,8 @@ export type CallbackPayload =
   | {
       readonly type: "claim";
       readonly shortCode: string;
-      readonly asset: "USDC" | "SOL";
+      /** `LP` selects the Phase 13 LP-withdraw fail-safe; quote assets stay USDC/SOL. */
+      readonly asset: "USDC" | "SOL" | "LP";
     }
   | { readonly type: "toggle"; readonly shortCode: string }
   | { readonly type: "cohost"; readonly shortCode: string }
@@ -625,6 +625,10 @@ const WALLET_ACTIONS = new Set([
 
 const isAsset = (value: string): value is "USDC" | "SOL" =>
   value === "USDC" || value === "SOL";
+
+/** Phase 13: claim callbacks accept the LP-withdraw sentinel in addition to quote assets. */
+const isClaimAsset = (value: string): value is "USDC" | "SOL" | "LP" =>
+  isAsset(value) || value === "LP";
 
 const isShortCode = (value: string): boolean =>
   value.length > 0 && value.length <= 32 && !value.includes(":");
@@ -811,7 +815,7 @@ export function decodeCallbackData(value: unknown): CallbackPayload | null {
       if (parts.length === 3) {
         const shortCode = parts[1] ?? "";
         const asset = parts[2] ?? "";
-        if (!isShortCode(shortCode) || !isAsset(asset)) return null;
+        if (!isShortCode(shortCode) || !isClaimAsset(asset)) return null;
         return { type: "claim", shortCode, asset };
       }
       if (parts.length === 2) {
@@ -959,12 +963,13 @@ export function buildCardButtons(model: MarketCardModel): CardButton[][] {
       }),
     },
   ]);
-  // Hide the Co-Host button once this group is already a Co-Host, and never
-  // offer it on a terminal (LOCKED/RESOLVED/REFUNDED) card.
-  if (!isTerminalStatus(model.status) && !model.isCohosted) {
+  // Phase 14: Co-Host is a persistent, multi-user affordance — show it on
+  // every non-terminal card (even once co-hosts exist). Terminal cards never
+  // offer it (stale callbacks are also rejected server-side).
+  if (!isTerminalStatus(model.status)) {
     rows.push([
       {
-        text: "🔗 Co-Host",
+        text: "💧 Co-Host",
         style: "primary",
         callbackData: encodeCallbackData({
           type: "cohost",
@@ -1045,12 +1050,11 @@ export function buildDiscordCardButtons(
       }),
     },
   ]);
-  // Hide the Co-Host button once this group is already a Co-Host, and never
-  // offer it on a terminal (LOCKED/RESOLVED/REFUNDED) card.
-  if (!isTerminalStatus(model.status) && !model.isCohosted) {
+  // Phase 14: persistent multi-user Co-Host button on every non-terminal card.
+  if (!isTerminalStatus(model.status)) {
     rows.push([
       {
-        text: "🔗 Co-Host",
+        text: "💧 Co-Host",
         style: "primary",
         callbackData: encodeCallbackData({
           type: "cohost",
@@ -1084,16 +1088,13 @@ export const DISCORD_CARD_COLOR = 0x5865f2;
 
 /**
  * Markdown-safe version of the group card body. `Creator` defaults to
- * `"Wagenn"`, `Co-host` shows the admin name or `"unclaimed"`, no `&amp;` HTML
- * entities. The share code + status live in the embed title (not repeated here).
+ * `"Wagenn"`, `Co-hosts` shows the distinct active contributor count, no
+ * `&amp;` HTML entities. The share code + status live in the embed title.
  */
 export function renderDiscordMarketBody(model: MarketCardModel): string {
   const nowSecs = model.nowSecs ?? BigInt(Math.floor(Date.now() / 1000));
   const creator = model.creatorName?.trim() || "Wagenn";
-  const cohost =
-    model.isCohosted && model.cohostName?.trim()
-      ? model.cohostName.trim()
-      : "unclaimed";
+  const cohostCount = Math.max(0, Math.trunc(model.cohostCount ?? 0));
   const bps = clampBps(model.yesPriceBps);
   const yesPct = Math.round(bps / 100);
   const noPct = 100 - yesPct;
@@ -1114,7 +1115,7 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
 
   return [
     `├ Creator: **${escapeMarkdown(creator)}**`,
-    `└ Co-host: **${escapeMarkdown(cohost)}**`,
+    `└ Co-hosts: **${cohostCount}**`,
     "",
     ...quoteLines,
     "",
@@ -1138,7 +1139,7 @@ export function renderDiscordMarketBody(model: MarketCardModel): string {
 /**
  * Render a Discord market card: a single embed (markdown-safe, no HTML entity
  * artifacts) plus Discord-only component rows from `buildDiscordCardButtons`
- * (balanced labels; hides `[ 🔗 Co-Host ]` when `isCohosted`; no Asset button).
+ * (balanced labels; persistent `[ 💧 Co-Host ]`; no Asset button).
  */
 export function renderDiscordMarketCard(
   model: MarketCardModel,

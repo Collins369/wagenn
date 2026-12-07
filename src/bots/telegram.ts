@@ -30,6 +30,7 @@ import type { Connection } from "@solana/web3.js";
 
 import {
   DEV_SAFETY_CAPS,
+  MIN_POOL_SEED_USDC_E6,
   SAFETY_LIMITS,
   resolveOperatorUserIds,
   type AppConfig,
@@ -67,8 +68,11 @@ import {
 } from "../core/poolCache";
 import {
   claimResultMessage,
+  formatClaimUsdc,
+  withdrawLpResultMessage,
   type ClaimWinningsFn,
   type ClaimWinningsResult,
+  type WithdrawLpResult,
 } from "../core/autoClaim";
 import {
   decodeCallbackData,
@@ -243,6 +247,8 @@ export interface TelegramBotDeps {
     executed: boolean;
     signature?: string | null;
     reason?: string;
+    /** Phase 14 — `false` when the on-chain deposit landed but the ledger row did not. */
+    ledgerPersisted?: boolean;
   }>;
   /** Read-only live USDC + SOL balances for the delete warning (index-wired). */
   readonly loadWalletBalances?: (walletPubkey: string) => Promise<{
@@ -272,6 +278,16 @@ export interface TelegramBotDeps {
    * `ctx.from.id`; the callback never carries a user id.
    */
   readonly claimWinnings?: ClaimWinningsFn;
+  /**
+   * Phase 13: shared DM LP-withdraw service (same autoClaim deps as claims).
+   * The user is derived from `ctx.from.id`; the callback never carries a user id.
+   */
+  readonly withdrawLiquidity?: (request: {
+    userId: string;
+    marketPda?: string;
+    shortCode: string;
+    source: "manual";
+  }) => Promise<WithdrawLpResult>;
 }
 
 export interface TelegramBotHandle {
@@ -426,7 +442,21 @@ export function createTelegramBot(
   const IMPORT_PROMPT_TTL_MS = 300_000;
   const pendingImport = new Map<number, number>();
 
+  /**
+   * Phase 14 — Co-Host custom-amount prompt (userId -> pending intent).
+   * Mutually exclusive with `pendingImport`: a numeric reply here is consumed
+   * as a USDC amount and can never be parsed as key material.
+   */
+  const COHOST_AMOUNT_TTL_MS = 300_000;
+  interface PendingCohostAmount {
+    readonly shortCode: string;
+    readonly originChatId: string;
+    readonly armedAtMs: number;
+  }
+  const pendingCohostAmount = new Map<number, PendingCohostAmount>();
+
   function armImportPrompt(userId: number): void {
+    pendingCohostAmount.delete(userId);
     pendingImport.set(userId, now());
   }
   function clearImportPrompt(userId?: number): void {
@@ -678,6 +708,7 @@ export function createTelegramBot(
   function toCardModel(
     market: MarketLookup,
     chatCount = market.chatCount ?? 0,
+    cohostCount = 0,
   ): MarketCardModel {
     const state = getPoolState(market.marketPda);
     return {
@@ -689,6 +720,7 @@ export function createTelegramBot(
       volumeUsdcE6: market.volumeUsdcE6 ?? 0n,
       uniqueTraders: market.uniqueTraders ?? 0,
       chatCount,
+      cohostCount,
       expiryTs: market.expiryTs ?? BigInt(Math.floor(now() / 1000)),
       resolver: market.resolver ?? { kind: "AUTO" },
       devSafetyCaps: config.devSafetyCaps,
@@ -697,6 +729,43 @@ export function createTelegramBot(
       winningSide: market.winningSide ?? null,
       resolutionProofUrl: market.resolutionProofUrl ?? null,
     };
+  }
+
+  /**
+   * Phase 14 — one aggregate for the market's distinct active Co-Hosts
+   * (`Co-hosts: N`). Repeat deposits by one user count once.
+   */
+  async function countActiveCohostsFor(marketPda: string): Promise<number> {
+    if (!hasSelect(deps.db)) return 0;
+    try {
+      const rows = await deps.db
+        .select({
+          count: sql<number>`count(distinct ${lpPositions.userId})::int`,
+        })
+        .from(lpPositions)
+        .where(
+          and(
+            eq(lpPositions.marketPda, marketPda),
+            eq(lpPositions.withdrawn, false),
+          ),
+        );
+      return Number(rows[0]?.count ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
+  /** Phase 14 — mark every syndication of a market dirty after a deposit. */
+  async function markMarketSyndicationsDirty(marketPda: string): Promise<void> {
+    if (!hasUpdate(deps.db)) return;
+    try {
+      await deps.db
+        .update(groupSyndications)
+        .set({ isDirty: true, lastActivityAt: new Date() })
+        .where(eq(groupSyndications.marketPda, marketPda));
+    } catch {
+      // Best-effort: the broadcaster also has the direct ledger aggregate.
+    }
   }
 
   async function countSyndications(marketPda: string): Promise<number> {
@@ -777,7 +846,13 @@ export function createTelegramBot(
       }
     }
 
-    return { ...toCardModel(market, mirrors), creatorName, cohostName, isCohosted };
+    const cohostCount = await countActiveCohostsFor(market.marketPda);
+    return {
+      ...toCardModel(market, mirrors, cohostCount),
+      creatorName,
+      cohostName,
+      isCohosted,
+    };
   }
 
   async function sendCard(
@@ -2095,35 +2170,367 @@ export function createTelegramBot(
     });
   }
 
+  // ---- Phase 14: ephemeral multi-user Co-Host panel ----------------------
+
+  const COHOST_PRESETS_USDC_E6 = [2_000_000n, 5_000_000n, 10_000_000n] as const;
+
+  function isCohostTerminal(status: string | null | undefined): boolean {
+    return status === "LOCKED" || status === "RESOLVED" || status === "REFUNDED";
+  }
+
+  function liveTradingOff(): boolean {
+    return typeof deps.isLiveTradingEnabled === "function"
+      ? !deps.isLiveTradingEnabled()
+      : deps.liveTradingEnabled === false;
+  }
+
+  function parseBase36BigInt(raw: string): bigint | null {
+    if (!/^[0-9a-z]+$/.test(raw)) return null;
+    let total = 0n;
+    for (const char of raw) {
+      const digit = "0123456789abcdefghijklmnopqrstuvwxyz".indexOf(char);
+      if (digit < 0) return null;
+      total = total * 36n + BigInt(digit);
+    }
+    return total > 0n ? total : null;
+  }
+
+  async function readCohostBalance(
+    user: { walletPubkey?: string | null } | null,
+  ): Promise<bigint | null> {
+    if (!user?.walletPubkey || !deps.loadWalletBalances) return null;
+    try {
+      const balances = await deps.loadWalletBalances(user.walletPubkey);
+      return balances.usdcE6;
+    } catch {
+      return null;
+    }
+  }
+
+  function cohostReceiptText(params: {
+    shortCode: string;
+    amountUsdcE6: bigint;
+    poolUsdcE6: bigint;
+    signature: string;
+  }): string {
+    return (
+      `💧 Co-Hosted ${formatUsdc(params.amountUsdcE6)} into ${params.shortCode}\n` +
+      `Pool now ${formatUsdc(params.poolUsdcE6)}\n` +
+      `https://solscan.io/tx/${params.signature}`
+    );
+  }
+
+  /**
+   * Phase 14 — public-card `[ 💧 Co-Host ]` (`c:<CODE>`) opens a PRIVATE
+   * ephemeral panel to the tapper: current pool, Co-host count, custodial
+   * balance, presets filtered by the $2–$10 seed range / user cap / live USDC,
+   * a custom-amount entry, and a receiver-bound Dismiss (`x:ped`).
+   */
   async function handleCohostCallback(
     ctx: Context,
     shortCode: string,
   ): Promise<void> {
-    // Defensive stale-callback guard: a public card can outlive its market.
-    // Fail closed on terminal status before showing any share instructions.
     const market = await loadMarket(shortCode);
-    if (
-      market &&
-      (market.status === "LOCKED" ||
-        market.status === "RESOLVED" ||
-        market.status === "REFUNDED")
-    ) {
-      // `sendEphemeral` already answers with an alert (+ DM) when ephemeral
-      // delivery is unavailable; never edits a public card.
+    if (market && isCohostTerminal(market.status)) {
+      // `sendEphemeral` already answers with an alert (+ DM) on failure.
       await sendEphemeral(
         ctx,
         "This market is closed; Co-Host is unavailable.",
       );
       return;
     }
-    const text =
-      `🤝 Co-Host / Share ${shortCode}\n` +
-      `Share code: <code>${shortCode}</code>\n` +
-      `Invite a group with <code>/join ${shortCode}</code> (mirror) or ` +
-      `<code>/join ${shortCode} cohost</code> (Co-Host tranche).`;
-    const sent = await sendEphemeral(ctx, text);
-    if (sent) return;
-    await sendDm(ctx, text.replace(/<[^>]+>/g, ""));
+    const fromId = ctx.from?.id;
+    const user = fromId != null ? await loadUser(BigInt(fromId)) : null;
+    const balance = await readCohostBalance(user);
+    const cohostCount = market
+      ? await countActiveCohostsFor(market.marketPda)
+      : 0;
+    const maxSeed = DEV_SAFETY_CAPS.MAX_SEED_USDC_E6;
+    const userCap = user?.maxTxUsdcE6 ?? 0n;
+    const hasWallet = Boolean(user?.walletPubkey);
+    const presets = hasWallet
+      ? COHOST_PRESETS_USDC_E6.filter(
+          (amount) =>
+            amount >= MIN_POOL_SEED_USDC_E6 &&
+            amount <= maxSeed &&
+            amount <= userCap &&
+            (balance === null || balance >= amount),
+        )
+      : [];
+
+    const lines = [
+      `💧 Co-Host ${shortCode}`,
+      market ? `Pool: ${formatUsdc(market.poolUsdcE6)}` : null,
+      `Co-hosts: ${cohostCount}`,
+      hasWallet
+        ? `Your balance: ${balance === null ? "unavailable" : formatUsdc(balance)} USDC`
+        : "Open /wallet in DM to create or import a wallet before Co-Hosting.",
+      "",
+      hasWallet
+        ? `Seed a private tranche (${formatUsdc(MIN_POOL_SEED_USDC_E6)}–${formatUsdc(maxSeed)}):`
+        : "Then tap Co-Host again.",
+    ].filter((line): line is string => line !== null);
+
+    const rows: CardButton[][] = [];
+    if (presets.length > 0) {
+      rows.push(
+        presets.map((amount) => ({
+          text: `$${Number(amount) / 1_000_000}`,
+          style: "primary" as const,
+          callbackData: `x:chp:${shortCode}:${amount.toString(36)}`,
+        })),
+      );
+    }
+    if (hasWallet) {
+      rows.push([
+        {
+          text: "✏️ Custom Amount",
+          style: "primary",
+          callbackData: `x:chc:${shortCode}`,
+        },
+      ]);
+    }
+    const nonce = issuePredictEphemeralNonce();
+    rows.push([{ text: "✕ Dismiss", callbackData: `x:ped:${nonce}` }]);
+
+    const sent = await sendEphemeral(ctx, lines.join("\n"), rows);
+    if (sent && fromId != null && ctx.chat?.id != null) {
+      predictEphemerals.set(nonce, {
+        chatId: ctx.chat.id,
+        receiverUserId: fromId,
+        ephemeralMessageId: sent.ephemeralMessageId,
+        kind: "ephemeral",
+        expiresAtMs: now() + PREDICT_EPHEMERAL_TTL_MS,
+      });
+      return;
+    }
+    // Zero-leak fallback: private copy, never a public card edit.
+    await sendDm(
+      ctx,
+      `Use /join ${shortCode} cohost <amount> to Co-Host this market.`,
+    );
+  }
+
+  /** `x:chp:<CODE>:<usdBase36>` — preset amount tapped in the private panel. */
+  async function handleCohostPresetCallback(
+    ctx: Context,
+    shortCode: string,
+    amountBase36: string,
+  ): Promise<void> {
+    const amountUsdcE6 = parseBase36BigInt(amountBase36);
+    const fromId = ctx.from?.id;
+    if (amountUsdcE6 === null || fromId == null) {
+      await sendDm(ctx, "That Co-Host amount is invalid. Tap the card again.");
+      return;
+    }
+    const chatId = String(ctx.chat?.id ?? fromId);
+    await executeCohostDeposit({
+      receiverUserId: fromId,
+      shortCode,
+      originChatId: chatId,
+      amountUsdcE6,
+      respond: (text) => sendDm(ctx, text),
+    });
+  }
+
+  /** `x:chc:<CODE>` — open the DM custom-amount prompt (import-isolated). */
+  async function handleCohostCustomPrompt(
+    ctx: Context,
+    shortCode: string,
+  ): Promise<void> {
+    const market = await loadMarket(shortCode);
+    if (market && isCohostTerminal(market.status)) {
+      await sendDm(ctx, "This market is closed; Co-Host is unavailable.");
+      return;
+    }
+    const fromId = ctx.from?.id;
+    if (fromId == null) return;
+    const originChatId = String(ctx.chat?.id ?? fromId);
+    // Mutually exclusive with the key-import prompt: numeric text is consumed
+    // as a USDC amount and can never fall through to import parsing.
+    clearImportPrompt(fromId);
+    pendingCohostAmount.set(fromId, {
+      shortCode,
+      originChatId,
+      armedAtMs: now(),
+    });
+    const prompt =
+      `✏️ Co-Host ${shortCode}\n` +
+      `Reply with a USDC amount between ${formatUsdc(MIN_POOL_SEED_USDC_E6)} and ` +
+      `${formatUsdc(DEV_SAFETY_CAPS.MAX_SEED_USDC_E6)} (for example <code>5</code>).`;
+    try {
+      await ctx.api.sendMessage(fromId, prompt, { parse_mode: "HTML" });
+    } catch {
+      // DM unavailable: give the copy-command fallback instead.
+      pendingCohostAmount.delete(fromId);
+      await showAlert(
+        ctx,
+        `Couldn't open a DM. Use /join ${shortCode} cohost <amount>.`,
+      );
+    }
+  }
+
+  /**
+   * Phase 14 — full pre-flight + deposit + receipt for a Co-Host tranche.
+   * Rejections spend no deposit call and perform no DB write.
+   */
+  async function executeCohostDeposit(params: {
+    receiverUserId: number;
+    shortCode: string;
+    originChatId: string;
+    amountUsdcE6: bigint;
+    respond: (text: string) => Promise<void>;
+  }): Promise<void> {
+    if (liveTradingOff()) {
+      await params.respond("Live trading is disabled.");
+      return;
+    }
+    const market = await loadMarket(params.shortCode);
+    if (!market) {
+      await params.respond("Unknown market code.");
+      return;
+    }
+    if (isCohostTerminal(market.status)) {
+      await params.respond("This market is closed; Co-Host is unavailable.");
+      return;
+    }
+    const user = await loadUser(BigInt(params.receiverUserId));
+    if (
+      !user?.id ||
+      !user.walletPubkey ||
+      !user.encSecretKeyB64 ||
+      !user.encIvB64 ||
+      !user.encAuthTagB64
+    ) {
+      await params.respond(
+        "Open /wallet in DM to create or import a wallet before Co-Hosting.",
+      );
+      return;
+    }
+    if (params.amountUsdcE6 < MIN_POOL_SEED_USDC_E6) {
+      await params.respond(
+        `Co-Host amount must be at least ${formatUsdc(MIN_POOL_SEED_USDC_E6)}.`,
+      );
+      return;
+    }
+    if (params.amountUsdcE6 > DEV_SAFETY_CAPS.MAX_SEED_USDC_E6) {
+      await params.respond(
+        `Co-Host amount must be at most ${formatUsdc(DEV_SAFETY_CAPS.MAX_SEED_USDC_E6)}.`,
+      );
+      return;
+    }
+    if (params.amountUsdcE6 > user.maxTxUsdcE6) {
+      await params.respond(
+        `That exceeds your per-transaction cap (${formatUsdc(user.maxTxUsdcE6)}).`,
+      );
+      return;
+    }
+    const balance = await readCohostBalance(user);
+    if (balance !== null && balance < params.amountUsdcE6) {
+      await params.respond(
+        `Insufficient USDC: you have ${formatUsdc(balance)}, need ${formatUsdc(params.amountUsdcE6)}.`,
+      );
+      return;
+    }
+    const deposit = deps.depositLiquidity;
+    if (!deposit) {
+      await params.respond("Co-Host deposits are unavailable in this build.");
+      return;
+    }
+
+    let result: {
+      executed: boolean;
+      signature?: string | null;
+      reason?: string;
+      ledgerPersisted?: boolean;
+    };
+    try {
+      result = await deposit({
+        userId: user.id,
+        marketPda: market.marketPda,
+        shortCode: market.shortCode,
+        chatId: params.originChatId,
+        amountUsdcE6: params.amountUsdcE6,
+        idempotencyKey: `cohost:${params.receiverUserId}:${Bun.randomUUIDv7()}`,
+      });
+    } catch {
+      result = { executed: false, reason: "deposit failed" };
+    }
+
+    if (!result.executed || !result.signature) {
+      await params.respond(
+        `Co-Host deposit was not executed${result.reason ? ` (${result.reason})` : ""}.`,
+      );
+      return;
+    }
+
+    if (result.ledgerPersisted === false) {
+      await params.respond(
+        "Deposit confirmed on-chain; ledger reconciliation pending — contact support.",
+      );
+      return;
+    }
+
+    // Success: refresh live state + card, then send a private receipt.
+    try {
+      await deps.hydrateMarket?.(market.marketPda);
+    } catch {
+      // Hydration is best-effort.
+    }
+    try {
+      await deps.refreshMarketState?.(market.marketPda);
+    } catch {
+      // Cached state is acceptable.
+    }
+    await markMarketSyndicationsDirty(market.marketPda);
+    const refreshed = await loadMarket(params.shortCode);
+    const poolUsdcE6 =
+      refreshed?.poolUsdcE6 ?? market.poolUsdcE6 + params.amountUsdcE6;
+    await params.respond(
+      cohostReceiptText({
+        shortCode: market.shortCode,
+        amountUsdcE6: params.amountUsdcE6,
+        poolUsdcE6,
+        signature: result.signature,
+      }),
+    );
+  }
+
+  /**
+   * Message-text handler for the armed Co-Host amount prompt. Returns true when
+   * the text was consumed here (valid amount or a clear retry) so it can never
+   * be parsed as key material by `handleImportText`.
+   */
+  async function handleCohostAmountText(
+    ctx: Context,
+    text: string,
+  ): Promise<boolean> {
+    const fromId = ctx.from?.id;
+    if (fromId == null) return false;
+    const pending = pendingCohostAmount.get(fromId);
+    if (!pending) return false;
+    if (now() - pending.armedAtMs > COHOST_AMOUNT_TTL_MS) {
+      pendingCohostAmount.delete(fromId);
+      return false;
+    }
+    const amountUsdcE6 = parseUsdcAmount(text.trim());
+    if (amountUsdcE6 === null) {
+      await ctx.reply(
+        `Enter a USDC amount between ${formatUsdc(MIN_POOL_SEED_USDC_E6)} and ${formatUsdc(DEV_SAFETY_CAPS.MAX_SEED_USDC_E6)} (for example 5).`,
+      );
+      return true;
+    }
+    pendingCohostAmount.delete(fromId);
+    await executeCohostDeposit({
+      receiverUserId: fromId,
+      shortCode: pending.shortCode,
+      originChatId: pending.originChatId,
+      amountUsdcE6,
+      respond: async (replyText) => {
+        await ctx.reply(replyText);
+      },
+    });
+    return true;
   }
 
   async function handleConfirmCallback(
@@ -3250,7 +3657,19 @@ export function createTelegramBot(
         await handlePredictDismiss(ctx, ped[1] ?? "");
         return;
       }
+      // Phase 14 Co-Host panel: preset / custom-amount triggers. Answered
+      // quietly below, then handled before the wallet-lifecycle fallback.
       await answerQuiet(ctx);
+      const chp = /^x:chp:([^:]+):([0-9a-z]+)$/.exec(raw);
+      if (chp) {
+        await handleCohostPresetCallback(ctx, chp[1] ?? "", chp[2] ?? "");
+        return;
+      }
+      const chc = /^x:chc:([^:]+)$/.exec(raw);
+      if (chc) {
+        await handleCohostCustomPrompt(ctx, chc[1] ?? "");
+        return;
+      }
       // Account-link callbacks (own namespace, one answer already sent).
       if (raw === "x:link:new") {
         await handleLinkNewCode(ctx);
@@ -3353,6 +3772,10 @@ export function createTelegramBot(
         await showAlert(ctx, "Automated exits & claims are coming soon.");
         return;
       case "claim":
+        if (decoded.asset === "LP") {
+          await handleLpWithdrawCallback(ctx, decoded.shortCode);
+          return;
+        }
         await handleClaimCallback(ctx, decoded);
         return;
       case "wallet":
@@ -3393,6 +3816,51 @@ export function createTelegramBot(
       await ctx.api.sendMessage(
         ctx.from.id,
         claimResultMessage(payload.shortCode, result),
+      );
+    } catch {
+      // DM delivery is best-effort; never crash the bot on a send failure.
+    }
+  }
+
+  /**
+   * Phase 13: DM fail-safe LP withdraw (`c:<CODE>:LP`). DM-only, server-derived
+   * identity; group/forged taps are refused. Any success marks syndications
+   * dirty inside the shared service; the reply is always a private DM.
+   */
+  async function handleLpWithdrawCallback(
+    ctx: Context,
+    shortCode: string,
+  ): Promise<void> {
+    if (ctx.chat?.type !== "private" || !ctx.from) {
+      await showAlert(
+        ctx,
+        "Open /portfolio in a private chat to withdraw LP.",
+      );
+      return;
+    }
+    if (!deps.withdrawLiquidity) {
+      await showAlert(ctx, "LP withdrawal is unavailable in this build.");
+      return;
+    }
+    const user = await loadUser(BigInt(ctx.from.id));
+    if (!user?.id) {
+      await showAlert(ctx, "Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+    let result: WithdrawLpResult;
+    try {
+      result = await deps.withdrawLiquidity({
+        userId: user.id,
+        shortCode,
+        source: "manual",
+      });
+    } catch {
+      result = { status: "RPC_ERROR" };
+    }
+    try {
+      await ctx.api.sendMessage(
+        ctx.from.id,
+        withdrawLpResultMessage(shortCode, result),
       );
     } catch {
       // DM delivery is best-effort; never crash the bot on a send failure.
@@ -3610,6 +4078,45 @@ export function createTelegramBot(
       }
     }
 
+    // Phase 13: DM-only LP-withdraw fail-safe for resolved markets where this
+    // user still has a non-withdrawn lp_positions row (e.g. creator seed).
+    if (user && hasSelect(deps.db) && deps.withdrawLiquidity) {
+      try {
+        const lpRows = await deps.db
+          .selectDistinct({
+            marketPda: lpPositions.marketPda,
+            shortCode: markets.shortCode,
+            status: markets.status,
+          })
+          .from(lpPositions)
+          .innerJoin(markets, eq(markets.marketPda, lpPositions.marketPda))
+          .where(
+            and(
+              eq(lpPositions.userId, user.id),
+              eq(lpPositions.withdrawn, false),
+            ),
+          );
+        const seenLp = new Set<string>();
+        for (const lpRow of lpRows) {
+          if (lpRow.status !== "RESOLVED") continue;
+          if (seenLp.has(lpRow.shortCode)) continue;
+          seenLp.add(lpRow.shortCode);
+          buttons.push([
+            {
+              text: `💧 Withdraw LP ${lpRow.shortCode}`,
+              callbackData: encodeCallbackData({
+                type: "claim",
+                shortCode: lpRow.shortCode,
+                asset: "LP",
+              }),
+            },
+          ]);
+        }
+      } catch {
+        // Fail safe: never break the portfolio view on an LP query error.
+      }
+    }
+
     return {
       input: { balances, solUsdE6, openPositions, closedPositions },
       buttons,
@@ -3735,11 +4242,52 @@ export function createTelegramBot(
   }
 
   /**
+   * Phase 13: optional pool-seed hint appended to create success/confirmation
+   * text. A dedup hit (EXISTING_MARKET) adds nothing — the market was not seeded.
+   */
+  function seedOutcomeHint(result: unknown): string {
+    if (typeof result !== "object" || result === null) return "";
+    const candidate = result as {
+      shortCode?: unknown;
+      seed?: unknown;
+    };
+    const seed = candidate.seed;
+    if (typeof seed !== "object" || seed === null) return "";
+    const detail = seed as {
+      executed?: unknown;
+      amountUsdcE6?: unknown;
+      reason?: unknown;
+      warning?: unknown;
+    };
+    if (detail.executed === true) {
+      let text =
+        typeof detail.amountUsdcE6 === "bigint"
+          ? `\n💧 Pool seeded with ${formatClaimUsdc(detail.amountUsdcE6)} USDC.`
+          : "\n💧 Pool seeded.";
+      if (typeof detail.warning === "string" && detail.warning.length > 0) {
+        text += `\n⚠️ ${detail.warning}`;
+      }
+      return text;
+    }
+    const reason =
+      typeof detail.reason === "string" && detail.reason.length > 0
+        ? detail.reason
+        : "not executed";
+    if (reason === "EXISTING_MARKET") return "";
+    const code =
+      typeof candidate.shortCode === "string"
+        ? candidate.shortCode
+        : "WGN-????";
+    return `\n⚠️ Pool seed was not deposited (${reason}). Market is live but unfunded — retry with /join ${code} cohost <amount>.`;
+  }
+
+  /**
    * Map a typed create result to a success-side reply. On a dedup hit we must
    * NOT claim a new market was created — the canonical market already existed
    * and this chat merely joined/syndicated it.
    */
   function createSuccessMessage(result: unknown): string {
+    const hint = seedOutcomeHint(result);
     if (typeof result === "object" && result !== null) {
       const candidate = result as {
         ok?: unknown;
@@ -3752,8 +4300,8 @@ export function createTelegramBot(
       };
       if (candidate.ok === true && candidate.existing === true) {
         return typeof candidate.shortCode === "string"
-          ? `Market ${candidate.shortCode} already exists; this chat joined it.`
-          : "This market already exists; this chat joined it.";
+          ? `Market ${candidate.shortCode} already exists; this chat joined it.${hint}`
+          : `This market already exists; this chat joined it.${hint}`;
       }
       if (candidate.ok === true && candidate.marketType === "SOCIAL") {
         const code =
@@ -3768,13 +4316,13 @@ export function createTelegramBot(
           candidate.resolverHandle.length > 0
             ? candidate.resolverHandle
             : "operator";
-        return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
+        return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.${hint}`;
       }
       if (candidate.ok === true && typeof candidate.shortCode === "string") {
-        return `✅ Market ${candidate.shortCode} created.`;
+        return `✅ Market ${candidate.shortCode} created.${hint}`;
       }
     }
-    return "Market creation submitted.";
+    return `Market creation submitted.${hint}`;
   }
 
   /** Extract the fields the card-post path needs from a typed create result. */
@@ -3806,6 +4354,7 @@ export function createTelegramBot(
    * "Market creation submitted." A dedup hit links the existing WGN code.
    */
   function createCardConfirmation(result: unknown, linkExisting: boolean): string {
+    const hint = seedOutcomeHint(result);
     if (typeof result === "object" && result !== null) {
       const candidate = result as {
         existing?: unknown;
@@ -3820,7 +4369,7 @@ export function createTelegramBot(
           ? candidate.shortCode
           : "WGN-????";
       if (linkExisting || candidate.existing === true) {
-        return `Market ${code} already exists; this chat joined it. Use the card above to trade.`;
+        return `Market ${code} already exists; this chat joined it. Use the card above to trade.${hint}`;
       }
       if (candidate.marketType === "SOCIAL") {
         const question =
@@ -3831,11 +4380,11 @@ export function createTelegramBot(
           candidate.resolverHandle.length > 0
             ? candidate.resolverHandle
             : "operator";
-        return `✅ SOCIAL market ${code} is live: "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
+        return `✅ SOCIAL market ${code} is live: "${question}" · resolves ${expiry} UTC · admin @${handle}.${hint}`;
       }
-      return `✅ Market ${code} is live. Use the card above to trade.`;
+      return `✅ Market ${code} is live. Use the card above to trade.${hint}`;
     }
-    return "✅ Market is live. Use the card above to trade.";
+    return `✅ Market is live. Use the card above to trade.${hint}`;
   }
 
   /** Format a SOCIAL expiry (bigint/number/string seconds) as `YYYY-MM-DD HH:MM`. */
@@ -5073,6 +5622,9 @@ export function createTelegramBot(
     // Dispatch persistent reply-tray taps BEFORE key parsing so tray taps are
     // never deleted/parsed as key material.
     if (await handleDmTrayTap(ctx, text)) return;
+    // Phase 14: a numeric Co-Host amount is consumed here — BEFORE import key
+    // parsing — and non-numeric input stays in the amount prompt (never import).
+    if (await handleCohostAmountText(ctx, text)) return;
     await handleImportText(ctx, text);
   });
   bot.on("message:document", handleImportDocument);

@@ -38,7 +38,9 @@ import { createJupPredictService } from "./core/jupPredict";
 import {
   autoClaimResolvedMarket,
   claimUserMarketWinnings,
+  withdrawUserMarketLiquidity,
   type AutoClaimDeps,
+  type WithdrawLiquidityFn,
 } from "./core/autoClaim";
 import {
   getPoolCacheStatus,
@@ -81,6 +83,7 @@ import {
   createMarketFromSpec,
   OperatorDisabledError,
   resolveSocialMarket,
+  type SeedLiquidityExecutor,
 } from "./bots/authorityOps";
 import { buildPredictionWiring } from "./bots/predictionWiring";
 import {
@@ -187,6 +190,7 @@ function renderTargetCard(
     creatorName: target.creatorName ?? "Wagenn",
     cohostName: target.cohostName ?? null,
     isCohosted: target.isCohosted ?? false,
+    cohostCount: target.cohostCount ?? 0,
     resolutionProofUrl: resolutionProofCache.get(target.marketPda) ?? null,
   };
   const rendered = renderCard(model, target.platform);
@@ -210,6 +214,10 @@ function createTelegramAuthorityOps(params: {
   connection: Connection;
   db: ReturnType<typeof getDb>;
   platform: "TELEGRAM" | "DISCORD";
+  /** Phase 13: shared pool-seed executor (Co-Host deposit path). */
+  seedLiquidity?: SeedLiquidityExecutor;
+  /** Phase 13: live USDC ATA balance reader for the seed pre-flight. */
+  readUsdcBalance?: (owner: string) => Promise<bigint | null>;
 }) {
   return {
     createMarket: async (input: unknown) => {
@@ -253,6 +261,8 @@ function createTelegramAuthorityOps(params: {
         chatId,
         chatTitle,
         idempotencyKey,
+        seedLiquidity: params.seedLiquidity,
+        readUsdcBalance: params.readUsdcBalance,
       });
     },
   };
@@ -435,6 +445,119 @@ function createTelegramWagerExecutor(params: {
       return { ok: false, message: "Wager failed. Please try again." };
     } finally {
       relayer.secretKey.fill(0);
+    }
+  };
+}
+
+/**
+ * Phase 13 — ONE shared, flag-gated Co-Host / create-seed liquidity depositor.
+ *
+ * Reuses the existing `executeDepositLiquidity` path: `LIVE_TRADING_ENABLED`
+ * gate, `withUserWalletKeypair`, relayer fee-payer, and a `finally` relayer
+ * scrub. Wired into `/join cohost`, both bots' `/create` seed service, and the
+ * LP-settlement DM flow.
+ */
+function createLiquidityDepositor(params: {
+  config: AppConfig;
+  connection: Connection;
+  db: ReturnType<typeof getDb>;
+  platform: "TELEGRAM" | "DISCORD";
+}) {
+  const platformPrefix = params.platform === "TELEGRAM" ? "tg" : "dc";
+  return async (request: {
+    userId: string;
+    marketPda: string;
+    shortCode?: string;
+    chatId: string;
+    amountUsdcE6: bigint;
+    idempotencyKey?: string;
+  }): Promise<{
+    executed: boolean;
+    signature?: string | null;
+    reason?: string;
+    ledgerPersisted?: boolean;
+  }> => {
+    if (!params.config.liveTradingEnabled) {
+      return {
+        executed: false,
+        signature: null,
+        reason: "LIVE_TRADING_ENABLED is false",
+      };
+    }
+    let user;
+    try {
+      const rows = await params.db
+        .select()
+        .from(users)
+        .where(eq(users.id, request.userId))
+        .limit(1);
+      user = rows[0] ?? null;
+    } catch {
+      user = null;
+    }
+    if (!user) {
+      return {
+        executed: false,
+        signature: null,
+        reason: "No wallet linked to this account",
+      };
+    }
+    let relayer;
+    try {
+      relayer = loadRelayerKeypair(params.config);
+    } catch {
+      return {
+        executed: false,
+        signature: null,
+        reason: "Relayer is unavailable",
+      };
+    }
+    try {
+      const holder = user;
+      return await withUserWalletKeypair(
+        params.db,
+        params.config,
+        holder.id,
+        async (wallet) =>
+          executeDepositLiquidity({
+            connection: params.connection,
+            config: params.config,
+            db: params.db,
+            user: {
+              userId: holder.id,
+              wallet,
+              userMaxTxUsdcE6: holder.maxTxUsdcE6,
+            },
+            relayer,
+            marketPda: request.marketPda,
+            amountUsdcE6: request.amountUsdcE6,
+            sourceChatId: request.chatId,
+            idempotencyKey:
+              request.idempotencyKey ??
+              `${platformPrefix}:cohost:${request.userId}:${Bun.randomUUIDv7()}`,
+            logger: consoleLogger,
+          }),
+      );
+    } finally {
+      relayer.secretKey.fill(0);
+    }
+  };
+}
+
+/** Phase 13 — read a wallet's live USDC ATA balance (missing ATA/error ⇒ null). */
+function createUsdcBalanceReader(params: {
+  connection: Connection;
+}): (owner: string) => Promise<bigint | null> {
+  return async (owner: string) => {
+    try {
+      const ata = getAssociatedTokenAddressSync(
+        new PublicKey(MAINNET_USDC_MINT),
+        new PublicKey(owner),
+      );
+      const info = await params.connection.getTokenAccountBalance(ata);
+      return BigInt(info.value.amount);
+    } catch {
+      return null;
     }
   };
 }
@@ -628,6 +751,43 @@ export async function start(): Promise<StartedServer> {
       // autoClaimResolvedMarket never throws, but stay defensive.
     });
   };
+
+  // Phase 13: shared create-seed / Co-Host depositor + live balance reader, and
+  // the DM LP-withdraw fail-safe service (same autoClaim deps as claims).
+  const telegramDepositor = createLiquidityDepositor({
+    config,
+    connection,
+    db,
+    platform: "TELEGRAM",
+  });
+  const discordDepositor = createLiquidityDepositor({
+    config,
+    connection,
+    db,
+    platform: "DISCORD",
+  });
+  const readUsdcBalance = createUsdcBalanceReader({ connection });
+  const withdrawLiquidity: WithdrawLiquidityFn = async (request) => {
+    let marketPda = request.marketPda;
+    if (!marketPda && request.shortCode) {
+      try {
+        const rows = await db
+          .select({ marketPda: markets.marketPda })
+          .from(markets)
+          .where(eq(markets.shortCode, request.shortCode))
+          .limit(1);
+        marketPda = rows[0]?.marketPda;
+      } catch {
+        marketPda = undefined;
+      }
+    }
+    if (!marketPda) return { status: "NOT_RESOLVED" };
+    return withdrawUserMarketLiquidity(autoClaimDeps, {
+      userId: request.userId,
+      marketPda,
+      source: request.source,
+    });
+  };
   // One shared link-code store across BOTH bots.
   const linkCodes = new LinkCodeStore();
   // One injected Prediction service shared by both bots (no key material is
@@ -683,6 +843,8 @@ export async function start(): Promise<StartedServer> {
           connection,
           db,
           platform: "TELEGRAM",
+          seedLiquidity: telegramDepositor,
+          readUsdcBalance,
         }),
         executeWager: createTelegramWagerExecutor({
           config,
@@ -756,70 +918,8 @@ export async function start(): Promise<StartedServer> {
             getSolUsdE6: () => deriveSolUsdE6(config),
             idempotencyKey: request.idempotencyKey,
           }),
-        depositLiquidity: async (request) => {
-          if (!config.liveTradingEnabled) {
-            return {
-              executed: false,
-              signature: null,
-              reason: "LIVE_TRADING_ENABLED is false",
-            };
-          }
-          let user;
-          try {
-            const rows = await db
-              .select()
-              .from(users)
-              .where(eq(users.id, request.userId))
-              .limit(1);
-            user = rows[0] ?? null;
-          } catch {
-            user = null;
-          }
-          if (!user) {
-            return {
-              executed: false,
-              signature: null,
-              reason: "No wallet linked to this account",
-            };
-          }
-          let relayer;
-          try {
-            relayer = loadRelayerKeypair(config);
-          } catch {
-            return {
-              executed: false,
-              signature: null,
-              reason: "Relayer is unavailable",
-            };
-          }
-          try {
-            return await withUserWalletKeypair(
-              db,
-              config,
-              user.id,
-              async (wallet) =>
-                executeDepositLiquidity({
-                  connection,
-                  config,
-                  db,
-                  user: {
-                    userId: user.id,
-                    wallet,
-                    userMaxTxUsdcE6: user.maxTxUsdcE6,
-                  },
-                  relayer,
-                  marketPda: request.marketPda,
-                  amountUsdcE6: request.amountUsdcE6,
-                  sourceChatId: request.chatId,
-                  idempotencyKey:
-                    request.idempotencyKey ??
-                    `tg:cohost:${request.userId}:${Bun.randomUUIDv7()}`,
-                }),
-            );
-          } finally {
-            relayer.secretKey.fill(0);
-          }
-        },
+        depositLiquidity: telegramDepositor,
+        withdrawLiquidity,
         getSolUsdE6: () => deriveSolUsdE6(config),
         loadWalletBalances: async (walletPubkey) => {
           const owner = new PublicKey(walletPubkey);
@@ -889,6 +989,8 @@ export async function start(): Promise<StartedServer> {
     connection,
     db,
     platform: "DISCORD",
+    seedLiquidity: discordDepositor,
+    readUsdcBalance,
   });
   let discordCardAdapter: CardEditAdapter | undefined;
   const discord: DiscordBotHandle | null = config.DISCORD_BOT_TOKEN
@@ -1017,71 +1119,8 @@ export async function start(): Promise<StartedServer> {
           return { missingAtaCount, reimbUsdcE6 };
         },
         // D4: wire the Tier-1 Co-Host liquidity deposit into Discord.
-        depositLiquidity: async (request) => {
-          if (!config.liveTradingEnabled) {
-            return {
-              executed: false,
-              signature: null,
-              reason: "LIVE_TRADING_ENABLED is false",
-            };
-          }
-          let user;
-          try {
-            const rows = await db
-              .select()
-              .from(users)
-              .where(eq(users.id, request.userId))
-              .limit(1);
-            user = rows[0] ?? null;
-          } catch {
-            user = null;
-          }
-          if (!user) {
-            return {
-              executed: false,
-              signature: null,
-              reason: "No wallet linked to this account",
-            };
-          }
-          let relayer;
-          try {
-            relayer = loadRelayerKeypair(config);
-          } catch {
-            return {
-              executed: false,
-              signature: null,
-              reason: "Relayer is unavailable",
-            };
-          }
-          try {
-            const holder = user;
-            return await withUserWalletKeypair(
-              db,
-              config,
-              holder.id,
-              async (wallet) =>
-                executeDepositLiquidity({
-                  connection,
-                  config,
-                  db,
-                  user: {
-                    userId: holder.id,
-                    wallet,
-                    userMaxTxUsdcE6: holder.maxTxUsdcE6,
-                  },
-                  relayer,
-                  marketPda: request.marketPda,
-                  amountUsdcE6: request.amountUsdcE6,
-                  sourceChatId: request.chatId,
-                  idempotencyKey:
-                    request.idempotencyKey ??
-                    `dc:cohost:${request.userId}:${Bun.randomUUIDv7()}`,
-                }),
-            );
-          } finally {
-            relayer.secretKey.fill(0);
-          }
-        },
+        depositLiquidity: discordDepositor,
+        withdrawLiquidity,
         // D5: on-demand live card refresh via the Discord broadcaster adapter.
         refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
           if (!discordCardAdapter) throw new Error("card adapter not ready");

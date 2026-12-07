@@ -15,11 +15,12 @@ import { and, eq } from "drizzle-orm";
 import {
   DEV_SAFETY_CAPS,
   MARKET_CREATION_MAX_SOL_LAMPORTS,
+  MIN_POOL_SEED_USDC_E6,
   PREDICT_PROGRAM_ID,
   type AppConfig,
 } from "../config";
 import type { Database } from "../db";
-import { groupSyndications, markets } from "../db/schema";
+import { groupSyndications, lpPositions, markets } from "../db/schema";
 import {
   buildInitializeMarketInstruction,
   buildResolveMarketInstruction,
@@ -446,13 +447,49 @@ export type CreatePythMarketErrorCode =
   | "INVALID_EXPIRY"
   | "INVALID_QUESTION"
   | "SOCIAL_QUOTE_REQUIRED"
+  | "INVALID_POOL"
   | "INVALID_TICKER"
   | "NO_ACTIVE_FEED"
   | "AMBIGUOUS_FEED"
   | "DISCOVERY_UNAVAILABLE"
+  | "SEED_WALLET_REQUIRED"
+  | "SEED_BELOW_MIN"
+  | "SEED_EXCEEDS_CAP"
+  | "SEED_EXCEEDS_USER_CAP"
+  | "INSUFFICIENT_USDC"
   | "OPERATOR_DISABLED"
   | "SIMULATED"
   | "FAILED";
+
+/** Phase 13 — injected create-time pool seed executor (shares the Co-Host deposit path). */
+export interface SeedLiquidityRequest {
+  readonly userId: string;
+  readonly marketPda: string;
+  readonly shortCode: string;
+  readonly chatId: string;
+  readonly amountUsdcE6: bigint;
+  readonly idempotencyKey: string;
+}
+
+export type SeedLiquidityExecutionResult = {
+  readonly executed: boolean;
+  readonly signature?: string | null;
+  readonly reason?: string;
+};
+
+export type SeedLiquidityExecutor = (
+  request: SeedLiquidityRequest,
+) => Promise<SeedLiquidityExecutionResult>;
+
+/** Phase 13 — outcome of the post-create seed attempt. */
+export interface PoolSeedOutcome {
+  readonly executed: boolean;
+  readonly signature?: string | null;
+  readonly amountUsdcE6?: bigint;
+  readonly reason?: string;
+  /** Set when the on-chain seed succeeded but the `lp_positions` row is missing. */
+  readonly warning?: string;
+}
 
 export type CreatePythMarketResult =
   | {
@@ -467,6 +504,7 @@ export type CreatePythMarketResult =
       readonly strikePriceE6: bigint;
       readonly expiryTs: bigint;
       readonly question: string;
+      readonly seed?: PoolSeedOutcome;
     }
   | {
       readonly ok: false;
@@ -498,6 +536,10 @@ export interface CreatePythMarketFromSpecParams {
   ) => Promise<AuthorityTransactionResult>;
   /** Test/advanced injection: deterministic market id. */
   readonly marketIdFactory?: () => number;
+  /** Phase 13: create-time pool seed executor (index wires the shared depositor). */
+  readonly seedLiquidity?: SeedLiquidityExecutor;
+  /** Phase 13: read the creator's live USDC ATA balance (null ⇒ treated as 0). */
+  readonly readUsdcBalance?: (owner: string) => Promise<bigint | null>;
 }
 
 /** Upsert the target group/chat syndication for a market (race-safe). */
@@ -537,6 +579,170 @@ async function upsertPythSyndication(params: {
     // Syndication upsert is best-effort: a transient DB error must not turn an
     // already-created market into a reported failure.
   }
+}
+
+/**
+ * Format micro-USDC as `$X.XX` for create/seed error messages (integer-safe).
+ */
+function formatPoolUsdc(e6: bigint): string {
+  const whole = e6 / 1_000_000n;
+  const cents = (e6 % 1_000_000n) / 10_000n;
+  return `$${whole.toString()}.${cents.toString().padStart(2, "0")}`;
+}
+
+type PoolSeedPreflightResult =
+  | { readonly ok: true; readonly creatorUserId: string }
+  | {
+      readonly ok: false;
+      readonly code: CreatePythMarketErrorCode;
+      readonly message: string;
+    };
+
+/**
+ * Phase 13 — deterministic pool-seed pre-flight. Runs BEFORE any on-chain create
+ * or DB write, so a rejected seed produces zero create/seed transactions and
+ * zero rows. Enforces $2–$10 regardless of dev-cap mode, the creator's per-tx
+ * cap, and the live USDC ATA balance.
+ */
+async function runPoolSeedPreflight(params: {
+  db: Database;
+  platform: "TELEGRAM" | "DISCORD";
+  platformUserId: string | bigint;
+  poolUsdcE6: bigint;
+  readUsdcBalance?: (owner: string) => Promise<bigint | null>;
+}): Promise<PoolSeedPreflightResult> {
+  const creator = await getUserByPlatformIdentity(params.db, {
+    platform: params.platform,
+    platformUserId: params.platformUserId,
+  }).catch(() => null);
+
+  if (
+    !creator ||
+    !creator.walletPubkey ||
+    !creator.encSecretKeyB64 ||
+    !creator.encIvB64 ||
+    !creator.encAuthTagB64
+  ) {
+    return {
+      ok: false,
+      code: "SEED_WALLET_REQUIRED",
+      message:
+        "Open /wallet in DM to create or import a wallet before seeding a pool.",
+    };
+  }
+
+  if (params.poolUsdcE6 < MIN_POOL_SEED_USDC_E6) {
+    return {
+      ok: false,
+      code: "SEED_BELOW_MIN",
+      message: `Pool seed must be at least ${formatPoolUsdc(
+        MIN_POOL_SEED_USDC_E6,
+      )} USDC.`,
+    };
+  }
+  if (params.poolUsdcE6 > DEV_SAFETY_CAPS.MAX_SEED_USDC_E6) {
+    return {
+      ok: false,
+      code: "SEED_EXCEEDS_CAP",
+      message: `Pool seed exceeds the ${formatPoolUsdc(
+        DEV_SAFETY_CAPS.MAX_SEED_USDC_E6,
+      )} USDC maximum.`,
+    };
+  }
+  if (params.poolUsdcE6 > creator.maxTxUsdcE6) {
+    return {
+      ok: false,
+      code: "SEED_EXCEEDS_USER_CAP",
+      message: `Pool seed exceeds your per-transaction cap (${formatPoolUsdc(
+        creator.maxTxUsdcE6,
+      )}).`,
+    };
+  }
+
+  let balance = 0n;
+  try {
+    balance = (await params.readUsdcBalance?.(creator.walletPubkey)) ?? 0n;
+  } catch {
+    balance = 0n;
+  }
+  if (balance < params.poolUsdcE6) {
+    return {
+      ok: false,
+      code: "INSUFFICIENT_USDC",
+      message: `Insufficient USDC — need ${formatPoolUsdc(
+        params.poolUsdcE6,
+      )}, balance is ${formatPoolUsdc(balance)}.`,
+    };
+  }
+
+  return { ok: true, creatorUserId: creator.id };
+}
+
+/**
+ * Phase 13 — run the injected seed and verify the `lp_positions` ledger row.
+ * Never throws: a seed failure is returned as `executed: false` so the caller
+ * keeps the already-created market/card.
+ */
+async function runPoolSeed(params: {
+  db: Database;
+  seedLiquidity: SeedLiquidityExecutor;
+  marketPda: string;
+  shortCode: string;
+  userId: string;
+  chatId: string;
+  amountUsdcE6: bigint;
+}): Promise<PoolSeedOutcome> {
+  let result: SeedLiquidityExecutionResult;
+  try {
+    result = await params.seedLiquidity({
+      userId: params.userId,
+      marketPda: params.marketPda,
+      shortCode: params.shortCode,
+      chatId: params.chatId,
+      amountUsdcE6: params.amountUsdcE6,
+      idempotencyKey: `seed:${params.marketPda}`,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "seed failed";
+    return { executed: false, reason: message.slice(0, 220) };
+  }
+
+  if (!result.executed || !result.signature) {
+    return {
+      executed: false,
+      signature: result.signature ?? null,
+      reason: result.reason ?? "Pool seed was not broadcast",
+    };
+  }
+
+  // `executeDepositLiquidity` swallows DB ledger errors; verify the row here.
+  let warning: string | undefined;
+  try {
+    const rows = await params.db
+      .select()
+      .from(lpPositions)
+      .where(
+        and(
+          eq(lpPositions.marketPda, params.marketPda),
+          eq(lpPositions.userId, params.userId),
+        ),
+      )
+      .limit(1);
+    const row = rows[0];
+    if (!row || row.withdrawn) {
+      warning =
+        "LP position was not recorded in the ledger; the pool may show unfunded.";
+    }
+  } catch {
+    warning = "Could not verify the LP ledger row; pool depth may be stale.";
+  }
+
+  return {
+    executed: true,
+    signature: result.signature,
+    amountUsdcE6: params.amountUsdcE6,
+    ...(warning ? { warning } : {}),
+  };
 }
 
 /**
@@ -634,6 +840,9 @@ export async function createPythMarketFromSpec(
         strikePriceE6: spec.strikePriceE6,
         expiryTs: spec.expiryTs,
         question: spec.question,
+        ...(spec.poolUsdcE6 != null
+          ? { seed: { executed: false, reason: "EXISTING_MARKET" } }
+          : {}),
       };
     }
   } catch {
@@ -642,6 +851,23 @@ export async function createPythMarketFromSpec(
       code: "FAILED",
       message: "Market creation is unavailable right now.",
     };
+  }
+
+  // 4b) Phase 13 pre-flight: a seeded create must be fully fundable BEFORE any
+  // on-chain create. A deterministic failure here writes nothing.
+  let seedPreflight: { creatorUserId: string } | null = null;
+  if (spec.poolUsdcE6 != null) {
+    const preflight = await runPoolSeedPreflight({
+      db: params.db,
+      platform: params.platform,
+      platformUserId: params.platformUserId,
+      poolUsdcE6: spec.poolUsdcE6,
+      readUsdcBalance: params.readUsdcBalance,
+    });
+    if (!preflight.ok) {
+      return { ok: false, code: preflight.code, message: preflight.message };
+    }
+    seedPreflight = { creatorUserId: preflight.creatorUserId };
   }
 
   // 5) On-chain create with the isolated authority signer.
@@ -697,7 +923,8 @@ export async function createPythMarketFromSpec(
         priceOperator: spec.operator,
         strikePriceE6: spec.strikePriceE6,
         expiryTs: spec.expiryTs,
-        creatorUserId: params.creatorUserId ?? null,
+        creatorUserId:
+          seedPreflight?.creatorUserId ?? params.creatorUserId ?? null,
         status: "FUNDING",
         targetUsdcE6: 0n,
         poolUsdcE6: 0n,
@@ -749,6 +976,25 @@ export async function createPythMarketFromSpec(
     joinTier: wasExisting ? "MIRROR" : "ORIGIN",
   });
 
+  // 7) Phase 13 create-then-seed: only after a real create + persistence. A seed
+  // failure keeps the market/card; it never throws away a created market.
+  let seed: PoolSeedOutcome | undefined;
+  if (spec.poolUsdcE6 != null) {
+    if (wasExisting || !seedPreflight || !params.seedLiquidity) {
+      seed = { executed: false, reason: "EXISTING_MARKET" };
+    } else {
+      seed = await runPoolSeed({
+        db: params.db,
+        seedLiquidity: params.seedLiquidity,
+        marketPda: persistedMarketPda,
+        shortCode: persistedShortCode,
+        userId: seedPreflight.creatorUserId,
+        chatId: params.chatId,
+        amountUsdcE6: spec.poolUsdcE6,
+      });
+    }
+  }
+
   return {
     ok: true,
     existing: wasExisting,
@@ -761,6 +1007,7 @@ export async function createPythMarketFromSpec(
     strikePriceE6: spec.strikePriceE6,
     expiryTs: spec.expiryTs,
     question: spec.question,
+    ...(seed ? { seed } : {}),
   };
 }
 
@@ -778,6 +1025,7 @@ export interface CreateSocialMarketSuccess {
   readonly question: string;
   readonly expiryTs: bigint;
   readonly resolverHandle: string;
+  readonly seed?: PoolSeedOutcome;
 }
 
 export type CreateSocialMarketResult =
@@ -860,6 +1108,22 @@ export async function createSocialMarketFromSpec(
   const creatorUserId = creator?.id ?? params.creatorUserId ?? null;
   const resolverWallet = creator?.walletPubkey ?? null;
   const resolverHandle = creator?.username ?? "operator";
+
+  // 2b) Phase 13 pre-flight for a seeded SOCIAL create (before any create/write).
+  let seedPreflight: { creatorUserId: string } | null = null;
+  if (spec.poolUsdcE6 != null) {
+    const preflight = await runPoolSeedPreflight({
+      db: params.db,
+      platform: params.platform,
+      platformUserId: params.platformUserId,
+      poolUsdcE6: spec.poolUsdcE6,
+      readUsdcBalance: params.readUsdcBalance,
+    });
+    if (!preflight.ok) {
+      return { ok: false, code: preflight.code, message: preflight.message };
+    }
+    seedPreflight = { creatorUserId: preflight.creatorUserId };
+  }
 
   // 3) Derive the on-chain identity.
   const marketId = params.marketIdFactory?.() ?? generateMarketId();
@@ -989,6 +1253,25 @@ export async function createSocialMarketFromSpec(
     joinTier,
   });
 
+  // 8) Phase 13 create-then-seed (SOCIAL is never deduped, so always fresh).
+  let seed: PoolSeedOutcome | undefined;
+  if (spec.poolUsdcE6 != null) {
+    const seedUserId = seedPreflight?.creatorUserId ?? creatorUserId;
+    if (!seedUserId || !params.seedLiquidity) {
+      seed = { executed: false, reason: "SEED_UNAVAILABLE" };
+    } else {
+      seed = await runPoolSeed({
+        db: params.db,
+        seedLiquidity: params.seedLiquidity,
+        marketPda: insertedMarketPda,
+        shortCode: insertedShortCode,
+        userId: seedUserId,
+        chatId: params.chatId,
+        amountUsdcE6: spec.poolUsdcE6,
+      });
+    }
+  }
+
   return {
     ok: true,
     existing: false,
@@ -999,5 +1282,6 @@ export async function createSocialMarketFromSpec(
     question: spec.question,
     expiryTs: spec.expiryTs,
     resolverHandle,
+    ...(seed ? { seed } : {}),
   };
 }

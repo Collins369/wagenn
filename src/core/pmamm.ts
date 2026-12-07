@@ -59,6 +59,7 @@ import {
   getFeeRouterPubkey,
   getPriorityFeeMicroLamports,
   sendGuardedTransaction,
+  type GuardedTransactionParams,
   type GuardedTransactionResult,
 } from "../wallet/manager";
 import { withDecryptedKeypair } from "../wallet/crypto";
@@ -463,12 +464,274 @@ export interface ExecuteDepositLiquidityParams {
   readonly amountUsdcE6: bigint;
   readonly sourceChatId?: string;
   readonly idempotencyKey: string;
+  /** Phase 14 — structured (secret-free) ledger-failure logger. */
+  readonly logger?: DepositLedgerLogger;
+  /** Test seam: pm-AMM client factory (defaults to `createPmammClient`). */
+  readonly createClient?: (connection: Connection) => PmAmmClient;
+  /** Test seam: guarded broadcast (defaults to `sendGuardedTransaction`). */
+  readonly sendGuarded?: (
+    params: GuardedTransactionParams,
+  ) => Promise<GuardedTransactionResult>;
 }
 
 export interface DepositLiquidityExecutionResult {
   readonly executed: boolean;
   readonly signature: string | null;
   readonly reason?: string;
+  /**
+   * Phase 14 — `false` when the on-chain deposit succeeded but the local
+   * `lp_positions` ledger row could not be verified as persisted. Callers must
+   * surface a private reconciliation warning instead of a clean success.
+   */
+  readonly ledgerPersisted?: boolean;
+}
+
+/** Phase 14 — minimal, secret-free structured logger seam. */
+export interface DepositLedgerLogger {
+  readonly error?: (message: string, meta?: unknown) => void;
+  readonly warn?: (message: string, meta?: unknown) => void;
+}
+
+export interface PersistLiquidityContributionParams {
+  readonly db: Database;
+  readonly marketPda: string;
+  readonly userId: string;
+  readonly amountUsdcE6: bigint;
+  readonly sharesRaw: bigint;
+  readonly sourceChatId?: string | null;
+}
+
+export interface PersistLiquidityContributionResult {
+  readonly persisted: boolean;
+  readonly attempts: number;
+  readonly error?: unknown;
+}
+
+/** Bounded retry budget for transient DB failures on the ledger write. */
+const LEDGER_RETRY_ATTEMPTS = 3;
+
+/**
+ * Monotonic millisecond marker. A single persist call reuses one marker across
+ * its retries, so an ambiguous commit can be detected exactly once and never
+ * double-counted; distinct calls always receive distinct markers in-process.
+ */
+let lastLedgerMarkerMs = 0;
+function nextLedgerMarker(): Date {
+  const nowMs = Date.now();
+  const ms = nowMs > lastLedgerMarkerMs ? nowMs : lastLedgerMarkerMs + 1;
+  lastLedgerMarkerMs = ms;
+  return new Date(ms);
+}
+
+function isTransientDbError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const record = current as {
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    const code = typeof record.code === "string" ? record.code : "";
+    if (
+      code === "40001" || // serialization_failure
+      code === "40P01" || // deadlock_detected
+      code === "55P03" || // lock_not_available
+      code === "57P01" || // admin_shutdown
+      code === "53300" || // too_many_connections
+      code.startsWith("08") // connection_exception family
+    ) {
+      return true;
+    }
+    const message = typeof record.message === "string" ? record.message : "";
+    if (
+      /ECONNRESET|ETIMEDOUT|connection (closed|terminated)|Connection terminated|write CONNECTION_CLOSED/i.test(
+        message,
+      )
+    ) {
+      return true;
+    }
+    current = record.cause;
+  }
+  return false;
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readLiquidityRow(
+  db: Database,
+  marketPda: string,
+  userId: string,
+): Promise<{ updatedAt: Date | null } | null> {
+  const rows = await db
+    .select()
+    .from(lpPositions)
+    .where(
+      and(
+        eq(lpPositions.marketPda, marketPda),
+        eq(lpPositions.userId, userId),
+      ),
+    )
+    .limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  return { updatedAt: row.updatedAt ?? null };
+}
+
+/**
+ * Phase 14 — durable LP contribution ledger write.
+ *
+ * Bumps `markets.pool_usdc_e6`, accumulates the caller's `lp_positions` row
+ * (one logical row per `(market, user)`), and marks every syndication of the
+ * market dirty so the broadcaster refreshes `Co-hosts: N` / pool depth.
+ *
+ * Reliability contract:
+ *  - the market row is locked `FOR UPDATE`, serializing concurrent deposits
+ *    (same-user or otherwise) so the accumulate is never lost;
+ *  - transient DB errors (serialization/lock/connection) are retried up to
+ *    `LEDGER_RETRY_ATTEMPTS` with short backoff; non-transient errors are not;
+ *  - a re-used marker makes an ambiguous commit idempotent per call, so an
+ *    attempt that committed-but-threw is never double-counted on retry;
+ *  - after an ambiguous/all-failed run the row is re-read to verify persistence
+ *    rather than silently assuming failure.
+ */
+export async function persistLiquidityContribution(
+  params: PersistLiquidityContributionParams,
+): Promise<PersistLiquidityContributionResult> {
+  const marker = nextLedgerMarker();
+  let attempts = 0;
+  let lastError: unknown;
+  for (attempts = 1; attempts <= LEDGER_RETRY_ATTEMPTS; attempts += 1) {
+    try {
+      await params.db.transaction(async (tx) => {
+        const marketRows = await tx
+          .select()
+          .from(markets)
+          .where(eq(markets.marketPda, params.marketPda))
+          .limit(1)
+          .for("update");
+        const existingRows = await tx
+          .select()
+          .from(lpPositions)
+          .where(
+            and(
+              eq(lpPositions.marketPda, params.marketPda),
+              eq(lpPositions.userId, params.userId),
+            ),
+          )
+          .limit(1)
+          .for("update");
+        const position = existingRows[0];
+
+        // Already applied by an earlier attempt of THIS call: do not add again.
+        if (
+          position?.updatedAt &&
+          position.updatedAt.getTime() === marker.getTime()
+        ) {
+          return;
+        }
+
+        if (position) {
+          await tx
+            .update(lpPositions)
+            .set({
+              lpSharesRaw:
+                params.sharesRaw > 0n
+                  ? params.sharesRaw
+                  : position.lpSharesRaw,
+              usdcContributedE6:
+                position.usdcContributedE6 + params.amountUsdcE6,
+              withdrawn: false,
+              updatedAt: marker,
+            })
+            .where(eq(lpPositions.id, position.id));
+        } else {
+          await tx.insert(lpPositions).values({
+            marketPda: params.marketPda,
+            userId: params.userId,
+            sourceChatId: params.sourceChatId ?? null,
+            lpSharesRaw: params.sharesRaw,
+            usdcContributedE6: params.amountUsdcE6,
+            withdrawn: false,
+            updatedAt: marker,
+          });
+        }
+
+        const marketRow = marketRows[0];
+        if (marketRow) {
+          await tx
+            .update(markets)
+            .set({
+              poolUsdcE6: marketRow.poolUsdcE6 + params.amountUsdcE6,
+              updatedAt: new Date(),
+            })
+            .where(eq(markets.marketPda, params.marketPda));
+        }
+
+        // Pool depth / Co-hosts changed: every syndicated card must refresh.
+        await tx
+          .update(groupSyndications)
+          .set({ isDirty: true, lastActivityAt: new Date() })
+          .where(eq(groupSyndications.marketPda, params.marketPda));
+      });
+      return { persisted: true, attempts };
+    } catch (error) {
+      lastError = error;
+      if (attempts < LEDGER_RETRY_ATTEMPTS && isTransientDbError(error)) {
+        await sleepMs(25 * attempts);
+        continue;
+      }
+      break;
+    }
+  }
+
+  // Ambiguous / exhausted: re-read to verify whether OUR write landed.
+  let persisted = false;
+  try {
+    const row = await readLiquidityRow(
+      params.db,
+      params.marketPda,
+      params.userId,
+    );
+    persisted =
+      row?.updatedAt != null &&
+      row.updatedAt.getTime() === marker.getTime();
+  } catch {
+    persisted = false;
+  }
+  return {
+    persisted,
+    attempts: Math.min(attempts, LEDGER_RETRY_ATTEMPTS),
+    error: persisted ? undefined : lastError,
+  };
+}
+
+/**
+ * Phase 14 — distinct active Co-Host count for a market.
+ *
+ * Counts DISTINCT `lp_positions.userId` with `withdrawn = false`, so repeated
+ * deposits by the same user count once and the creator seed counts. Correlated
+ * with the broadcaster's batched aggregate so cards stay consistent.
+ */
+export async function countActiveCohosts(
+  db: Database,
+  marketPda: string,
+): Promise<number> {
+  const rows = await db
+    .select({
+      count: sql<number>`count(distinct ${lpPositions.userId})::int`,
+    })
+    .from(lpPositions)
+    .where(
+      and(
+        eq(lpPositions.marketPda, marketPda),
+        eq(lpPositions.withdrawn, false),
+      ),
+    );
+  return Number(rows[0]?.count ?? 0);
 }
 
 /**
@@ -507,7 +770,9 @@ export async function executeDepositLiquidity(
     };
   }
 
-  const client = createPmammClient(params.connection);
+  const client = params.createClient
+    ? params.createClient(params.connection)
+    : createPmammClient(params.connection);
   const marketKey = new PublicKey(params.marketPda);
   const market = await client.fetchMarket(marketKey);
   if (!market) {
@@ -520,7 +785,8 @@ export async function executeDepositLiquidity(
     amount: params.amountUsdcE6,
   });
 
-  const guarded = await sendGuardedTransaction({
+  const sendGuarded = params.sendGuarded ?? sendGuardedTransaction;
+  const guarded = await sendGuarded({
     connection: params.connection,
     feePayer: params.relayer.publicKey,
     signers: [params.relayer, params.user.wallet],
@@ -552,64 +818,45 @@ export async function executeDepositLiquidity(
     // Shares are advisory; contribution accounting still proceeds.
   }
 
-  try {
-    await params.db.transaction(async (tx) => {
-      const marketRows = await tx
-        .select()
-        .from(markets)
-        .where(eq(markets.marketPda, params.marketPda))
-        .limit(1);
-      const marketRow = marketRows[0];
-      if (marketRow) {
-        await tx
-          .update(markets)
-          .set({
-            poolUsdcE6: marketRow.poolUsdcE6 + params.amountUsdcE6,
-            updatedAt: new Date(),
-          })
-          .where(eq(markets.marketPda, params.marketPda));
-      }
+  const ledger = await persistLiquidityContribution({
+    db: params.db,
+    marketPda: params.marketPda,
+    userId: params.user.userId,
+    amountUsdcE6: params.amountUsdcE6,
+    sharesRaw,
+    sourceChatId: params.sourceChatId ?? null,
+  });
 
-      const existing = await tx
-        .select()
-        .from(lpPositions)
-        .where(
-          and(
-            eq(lpPositions.marketPda, params.marketPda),
-            eq(lpPositions.userId, params.user.userId),
-          ),
-        )
-        .limit(1);
-      const position = existing[0];
-      if (position) {
-        await tx
-          .update(lpPositions)
-          .set({
-            lpSharesRaw:
-              sharesRaw > 0n ? sharesRaw : position.lpSharesRaw,
-            usdcContributedE6:
-              position.usdcContributedE6 + params.amountUsdcE6,
-            withdrawn: false,
-            updatedAt: new Date(),
-          })
-          .where(eq(lpPositions.id, position.id));
-      } else {
-        await tx.insert(lpPositions).values({
-          marketPda: params.marketPda,
-          userId: params.user.userId,
-          sourceChatId: params.sourceChatId ?? null,
-          lpSharesRaw: sharesRaw,
-          usdcContributedE6: params.amountUsdcE6,
-          withdrawn: false,
-        });
-      }
-    });
-  } catch {
-    // The on-chain deposit already succeeded; ledger reconciliation is
-    // best-effort here so we never report a false failure.
+  if (!ledger.persisted) {
+    // Loud, structured, secret-free: an on-chain contributor would otherwise be
+    // invisible to `Co-hosts: N`, auto-settlement, and `/portfolio` LP.
+    const meta = {
+      marketPda: params.marketPda,
+      userId: params.user.userId,
+      amountUsdcE6: params.amountUsdcE6.toString(),
+      signature: guarded.signature,
+    };
+    const message =
+      "LIQUIDITY_LEDGER_WRITE_FAILED: on-chain deposit succeeded but lp_positions was not persisted";
+    try {
+      if (params.logger?.error) params.logger.error(message, meta);
+      else console.error(`[wagenn] ${message} ${JSON.stringify(meta)}`);
+    } catch {
+      // Logging must never throw out of the settlement path.
+    }
+    return {
+      executed: true,
+      signature: guarded.signature,
+      ledgerPersisted: false,
+      reason: "LEDGER_WRITE_FAILED",
+    };
   }
 
-  return { executed: true, signature: guarded.signature };
+  return {
+    executed: true,
+    signature: guarded.signature,
+    ledgerPersisted: true,
+  };
 }
 
 /**
@@ -669,6 +916,77 @@ export async function markLpPositionWithdrawn(
   });
 }
 
+/**
+ * Phase 13 — mark ALL of a user's non-withdrawn LP positions on a market as
+ * withdrawn in a single transaction, decrementing `markets.pool_usdc_e6` by the
+ * summed `usdc_contributed_e6` (clamped at zero).
+ *
+ * This backs post-resolution `claimLpResiduals → claimWinnings` settlement.
+ * `markLpPositionWithdrawn` (single-row variant) is intentionally unchanged.
+ */
+export async function markLpPositionsWithdrawnForUser(
+  db: Database,
+  params: { marketPda: string; userId: string },
+): Promise<{ withdrawn: boolean; poolUsdcE6: bigint }> {
+  return db.transaction(async (tx) => {
+    const positions = await tx
+      .select()
+      .from(lpPositions)
+      .where(
+        and(
+          eq(lpPositions.marketPda, params.marketPda),
+          eq(lpPositions.userId, params.userId),
+          eq(lpPositions.withdrawn, false),
+        ),
+      );
+
+    if (positions.length === 0) {
+      const marketRows = await tx
+        .select()
+        .from(markets)
+        .where(eq(markets.marketPda, params.marketPda))
+        .limit(1);
+      return {
+        withdrawn: false,
+        poolUsdcE6: marketRows[0]?.poolUsdcE6 ?? 0n,
+      };
+    }
+
+    let contributed = 0n;
+    for (const position of positions) {
+      contributed += position.usdcContributedE6;
+      await tx
+        .update(lpPositions)
+        .set({ withdrawn: true, updatedAt: new Date() })
+        .where(eq(lpPositions.id, position.id));
+    }
+
+    const marketRows = await tx
+      .select()
+      .from(markets)
+      .where(eq(markets.marketPda, params.marketPda))
+      .limit(1);
+    const marketRow = marketRows[0];
+    let nextPool = 0n;
+    if (marketRow) {
+      nextPool = marketRow.poolUsdcE6 - contributed;
+      if (nextPool < 0n) nextPool = 0n;
+      await tx
+        .update(markets)
+        .set({ poolUsdcE6: nextPool, updatedAt: new Date() })
+        .where(eq(markets.marketPda, params.marketPda));
+    }
+    return { withdrawn: true, poolUsdcE6: nextPool };
+  });
+}
+
+/**
+ * PRE-RESOLUTION ONLY. `withdrawLiquidity` burns I80F48 shares and returns
+ * YES+NO tokens; it is rejected once a market is resolved
+ * (`MarketAlreadyResolved`). Resolved markets MUST settle via
+ * `claimLpResiduals → claimWinnings` (see `withdrawUserMarketLiquidity` in
+ * `autoClaim.ts`). Do not use this builder for post-resolution settlement.
+ */
 export function buildWithdrawLiquidityInstruction(
   client: PmAmmClient,
   params: { signer: PublicKey; market: PublicKey; sharesToBurn: bigint },

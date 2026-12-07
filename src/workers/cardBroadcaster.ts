@@ -365,6 +365,8 @@ export interface BroadcastTarget {
   readonly creatorName?: string | null;
   readonly cohostName?: string | null;
   readonly isCohosted?: boolean;
+  /** Phase 14 — distinct active `lp_positions` users (`Co-hosts: N`). */
+  readonly cohostCount?: number;
   readonly statusChanged?: boolean;
   readonly manualRefresh?: boolean;
 }
@@ -763,6 +765,7 @@ export function createPostgresSyndicationRepository(
       const marketIds = [...new Set(rows.map((row) => row.marketPda))];
       const chatCounts = new Map<string, number>();
       const activeLpDepth = new Map<string, bigint>();
+      const cohostCounts = new Map<string, number>();
       const hasLpPositions = new Set<string>();
       if (marketIds.length > 0) {
         const countRows = await db
@@ -783,6 +786,8 @@ export function createPostgresSyndicationRepository(
             marketPda: lpPositions.marketPda,
             count: sql<number>`count(*)::int`,
             active: sql<string>`coalesce(sum(${lpPositions.usdcContributedE6}) filter (where ${lpPositions.withdrawn} = false), 0)::text`,
+            // Phase 14: distinct active contributors (repeat deposits count once).
+            cohostCount: sql<number>`count(distinct ${lpPositions.userId}) filter (where ${lpPositions.withdrawn} = false)::int`,
           })
           .from(lpPositions)
           .where(inArray(lpPositions.marketPda, marketIds))
@@ -790,6 +795,7 @@ export function createPostgresSyndicationRepository(
         for (const lpRow of lpRows) {
           hasLpPositions.add(lpRow.marketPda);
           activeLpDepth.set(lpRow.marketPda, BigInt(lpRow.active ?? "0"));
+          cohostCounts.set(lpRow.marketPda, Number(lpRow.cohostCount ?? 0));
         }
       }
 
@@ -828,6 +834,7 @@ export function createPostgresSyndicationRepository(
           }),
           cohostName: resolveUsernameHandle(row.cohostName ?? null),
           isCohosted: row.isCohosted === true,
+          cohostCount: cohostCounts.get(row.marketPda) ?? 0,
           devSafetyCaps: options.devSafetyCaps ?? true,
           resolver:
             row.marketType === "PRICE_PYTH"
