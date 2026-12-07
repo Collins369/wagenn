@@ -212,6 +212,19 @@ export interface ResolveSocialMarketParams {
   readonly idempotencyKey?: string;
   readonly client?: PmAmmClient;
   readonly dryRunOnly?: boolean;
+  /**
+   * Phase 9: fired (fire-and-forget) after a *real* successful resolve so the
+   * caller can kick off automatic winner payout without delaying the reply.
+   */
+  readonly onResolved?: (event: {
+    marketPda: string;
+    shortCode: string;
+    winningSide: "YES" | "NO";
+  }) => void | Promise<void>;
+  /** Test seam: replace the on-chain authority resolve (defaults to real). */
+  readonly resolveAuthority?: (
+    params: Parameters<typeof resolveMarketWithAuthority>[0],
+  ) => Promise<AuthorityTransactionResult>;
 }
 
 /** Mark the market RESOLVED and dirty every syndication for a terminal flush. */
@@ -355,7 +368,9 @@ export async function resolveSocialMarket(
 
   let result: AuthorityTransactionResult;
   try {
-    result = await resolveMarketWithAuthority({
+    const resolveAuthority =
+      params.resolveAuthority ?? resolveMarketWithAuthority;
+    result = await resolveAuthority({
       connection: params.connection,
       config: params.config,
       marketPda: market.marketPda,
@@ -389,6 +404,19 @@ export async function resolveSocialMarket(
     params.winningSide,
     resolutionProofUrl,
   );
+
+  // Phase 9: fire-and-forget auto-payout trigger; never delays or breaks the
+  // `/resolve` reply, and never lets a hook error escape.
+  if (params.onResolved) {
+    const event = {
+      marketPda: market.marketPda,
+      shortCode: market.shortCode,
+      winningSide: params.winningSide,
+    };
+    void Promise.resolve()
+      .then(() => params.onResolved!(event))
+      .catch(() => undefined);
+  }
 
   return {
     ok: true,

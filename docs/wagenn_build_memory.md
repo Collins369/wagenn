@@ -584,3 +584,45 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PARTIAL`** — implementation/local gates/live read-only smoke PASS; Kalshi buys externally blocked; live mutation canary not run ($0 guardrail).
 - **Smallest next action:** if later authorized, run a single $5 USDC Polymarket canary with `JUP_PREDICT_ENABLED=true`, `LIVE_TRADING_ENABLED=true`, and `DEV_SAFETY_CAPS=false` through the real bot path, verify buy→order status→sell/claim, then restore flags. Kalshi buys remain provider-blocked. No push/deploy/mainnet spend performed.
+
+---
+
+## [2026-12-07] Phase 9 — Automatic PREDICT Winner Payout & DM Portfolio Claim (`PASS` bounded — offline/static; live mainnet claim not executed)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Auto-claim winning custodial DM users immediately after PREDICT pm-AMM resolution (`PRICE_PYTH` via `pythResolver` or `SOCIAL` via `/resolve`), reclaim outcome ATA rent without waiting for user action, and add a DM-only fail-safe `[ 🏆 Claim ]` action in Telegram/Discord `/portfolio`.
+- **Baseline:** HEAD `ab0bf64` (`commit untracked files`), clean working tree. Correction to the Phase 8 memory: Phase 8 is committed at `7a4bfb4`; Phase 7 at `e1e6f99`. Phase 9 changes are uncommitted.
+- **Constraints honored:** no changes to `src/db/schema.ts`, `package.json`, `bun.lock`, `src/core/jupPredict.ts`, `.env`, or Railway; `src/workers/pythResolver.ts` changed only by the allowed `+14/−0` fire-and-forget reconcile-branch hook; no mainnet broadcast; no bot start; no push; `LIVE_TRADING_ENABLED` respected; AES-256-GCM decrypt + `finally` scrubbing preserved.
+
+### 2. Decisions & Implementation
+- New `src/core/autoClaim.ts`: `claimUserMarketWinnings` + `autoClaimResolvedMarket`; per-`(marketPda,userId)` in-flight promise coalescing; live gate before decrypt/sign/send; on-chain winning ATA balance check before any tx; `claimWinnings` atomic close of both outcome ATAs (no separate `CloseAccount`); guarded relayer claim; atomic proof append; best-effort DM notify.
+- Pyth: normal path uses the existing `onMarketResolved` hook, wired in `src/index.ts`; the already-resolved reconcile branch gets one guarded fire-and-forget call; resolver loop timing/re-entrancy unchanged.
+- SOCIAL: optional injected `onResolved` hook fired after a real successful resolution, fire-and-forget; no `autoClaim` import in `authorityOps`.
+- DM UI: Telegram/Discord DM-only claim action using existing `c:<shortCode>:USDC` callback (15 bytes ≤64); identity server-derived from `ctx.from.id`/`interaction.user.id`; group/non-DM exposes no button.
+- Exact messages: `No winnings to claim for <code> — either your payout was already auto-credited to your wallet or you hold no winning shares.`; `🏆 Claimed $X.XX USDC from <code>` + Solscan; auto DM `🏆 Auto-paid $X.XX USDC from <code> — already in your wallet` + Solscan.
+- Tests: `tests/phase9.autoClaim.test.ts`, `phase9.hooks.test.ts`, `phase9.claimBots.test.ts`; `tests/jupPredict.bots.test.ts` audit adapted to require `removed=0`, added≤20, and the Phase 9/onMarketResolved marker (legitimate; not weakened).
+
+### 3. Actual Files Changed
+- **New:** `src/core/autoClaim.ts` (657 lines), `tests/phase9.autoClaim.test.ts` (602), `tests/phase9.hooks.test.ts` (287), `tests/phase9.claimBots.test.ts` (604), phase 9 reports.
+- **Modified:** `src/bots/authorityOps.ts` +29/−1; `src/bots/discord.ts` +114/−0; `src/bots/telegram.ts` +92/−27; `src/index.ts` +50/−0; `src/workers/pythResolver.ts` +14/−0 (hook only); `tests/jupPredict.bots.test.ts` +48/−2 (audit adaptation). Total 6 files, +347/−30.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **808 pass / 0 fail / 4720 expect() / 28 files / 2.64s**.
+- Focused Phase 9 → **24 pass / 0 fail / 112 expect() / 3 files**.
+- Baseline hashes unchanged: `jupPredict.ts`, `schema.ts`, `package.json`, `bun.lock`; `pmamm.ts`/`cardBroadcaster.ts` empty diff; `pythResolver.ts` `f6ae630e…` changed only by `+14/−0` hook.
+- Race/idempotency: simultaneous auto+manual → 1 `sendGuarded`, 1 decrypt, both `CLAIMED`; 0 balance/closed ATA → 0 send/0 decrypt; `LIVE_TRADING_ENABLED=false` → 0 send/decrypt/fetch; failure isolation and manual retry pass.
+- DM-only ownership, 15-byte callback, exact messages, Solscan receipt verified in tests; Phase 7/8 regressions green.
+- No mainnet/bot/Railway/push; Stage C gate `PASS` bounded to static/offline evidence.
+
+### 5. Findings & Dispositions
+- **Live mainnet claim/ATA-close/Solscan:** **BLOCKED (authorization)** — no live transaction executed under `$0`; offline/static only.
+- **Proof-append SQL against real Postgres:** **NOT VERIFIED (Medium residual)** — typechecked and pure-helper/injected-seam semantics tested; atomic `position(sig)=0` guard not exercised against a real DB. Funds safe (failure caught), but integration test recommended before release.
+- **Discord DM notifier:** **NOT EXERCISED offline (Low)** — injected/best-effort; fake `users.fetch` not used.
+- **`ALREADY_CLAIMED` reason / sub-cent display truncation / 1:1 payout-unit assumption:** **LOW/informational** — copy covers already-credited; payout uses raw balance.
+- **In-memory lock:** process-local; restart safety relies on on-chain closed ATAs + mandatory simulation; pure-losing users' ATAs remain open (matches CLI), winners' ATAs close.
+- **`jupPredict.bots` audit adaptation:** **ACCEPTED** — still forbids removed lines, caps additions, requires hook marker; manual diff placement verified.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static evidence).** The implementation and local gates are green; live mainnet claim/ATA-close/Solscan remains `BLOCKED` on explicit authorization.
+- **Smallest next action:** add a Postgres-backed integration test for `defaultAppendProofUrl` (duplicate + multi-signature compounding) and optionally a fake Discord DM sender test; before release, run a single authorized live claim canary with explicit spend authorization, monitoring, and rollback notes. No push/deploy/mainnet/bot action performed.

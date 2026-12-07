@@ -868,7 +868,6 @@ describe("static audits", () => {
         "package.json",
         "bun.lock",
         "src/core/pmamm.ts",
-        "src/workers/pythResolver.ts",
         "src/workers/cardBroadcaster.ts",
       ],
       { stdout: "pipe", stderr: "pipe" },
@@ -889,11 +888,58 @@ describe("static audits", () => {
         "--",
         "src/core/pythFeeds.ts",
         "src/core/pythCreateSpec.ts",
-        "src/workers/pythResolver.ts",
       ],
       { stdout: "pipe", stderr: "pipe" },
     );
     expect(proc.exitCode).toBe(0);
     expect(proc.stdout.toString().trim()).toBe("");
+  });
+
+  // Phase 9 authorizes ONE guarded, fire-and-forget auto-payout hook in
+  // `pythResolver.ts`. Keep the original byte-equality protection for every
+  // other prohibited file, and replace the now-obsolete "pythResolver is
+  // untouched" assertion with a stronger one: the resolver diff must be a
+  // pure addition, small, and confined to that hook (never a deletion/edit of
+  // the normal path or loop).
+  test("pythResolver diff is the additive Phase 9 hook only", () => {
+    const numstat = Bun.spawnSync(
+      [
+        "git",
+        "-C",
+        ROOT,
+        "diff",
+        "--numstat",
+        "HEAD",
+        "--",
+        "src/workers/pythResolver.ts",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(numstat.exitCode).toBe(0);
+    const [addedRaw, removedRaw] = numstat.stdout
+      .toString()
+      .trim()
+      .split(/\s+/);
+    const added = Number(addedRaw);
+    const removed = Number(removedRaw);
+    expect(added).toBeGreaterThan(0);
+    expect(added).toBeLessThanOrEqual(20);
+    expect(removed).toBe(0); // pure addition, no existing lines changed/removed
+
+    const diff = Bun.spawnSync(
+      [
+        "git",
+        "-C",
+        ROOT,
+        "diff",
+        "HEAD",
+        "--",
+        "src/workers/pythResolver.ts",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const text = diff.stdout.toString();
+    expect(text).toContain("Phase 9");
+    expect(text).toContain("onMarketResolved");
   });
 });

@@ -60,6 +60,11 @@ import {
 import type { PmAmmClient } from "@pm-amm/sdk";
 import type { Connection } from "@solana/web3.js";
 import {
+  claimResultMessage,
+  type ClaimWinningsFn,
+  type ClaimWinningsResult,
+} from "../core/autoClaim";
+import {
   exportUserSecretKeyBase58,
   getUserByPlatformIdentity,
   provisionWallet as defaultProvisionWallet,
@@ -159,6 +164,8 @@ export interface DiscordWagerRequest {
 interface DiscordInteractionLike {
   readonly user: { readonly id: string; readonly username?: string };
   readonly channelId?: string | null;
+  /** `null` in a DM; a guild id in a server channel. */
+  readonly guildId?: string | null;
   readonly channel?: {
     readonly id: string;
     readonly type?: number;
@@ -281,6 +288,11 @@ export interface DiscordBotDeps {
    * Present only when `JUP_PREDICT_ENABLED=true`.
    */
   readonly prediction?: JupPredictBotPort;
+  /**
+   * Phase 9: shared DM claim service. The user is derived from
+   * `interaction.user.id`; no user id travels in the (≤100-char) callback data.
+   */
+  readonly claimWinnings?: ClaimWinningsFn;
 }
 
 export interface DiscordHandlers {
@@ -811,6 +823,14 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     }
   }
 
+  /** DM-only guard: Discord DM (type 1) / group DM (type 3). */
+  function isDirectMessage(interaction: DiscordInteractionLike): boolean {
+    const type = interaction.channel?.type;
+    if (type === 1 || type === 3) return true;
+    if (type == null) return interaction.guildId == null;
+    return false;
+  }
+
   // ---- user/market lookups ------------------------------------------------
 
   async function loadUser(userId: string) {
@@ -932,6 +952,54 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     return { balances, solUsdE6, openPositions, closedPositions };
   }
 
+  /**
+   * Phase 9: DM-only claim buttons for the caller's RESOLVED pm-AMM markets.
+   * Callback grammar `c:<code>:USDC` (15 bytes ≪ 100-char Discord limit); the
+   * user identity is re-derived server-side on tap.
+   */
+  async function loadClaimRows(user: { id: string } | null): Promise<CardButton[][]> {
+    if (!user) return [];
+    try {
+      const tradeRows = await deps.db
+        .select({ marketPda: trades.marketPda })
+        .from(trades)
+        .where(eq(trades.userId, user.id))
+        .orderBy(desc(trades.createdAt))
+        .limit(50);
+      const pdas = [...new Set(tradeRows.map((row) => row.marketPda))];
+      if (pdas.length === 0) return [];
+      const marketRows = await deps.db
+        .select({
+          marketPda: markets.marketPda,
+          shortCode: markets.shortCode,
+          status: markets.status,
+          winningSide: markets.winningSide,
+        })
+        .from(markets)
+        .where(inArray(markets.marketPda, pdas));
+      const seen = new Set<string>();
+      const rows: CardButton[][] = [];
+      for (const market of marketRows) {
+        if (market.status !== "RESOLVED" || market.winningSide == null) continue;
+        if (seen.has(market.shortCode)) continue;
+        seen.add(market.shortCode);
+        rows.push([
+          {
+            text: `🏆 Claim ${market.shortCode}`,
+            callbackData: encodeCallbackData({
+              type: "claim",
+              shortCode: market.shortCode,
+              asset: "USDC",
+            }),
+          },
+        ]);
+      }
+      return rows;
+    } catch {
+      return [];
+    }
+  }
+
   // ---- /wallet ------------------------------------------------------------
 
   async function handleWallet(interaction: DiscordInteractionLike): Promise<void> {
@@ -1012,6 +1080,14 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         logger?.warn?.("discord: prediction portfolio unavailable", {
           code: predictErrorCode(error),
         });
+      }
+    }
+
+    // Phase 9: DM-only fail-safe claim buttons for resolved markets.
+    if (isDirectMessage(interaction) && deps.claimWinnings) {
+      const claimRows = await loadClaimRows(user);
+      if (claimRows.length > 0) {
+        components.push(...toDiscordComponents(claimRows));
       }
     }
 
@@ -3235,6 +3311,44 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         await replyEphemeral(
           interaction,
           formatPortfolioText(input, { markup: "markdown" }),
+        );
+        return;
+      }
+      case "claim": {
+        await deferEphemeral(interaction);
+        // DM-only; identity is server-derived from the interaction.
+        if (!isDirectMessage(interaction)) {
+          await replyEphemeral(
+            interaction,
+            "Open /portfolio in a DM to claim winnings.",
+          );
+          return;
+        }
+        if (!deps.claimWinnings) {
+          await replyEphemeral(interaction, "Claims are unavailable in this build.");
+          return;
+        }
+        const user = await loadUser(interaction.user.id);
+        if (!user?.id) {
+          await replyEphemeral(
+            interaction,
+            "Open /wallet to create a wallet first.",
+          );
+          return;
+        }
+        let result: ClaimWinningsResult;
+        try {
+          result = await deps.claimWinnings({
+            userId: user.id,
+            shortCode: payload.shortCode,
+            source: "manual",
+          });
+        } catch {
+          result = { status: "RPC_ERROR" };
+        }
+        await replyEphemeral(
+          interaction,
+          claimResultMessage(payload.shortCode, result),
         );
         return;
       }

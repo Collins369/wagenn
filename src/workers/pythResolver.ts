@@ -445,6 +445,20 @@ export class PythResolver {
     if (onChainSide) {
       const proofUrl = buildResolutionProofUrl(feedId, Number(market.expiryTs));
       await this.reconcile(market.marketPda, onChainSide, proofUrl);
+      // Phase 9: cover crash/reconcile cases (no signature available) with a
+      // guarded, fire-and-forget auto-payout trigger. Never awaited, never
+      // allowed to break the resolver loop.
+      if (this.deps.onMarketResolved) {
+        const event: MarketResolvedEvent = {
+          marketPda: market.marketPda,
+          shortCode: market.shortCode,
+          winningSide: onChainSide,
+          signature: null,
+        };
+        void Promise.resolve()
+          .then(() => this.deps.onMarketResolved!(event))
+          .catch(() => undefined);
+      }
       this.deps.logger?.info?.("pythResolver: reconciled already-resolved market", {
         marketPda: market.marketPda,
         winningSide: onChainSide,

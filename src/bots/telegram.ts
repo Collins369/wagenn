@@ -65,6 +65,11 @@ import {
   type PoolState,
 } from "../core/poolCache";
 import {
+  claimResultMessage,
+  type ClaimWinningsFn,
+  type ClaimWinningsResult,
+} from "../core/autoClaim";
+import {
   decodeCallbackData,
   encodeCallbackData,
   formatPortfolioText,
@@ -253,6 +258,11 @@ export interface TelegramBotDeps {
    * Present only when `JUP_PREDICT_ENABLED=true`.
    */
   readonly prediction?: JupPredictBotPort;
+  /**
+   * Phase 9: shared DM claim service. Server derives the user from
+   * `ctx.from.id`; the callback never carries a user id.
+   */
+  readonly claimWinnings?: ClaimWinningsFn;
 }
 
 export interface TelegramBotHandle {
@@ -2959,11 +2969,49 @@ export function createTelegramBot(
         await showAlert(ctx, "Automated exits & claims are coming soon.");
         return;
       case "claim":
-        await showAlert(ctx, "Automated exits & claims are coming soon.");
+        await handleClaimCallback(ctx, decoded);
         return;
       case "wallet":
         await handleWalletAction(ctx, decoded.action);
         return;
+    }
+  }
+
+  async function handleClaimCallback(
+    ctx: Context,
+    payload: Extract<CallbackPayload, { type: "claim" }>,
+  ): Promise<void> {
+    // DM-only + server-derived identity: never trust callback payload for user.
+    if (ctx.chat?.type !== "private" || !ctx.from) {
+      await showAlert(ctx, "Open /portfolio in a private chat to claim winnings.");
+      return;
+    }
+    if (!deps.claimWinnings) {
+      await showAlert(ctx, "Claims are unavailable in this build.");
+      return;
+    }
+    const user = await loadUser(BigInt(ctx.from.id));
+    if (!user?.id) {
+      await showAlert(ctx, "Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+    let result: ClaimWinningsResult;
+    try {
+      result = await deps.claimWinnings({
+        userId: user.id,
+        shortCode: payload.shortCode,
+        source: "manual",
+      });
+    } catch {
+      result = { status: "RPC_ERROR" };
+    }
+    try {
+      await ctx.api.sendMessage(
+        ctx.from.id,
+        claimResultMessage(payload.shortCode, result),
+      );
+    } catch {
+      // DM delivery is best-effort; never crash the bot on a send failure.
     }
   }
 
@@ -3073,6 +3121,7 @@ export function createTelegramBot(
                   marketPda: markets.marketPda,
                   shortCode: markets.shortCode,
                   status: markets.status,
+                  winningSide: markets.winningSide,
                 })
                 .from(markets)
                 .where(inArray(markets.marketPda, pdas))
@@ -3111,32 +3160,48 @@ export function createTelegramBot(
           }
           if (!seen.has(market.shortCode)) {
             seen.add(market.shortCode);
-            buttons.push([
-              {
-                text: `💸 Cash Out ${market.shortCode}`,
-                callbackData: encodeCallbackData({
-                  type: "position",
-                  shortCode: market.shortCode,
-                  action: "CASHOUT",
-                }),
-              },
-              {
-                text: `🏆 Claim USDC ${market.shortCode}`,
-                callbackData: encodeCallbackData({
-                  type: "claim",
-                  shortCode: market.shortCode,
-                  asset: "USDC",
-                }),
-              },
-              {
-                text: `🏆 Claim SOL ${market.shortCode}`,
-                callbackData: encodeCallbackData({
-                  type: "claim",
-                  shortCode: market.shortCode,
-                  asset: "SOL",
-                }),
-              },
-            ]);
+            if (market.status === "RESOLVED" && market.winningSide != null) {
+              // Phase 9: resolved pm-AMM market → one clean DM claim action.
+              buttons.push([
+                {
+                  text: `🏆 Claim ${market.shortCode}`,
+                  callbackData: encodeCallbackData({
+                    type: "claim",
+                    shortCode: market.shortCode,
+                    asset: "USDC",
+                  }),
+                },
+              ]);
+            } else {
+              // Unresolved market → preserve the existing CASHOUT / Claim USDC /
+              // Claim SOL affordances unchanged.
+              buttons.push([
+                {
+                  text: `💸 Cash Out ${market.shortCode}`,
+                  callbackData: encodeCallbackData({
+                    type: "position",
+                    shortCode: market.shortCode,
+                    action: "CASHOUT",
+                  }),
+                },
+                {
+                  text: `🏆 Claim USDC ${market.shortCode}`,
+                  callbackData: encodeCallbackData({
+                    type: "claim",
+                    shortCode: market.shortCode,
+                    asset: "USDC",
+                  }),
+                },
+                {
+                  text: `🏆 Claim SOL ${market.shortCode}`,
+                  callbackData: encodeCallbackData({
+                    type: "claim",
+                    shortCode: market.shortCode,
+                    asset: "SOL",
+                  }),
+                },
+              ]);
+            }
           }
         }
 

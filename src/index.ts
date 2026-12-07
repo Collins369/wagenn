@@ -36,6 +36,11 @@ import {
 import { fetchJupiterBuild } from "./core/jupiter";
 import { createJupPredictService } from "./core/jupPredict";
 import {
+  autoClaimResolvedMarket,
+  claimUserMarketWinnings,
+  type AutoClaimDeps,
+} from "./core/autoClaim";
+import {
   getPoolCacheStatus,
   ingestMarketAccount,
 } from "./core/poolCache";
@@ -69,6 +74,7 @@ import {
 } from "./workers/cardBroadcaster";
 import {
   createTelegramBot,
+  type TelegramBotHandle,
   type TelegramWagerRequest,
 } from "./bots/telegram";
 import {
@@ -590,6 +596,37 @@ export async function start(): Promise<StartedServer> {
   // The adapter is created right after the bot; the refresh closure uses it so
   // `telegram.ts` never calls `editMessageText` itself.
   let cardEditAdapter: CardEditAdapter | undefined;
+
+  // Phase 9: shared auto-payout service, constructed once. Bot/DM handles are
+  // assigned below (before any interaction can arrive); the notifier resolves
+  // them lazily so the existing wiring order stays intact.
+  let telegramHandle: TelegramBotHandle | null = null;
+  let discordHandle: DiscordBotHandle | null = null;
+  const autoClaimDeps: AutoClaimDeps = {
+    db,
+    config,
+    connection,
+    client,
+    logger: consoleLogger,
+    notify: async ({ platform, platformUserId, text }) => {
+      try {
+        if (platform === "TELEGRAM" && telegramHandle) {
+          await telegramHandle.bot.api.sendMessage(platformUserId, text);
+        } else if (platform === "DISCORD" && discordHandle) {
+          const user = await discordHandle.client.users.fetch(platformUserId);
+          await user.send(text);
+        }
+      } catch {
+        // Best-effort DM; never fail a completed claim on delivery.
+      }
+    },
+  };
+  const triggerAutoClaim = (marketPda: string): void => {
+    // Fire-and-forget: never awaited inside resolver / SOCIAL reply paths.
+    void autoClaimResolvedMarket(autoClaimDeps, { marketPda }).catch(() => {
+      // autoClaimResolvedMarket never throws, but stay defensive.
+    });
+  };
   // One shared link-code store across BOTH bots.
   const linkCodes = new LinkCodeStore();
   // One injected Prediction service shared by both bots (no key material is
@@ -616,6 +653,8 @@ export async function start(): Promise<StartedServer> {
         connection,
         pmammClient: client,
         prediction,
+        claimWinnings: (request) =>
+          claimUserMarketWinnings(autoClaimDeps, request),
         refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
           if (!cardEditAdapter) throw new Error("card adapter not ready");
           await cardEditAdapter.editCard(
@@ -657,6 +696,7 @@ export async function start(): Promise<StartedServer> {
             shortCode: request.shortCode,
             winningSide: request.winningSide,
             client,
+            onResolved: (event) => triggerAutoClaim(event.marketPda),
           });
           if (result.ok && result.resolutionProofUrl) {
             resolutionProofCache.set(result.marketPda, result.resolutionProofUrl);
@@ -821,6 +861,8 @@ export async function start(): Promise<StartedServer> {
       })
     : null;
 
+  telegramHandle = telegram;
+
   if (telegram) {
     cardEditAdapter = createTelegramCardAdapter(
       telegram.bot.api as unknown as TelegramCardApi,
@@ -872,6 +914,7 @@ export async function start(): Promise<StartedServer> {
             shortCode: request.shortCode,
             winningSide: request.winningSide,
             client,
+            onResolved: (event) => triggerAutoClaim(event.marketPda),
           });
           if (result.ok && result.resolutionProofUrl) {
             resolutionProofCache.set(result.marketPda, result.resolutionProofUrl);
@@ -1050,8 +1093,12 @@ export async function start(): Promise<StartedServer> {
         },
         liveTradingEnabled: config.liveTradingEnabled,
         prediction,
+        claimWinnings: (request) =>
+          claimUserMarketWinnings(autoClaimDeps, request),
       })
     : null;
+
+  discordHandle = discord;
 
   // 3c) Pyth auto-resolver (fails closed unless explicitly enabled).
   const pythResolver = new PythResolver({
@@ -1071,6 +1118,9 @@ export async function start(): Promise<StartedServer> {
           event.signature ? ` (${event.signature.slice(0, 8)}…)` : " (simulated)"
         }`,
       );
+      // Phase 9: background winner payout. This handler returns void so the
+      // resolver's awaited hook stays non-blocking.
+      triggerAutoClaim(event.marketPda);
     },
   });
 
