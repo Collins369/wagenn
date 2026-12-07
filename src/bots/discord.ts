@@ -45,6 +45,8 @@ import {
 import type { Database } from "../db";
 import { groupSyndications, lpPositions, markets, trades, users } from "../db/schema";
 import { getQuickBetPresets } from "../core/canonical";
+import { checkPredictSolBalance } from "../core/predictSolPreflight";
+import { logSafeError, logSafeWarn } from "../core/safeError";
 import {
   computeSolPresets,
   convertAmountPure,
@@ -1669,6 +1671,20 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       );
       return;
     }
+    const solPreflight = await checkPredictSolBalance({
+      connection: deps.connection,
+      walletPubkey: user.walletPubkey,
+    });
+    if (!solPreflight.ok) {
+      logSafeWarn(
+        logger,
+        "discord: predict buy sol preflight rejected",
+        solPreflight.reason,
+        { userId: user.id },
+      );
+      await sendPredictReceipt(interaction, solPreflight.message);
+      return;
+    }
 
     try {
       const market = await deps.prediction.getMarket(marketId);
@@ -1741,6 +1757,20 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         interaction,
         "Create or import a wallet with /wallet first.",
       );
+      return;
+    }
+    const solPreflight = await checkPredictSolBalance({
+      connection: deps.connection,
+      walletPubkey: user.walletPubkey,
+    });
+    if (!solPreflight.ok) {
+      logSafeWarn(
+        logger,
+        "discord: predict position sol preflight rejected",
+        solPreflight.reason,
+        { userId: user.id, kind },
+      );
+      await replyEphemeral(interaction, solPreflight.message);
       return;
     }
     try {
@@ -2002,6 +2032,9 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         );
         return;
       }
+      logSafeError(logger, "discord: create market failed", error, {
+        chatId: interaction.channelId ?? interaction.channel?.id,
+      });
       await replyEphemeral(interaction, "Market creation is unavailable right now.");
     }
   }
@@ -2536,7 +2569,11 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
             amountUsdcE6,
             idempotencyKey: `discord:cohost:${interaction.user.id}:${now()}`,
           });
-        } catch {
+        } catch (error) {
+          logSafeError(logger, "discord: cohost deposit failed", error, {
+            userId: user.id,
+            marketPda: market.marketPda,
+          });
           deposit = { executed: false, reason: "deposit failed" };
         }
         if (deposit.executed && deposit.signature) {
@@ -2775,6 +2812,9 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         );
         return;
       }
+      logSafeError(logger, "discord: resolve failed", error, {
+        shortCode: code,
+      });
       await replyEphemeral(interaction, "Resolution failed. Please try again.");
       return;
     }
@@ -3354,7 +3394,8 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     try {
       const balances = await deps.loadWalletBalances(user.walletPubkey);
       return balances.usdcE6;
-    } catch {
+    } catch (error) {
+      logSafeWarn(logger, "discord: cohost balance read failed", error);
       return null;
     }
   }
@@ -3560,7 +3601,11 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         amountUsdcE6,
         idempotencyKey: `cohost:${interaction.user.id}:${now()}`,
       });
-    } catch {
+    } catch (error) {
+      logSafeError(logger, "discord: join cohost deposit failed", error, {
+        userId: user.id,
+        marketPda: market.marketPda,
+      });
       result = { executed: false, reason: "deposit failed" };
     }
     if (!result.executed || !result.signature) {

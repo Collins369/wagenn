@@ -5,6 +5,7 @@
  * transformer, fake Discord interactions. No network, no real signing.
  */
 import { describe, expect, test } from "bun:test";
+import type { Connection } from "@solana/web3.js";
 
 import { loadConfig } from "../src/config";
 import {
@@ -18,6 +19,10 @@ import {
 } from "../src/bots/discord";
 import { buildPredictionWiring } from "../src/bots/predictionWiring";
 import { users } from "../src/db/schema";
+import {
+  PREDICT_MIN_SOL_MESSAGE,
+  PREDICT_SOL_READ_FAILED_MESSAGE,
+} from "../src/core/predictSolPreflight";
 import type {
   JupPredictBotPort,
   JupPredictClaimBuild,
@@ -212,7 +217,7 @@ const USER_ROW = {
   id: "user-1",
   tgId: 700n,
   discordId: null,
-  walletPubkey: "WalletPubkey11111111111111111111111111111111",
+  walletPubkey: "11111111111111111111111111111111",
   username: "alice",
   encSecretKeyB64: "x",
   encIvB64: "y",
@@ -295,6 +300,8 @@ interface MakeTelegramOptions {
   on: boolean;
   prediction?: JupPredictBotPort;
   db?: unknown;
+  /** Phase 15: live Solana connection (enables the /predict SOL preflight). */
+  connection?: Connection;
   /** Reject setMyCommands when it carries `is_ephemeral` (old Bot API). */
   failEphemeralCommands?: boolean;
   /** Reject ephemeral sendMessage attempts (too-old/unsupported). */
@@ -327,6 +334,7 @@ function makeTelegram(options: MakeTelegramOptions): TelegramHarness {
     logger,
     db: (options.db ?? fakeDb()) as TelegramBotDeps["db"],
     ...(options.prediction ? { prediction: options.prediction } : {}),
+    ...(options.connection ? { connection: options.connection } : {}),
   };
   const created = createTelegramBot(config, deps);
   const bot = created.bot as unknown as TelegramHarness["bot"];
@@ -458,6 +466,38 @@ function buttonWithText(
   needle: string,
 ): { text: string; callback_data: string } | undefined {
   return callbackButtons(call).find((button) => button.text.includes(needle));
+}
+
+/** Phase 15: a minimal `Connection` whose only used method is `getBalance`. */
+function fakeSolConnection(
+  behavior: number | (() => Promise<number>),
+): Connection {
+  return {
+    getBalance: async () =>
+      typeof behavior === "function" ? behavior() : behavior,
+  } as unknown as Connection;
+}
+
+function alertTexts(harness: TelegramHarness): string[] {
+  return harness.calls
+    .filter((call) => call.method === "answerCallbackQuery")
+    .map((call) => String(call.payload.text ?? ""));
+}
+
+/** Drive Telegram `/predict` to the buy confirmation and return its callback id. */
+async function telegramToConfirm(harness: TelegramHarness): Promise<string> {
+  await harness.bot.init();
+  await harness.bot.handleUpdate(privateMessageUpdate("/predict"));
+  await harness.bot.handleUpdate(
+    callbackUpdate(callbackButtons(lastSend(harness))[0]!.callback_data),
+  );
+  await harness.bot.handleUpdate(
+    callbackUpdate(callbackButtons(lastSend(harness))[0]!.callback_data),
+  );
+  await harness.bot.handleUpdate(
+    callbackUpdate(buttonWithText(lastSend(harness), "YES $5")!.callback_data),
+  );
+  return buttonWithText(lastSend(harness), "Confirm")!.callback_data;
 }
 
 // ---------------------------------------------------------------------------
@@ -942,6 +982,104 @@ describe("Telegram /portfolio prediction block", () => {
     expect(calls.claim).toBe(1);
     expect(calls.submit).toBe(1);
   });
+
+  // --- Phase 15: user-paid SOL preflight --------------------------------
+
+  test("0-SOL buy is blocked with the exact gas message and 0 Jupiter mutations", async () => {
+    const { service, calls } = makePrediction();
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    const confirm = await telegramToConfirm(harness);
+    const marketsBeforeConfirm = calls.markets;
+    await harness.bot.handleUpdate(callbackUpdate(confirm));
+
+    expect(calls.markets).toBe(marketsBeforeConfirm);
+    expect(calls.prepare).toBe(0);
+    expect(calls.submit).toBe(0);
+    expect(alertTexts(harness)).toContain(PREDICT_MIN_SOL_MESSAGE);
+  });
+
+  test("0-SOL claim is blocked with the exact gas message and 0 Jupiter mutations", async () => {
+    const { service, calls } = makePrediction({
+      positions: [position({ claimable: true, claimed: false })],
+    });
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+    const claim = callbackButtons(lastSend(harness)).find((b) =>
+      b.text.includes("Claim"),
+    )!;
+    await harness.bot.handleUpdate(callbackUpdate(claim.callback_data));
+
+    expect(calls.claim).toBe(0);
+    expect(calls.close).toBe(0);
+    expect(calls.submit).toBe(0);
+    expect(alertTexts(harness)).toContain(PREDICT_MIN_SOL_MESSAGE);
+  });
+
+  test("0-SOL sell is blocked with the exact gas message and 0 build/submit", async () => {
+    const { service, calls } = makePrediction({
+      positions: [position({ claimable: true, claimed: false })],
+    });
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+    const sell = callbackButtons(lastSend(harness)).find((b) =>
+      b.text.includes("Sell"),
+    )!;
+    await harness.bot.handleUpdate(callbackUpdate(sell.callback_data));
+
+    expect(calls.close).toBe(0);
+    expect(calls.claim).toBe(0);
+    expect(calls.submit).toBe(0);
+    expect(alertTexts(harness)).toContain(PREDICT_MIN_SOL_MESSAGE);
+  });
+
+  test("funded wallet proceeds through the buy (preflight does not block)", async () => {
+    const { service, calls } = makePrediction();
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(5_000_000),
+    });
+    const confirm = await telegramToConfirm(harness);
+    await harness.bot.handleUpdate(callbackUpdate(confirm));
+
+    expect(calls.prepare).toBe(1);
+    expect(calls.submit).toBe(1);
+    expect(alertTexts(harness)).not.toContain(PREDICT_MIN_SOL_MESSAGE);
+    expect(String(lastSend(harness)?.payload.text ?? "")).toContain(
+      "Prediction order submitted",
+    );
+  });
+
+  test("balance-read error fails closed with a retry message", async () => {
+    const { service, calls } = makePrediction();
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(async () => {
+        throw new Error("rpc down");
+      }),
+    });
+    const confirm = await telegramToConfirm(harness);
+    await harness.bot.handleUpdate(callbackUpdate(confirm));
+
+    expect(calls.prepare).toBe(0);
+    expect(calls.submit).toBe(0);
+    expect(alertTexts(harness)).toContain(PREDICT_SOL_READ_FAILED_MESSAGE);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1070,6 +1208,7 @@ function extractCustomIds(components: unknown[] | undefined): string[] {
 function makeDiscord(options: {
   on: boolean;
   prediction?: JupPredictBotPort;
+  connection?: Connection;
 }): { handlers: ReturnType<typeof createDiscordBot>["handlers"] } {
   const deps: DiscordBotDeps = {
     config: options.on ? configOn() : configOff(),
@@ -1078,6 +1217,7 @@ function makeDiscord(options: {
     now: () => 1_900_000_000_000,
     autoLogin: false,
     ...(options.prediction ? { prediction: options.prediction } : {}),
+    ...(options.connection ? { connection: options.connection } : {}),
   };
   return { handlers: createDiscordBot(deps).handlers };
 }
@@ -1087,11 +1227,69 @@ function lastDiscordText(interaction: FakeInteraction): string {
   return String(call?.content ?? "");
 }
 
+/** Phase 15: includes ephemeral follow-ups (predict receipts use followUp). */
+function lastDiscordAnyText(interaction: FakeInteraction): string {
+  const call = [
+    ...interaction.editReplyCalls,
+    ...interaction.replyCalls,
+    ...interaction.followUpCalls,
+  ].at(-1);
+  return String(call?.content ?? "");
+}
+
 function lastDiscordComponents(
   interaction: FakeInteraction,
 ): unknown[] | undefined {
   const call = [...interaction.editReplyCalls, ...interaction.replyCalls].at(-1);
   return call?.components as unknown[] | undefined;
+}
+
+/** Phase 15: find a Discord button custom id by its visible label. */
+function discordButtonIdByLabel(
+  rows: unknown[] | undefined,
+  needle: string,
+): string | undefined {
+  for (const row of rows ?? []) {
+    const components =
+      (row as { components?: unknown[] }).components ?? [];
+    for (const component of components) {
+      const data = (component as {
+        data?: { label?: unknown; custom_id?: unknown };
+      }).data;
+      if (
+        typeof data?.label === "string" &&
+        data.label.includes(needle) &&
+        typeof data.custom_id === "string"
+      ) {
+        return data.custom_id;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Phase 15: drive Discord `/predict` to the buy confirmation id. */
+async function discordToConfirm(
+  handlers: ReturnType<typeof createDiscordBot>["handlers"],
+): Promise<string> {
+  const start = makeInteraction({
+    commandName: "predict",
+    options: makeOptions(),
+  });
+  await handlers.handleCommand(start as never);
+  const event = makeInteraction({
+    customId: extractCustomIds(lastDiscordComponents(start))[0]!,
+  });
+  await handlers.handleButton(event as never);
+  const market = makeInteraction({
+    customId: extractCustomIds(lastDiscordComponents(event))[0]!,
+  });
+  await handlers.handleButton(market as never);
+  const ticket = makeInteraction({
+    customId: extractCustomIds(lastDiscordComponents(market))[0]!,
+  });
+  await handlers.handleButton(ticket as never);
+  return extractCustomIds(lastDiscordComponents(ticket))[0]!;
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,6 +1368,67 @@ describe("Discord slash command set", () => {
     expect(calls.submit).toBe(1);
   });
 
+  // --- Phase 15: user-paid SOL preflight --------------------------------
+
+  test("0-SOL Discord buy is blocked with the exact gas message and 0 mutations", async () => {
+    const { service, calls } = makePrediction();
+    const { handlers } = makeDiscord({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    const confirmId = await discordToConfirm(handlers);
+    const marketsBeforeConfirm = calls.markets;
+    const confirm = makeInteraction({ customId: confirmId });
+    await handlers.handleButton(confirm as never);
+
+    expect(calls.markets).toBe(marketsBeforeConfirm);
+    expect(calls.prepare).toBe(0);
+    expect(calls.submit).toBe(0);
+    expect(lastDiscordAnyText(confirm)).toContain(PREDICT_MIN_SOL_MESSAGE);
+  });
+
+  test("funded Discord buy proceeds and a balance-read error fails closed", async () => {
+    const funded = makePrediction();
+    const fundedHandlers = makeDiscord({
+      on: true,
+      prediction: funded.service,
+      connection: fakeSolConnection(5_000_000),
+    });
+    const fundedConfirm = makeInteraction({
+      customId: await discordToConfirm(fundedHandlers.handlers),
+    });
+    await fundedHandlers.handlers.handleButton(fundedConfirm as never);
+    expect(funded.calls.prepare).toBe(1);
+    expect(funded.calls.submit).toBe(1);
+    const fundedReceipt = [
+      ...fundedConfirm.followUpCalls,
+      ...fundedConfirm.replyCalls,
+      ...fundedConfirm.editReplyCalls,
+    ].at(-1);
+    expect(String(fundedReceipt?.content ?? "")).toContain(
+      "Prediction order submitted",
+    );
+
+    const failing = makePrediction();
+    const failingHandlers = makeDiscord({
+      on: true,
+      prediction: failing.service,
+      connection: fakeSolConnection(async () => {
+        throw new Error("rpc down");
+      }),
+    });
+    const failingConfirm = makeInteraction({
+      customId: await discordToConfirm(failingHandlers.handlers),
+    });
+    await failingHandlers.handlers.handleButton(failingConfirm as never);
+    expect(failing.calls.prepare).toBe(0);
+    expect(failing.calls.submit).toBe(0);
+    expect(lastDiscordAnyText(failingConfirm)).toContain(
+      PREDICT_SOL_READ_FAILED_MESSAGE,
+    );
+  });
+
   test("cancel deletes the reply and never executes", async () => {
     const { service, calls } = makePrediction();
     const { handlers } = makeDiscord({ on: true, prediction: service });
@@ -1202,6 +1461,58 @@ describe("Discord /portfolio prediction block", () => {
     const failInteraction = makeInteraction({ commandName: "portfolio" });
     await failing.handlers.handleCommand(failInteraction as never);
     expect(lastDiscordText(failInteraction)).toBe(baselineText);
+  });
+
+  test("0-SOL Discord claim is blocked with the exact gas message and 0 mutations", async () => {
+    const { service, calls } = makePrediction({
+      positions: [position({ claimable: true, claimed: false })],
+    });
+    const { handlers } = makeDiscord({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    const portfolio = makeInteraction({ commandName: "portfolio" });
+    await handlers.handleCommand(portfolio as never);
+
+    const claimId = discordButtonIdByLabel(
+      lastDiscordComponents(portfolio),
+      "Claim",
+    );
+    expect(claimId).toBeTruthy();
+    const claim = makeInteraction({ customId: claimId! });
+    await handlers.handleButton(claim as never);
+
+    expect(calls.claim).toBe(0);
+    expect(calls.close).toBe(0);
+    expect(calls.submit).toBe(0);
+    expect(lastDiscordText(claim)).toContain(PREDICT_MIN_SOL_MESSAGE);
+  });
+
+  test("0-SOL Discord sell is blocked with the exact gas message and 0 build/submit", async () => {
+    const { service, calls } = makePrediction({
+      positions: [position({ claimable: true, claimed: false })],
+    });
+    const { handlers } = makeDiscord({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    const portfolio = makeInteraction({ commandName: "portfolio" });
+    await handlers.handleCommand(portfolio as never);
+
+    const sellId = discordButtonIdByLabel(
+      lastDiscordComponents(portfolio),
+      "Sell",
+    );
+    expect(sellId).toBeTruthy();
+    const sell = makeInteraction({ customId: sellId! });
+    await handlers.handleButton(sell as never);
+
+    expect(calls.close).toBe(0);
+    expect(calls.claim).toBe(0);
+    expect(calls.submit).toBe(0);
+    expect(lastDiscordText(sell)).toContain(PREDICT_MIN_SOL_MESSAGE);
   });
 });
 
@@ -1262,6 +1573,13 @@ describe("static audits", () => {
   // "diff vs HEAD" gate (they are uncommitted authorized edits), while their
   // exact bytes stay enforced by the hash test above. The five prohibited
   // files remain in BOTH the hash guard and the diff gate.
+  //
+  // Phase 15 re-pins the two files the approved Phase 15 plan authorizes
+  // changing: `src/core/pmamm.ts` (valid deposit tx: 1.4M CU, priority fee,
+  // ATA create, conditional LpPosition rent funding, guarded ledger/error
+  // handling) and `src/core/autoClaim.ts` (imports the shared
+  // `safeErrorMessage`). Their hashes are updated above; both remain in
+  // `UNCOMMITTED_AUTHORIZED`, so the five prohibited files stay double-gated.
   const PROTECTED_FILE_HASHES: Record<string, string> = {
     "src/db/schema.ts":
       "908ff7a497e98a77a837405dd1ae8388ab2328e937940306b146a9738fe5c11b",
@@ -1270,13 +1588,13 @@ describe("static audits", () => {
     "bun.lock":
       "349552a1969942778d2f3d9a3025dd1537a79c6d626d22dfe68ee462953e8e52",
     "src/core/pmamm.ts":
-      "c35f17f73a96f581e1edf3abfa5f06f91f7889f3330efd4380a207abdacc8b7d",
+      "53f1b9ba4cbc1c85a84ac6ce83094401a483e84753fa4f3faafe961b53ef9e9a",
     "src/workers/cardBroadcaster.ts":
       "04c1bdb330ac9daba306354f3cd143d61aec8e6949d9ad91cf18b3a5dab1a1f8",
     "src/workers/pythResolver.ts":
       "f6ae630e08c7dd77808d4065cc1ae673647d06075dfa8da4bb331e060b9c24a3",
     "src/core/autoClaim.ts":
-      "c6e7e4b7f54f2dcc85f8da58dabc6bbb779fc33bdde8c04df01828eb014880d8",
+      "ff70b54dee24b065158324170ee6eaf30a84647648b29d887b3f0f9c15be80c9",
     "src/core/canonical.ts":
       "b348f8b4de85840e130497119056ebf9a0c5c6170b38e04bd724b248ad804cf0",
     "src/core/jupPredict.ts":

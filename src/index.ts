@@ -35,6 +35,7 @@ import {
 } from "./core/pmamm";
 import { fetchJupiterBuild } from "./core/jupiter";
 import { createJupPredictService } from "./core/jupPredict";
+import { logSafeError } from "./core/safeError";
 import {
   autoClaimResolvedMarket,
   claimUserMarketWinnings,
@@ -263,6 +264,7 @@ function createTelegramAuthorityOps(params: {
         idempotencyKey,
         seedLiquidity: params.seedLiquidity,
         readUsdcBalance: params.readUsdcBalance,
+        logger: consoleLogger,
       });
     },
   };
@@ -492,8 +494,17 @@ function createLiquidityDepositor(params: {
         .where(eq(users.id, request.userId))
         .limit(1);
       user = rows[0] ?? null;
-    } catch {
-      user = null;
+    } catch (error) {
+      // Distinguish a lookup FAILURE from a genuinely unlinked wallet; the old
+      // silent catch reported both as "No wallet linked".
+      logSafeError(consoleLogger, "cohost: wallet lookup failed", error, {
+        userId: request.userId,
+      });
+      return {
+        executed: false,
+        signature: null,
+        reason: "Wallet lookup failed",
+      };
     }
     if (!user) {
       return {
@@ -505,7 +516,10 @@ function createLiquidityDepositor(params: {
     let relayer;
     try {
       relayer = loadRelayerKeypair(params.config);
-    } catch {
+    } catch (error) {
+      logSafeError(consoleLogger, "cohost: relayer key load failed", error, {
+        userId: request.userId,
+      });
       return {
         executed: false,
         signature: null,
@@ -538,6 +552,18 @@ function createLiquidityDepositor(params: {
             logger: consoleLogger,
           }),
       );
+    } catch (error) {
+      // Covers custody/KEK failures in `withUserWalletKeypair` and any escaped
+      // deposit exception; the deposit itself already redacts its own errors.
+      logSafeError(consoleLogger, "cohost: deposit execution failed", error, {
+        userId: request.userId,
+        marketPda: request.marketPda,
+      });
+      return {
+        executed: false,
+        signature: null,
+        reason: "DEPOSIT_EXECUTION_FAILED",
+      };
     } finally {
       relayer.secretKey.fill(0);
     }

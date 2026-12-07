@@ -48,6 +48,8 @@ import {
   type PythFeedClient,
 } from "../core/pythFeeds";
 import { getUserByPlatformIdentity } from "../wallet/manager";
+import { logSafeError, safeErrorMessage } from "../core/safeError";
+import type { SafeLogger } from "../core/safeError";
 import {
   loadAuthorityKeypair,
   sendAuthorityTransaction,
@@ -540,6 +542,8 @@ export interface CreatePythMarketFromSpecParams {
   readonly seedLiquidity?: SeedLiquidityExecutor;
   /** Phase 13: read the creator's live USDC ATA balance (null ⇒ treated as 0). */
   readonly readUsdcBalance?: (owner: string) => Promise<bigint | null>;
+  /** Phase 15: optional structured logger for seed/syndication failures. */
+  readonly logger?: SafeLogger;
 }
 
 /** Upsert the target group/chat syndication for a market (race-safe). */
@@ -550,6 +554,7 @@ async function upsertPythSyndication(params: {
   chatId: string;
   chatTitle?: string | null;
   joinTier: "ORIGIN" | "MIRROR";
+  logger?: SafeLogger;
 }): Promise<void> {
   const chatTitle = params.chatTitle ?? null;
   try {
@@ -575,9 +580,14 @@ async function upsertPythSyndication(params: {
           isDirty: true,
         },
       });
-  } catch {
+  } catch (error) {
     // Syndication upsert is best-effort: a transient DB error must not turn an
-    // already-created market into a reported failure.
+    // already-created market into a reported failure — but it must be visible.
+    logSafeError(params.logger, "authorityOps: syndication upsert failed", error, {
+      marketPda: params.marketPda,
+      platform: params.platform,
+      chatId: params.chatId,
+    });
   }
 }
 
@@ -691,6 +701,7 @@ async function runPoolSeed(params: {
   userId: string;
   chatId: string;
   amountUsdcE6: bigint;
+  logger?: SafeLogger;
 }): Promise<PoolSeedOutcome> {
   let result: SeedLiquidityExecutionResult;
   try {
@@ -703,8 +714,12 @@ async function runPoolSeed(params: {
       idempotencyKey: `seed:${params.marketPda}`,
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : "seed failed";
-    return { executed: false, reason: message.slice(0, 220) };
+    logSafeError(params.logger, "authorityOps: pool seed failed", error, {
+      marketPda: params.marketPda,
+      userId: params.userId,
+    });
+    // Redacted, bounded reason: never leak the raw RPC/DB error text.
+    return { executed: false, reason: safeErrorMessage(error) };
   }
 
   if (!result.executed || !result.signature) {
@@ -827,6 +842,7 @@ export async function createPythMarketFromSpec(
         chatId: params.chatId,
         chatTitle: params.chatTitle,
         joinTier: "MIRROR",
+        logger: params.logger,
       });
       return {
         ok: true,
@@ -974,6 +990,7 @@ export async function createPythMarketFromSpec(
     chatId: params.chatId,
     chatTitle: params.chatTitle,
     joinTier: wasExisting ? "MIRROR" : "ORIGIN",
+    logger: params.logger,
   });
 
   // 7) Phase 13 create-then-seed: only after a real create + persistence. A seed
@@ -991,6 +1008,7 @@ export async function createPythMarketFromSpec(
         userId: seedPreflight.creatorUserId,
         chatId: params.chatId,
         amountUsdcE6: spec.poolUsdcE6,
+        logger: params.logger,
       });
     }
   }
@@ -1251,6 +1269,7 @@ export async function createSocialMarketFromSpec(
     chatId: params.chatId,
     chatTitle: params.chatTitle,
     joinTier,
+    logger: params.logger,
   });
 
   // 8) Phase 13 create-then-seed (SOCIAL is never deduped, so always fresh).
@@ -1268,6 +1287,7 @@ export async function createSocialMarketFromSpec(
         userId: seedUserId,
         chatId: params.chatId,
         amountUsdcE6: spec.poolUsdcE6,
+        logger: params.logger,
       });
     }
   }

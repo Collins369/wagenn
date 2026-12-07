@@ -441,6 +441,11 @@ function executeParams(db: unknown, logger?: { error: (m: string, meta?: unknown
       blockhash: "11111111111111111111111111111111",
       lastValidBlockHeight: 1,
     }),
+    // Phase 15 on-chain preflight seams (no live connection in this fake).
+    getAccountInfo: async () => null,
+    getBalanceLamports: async () => 5_000_000,
+    getRentLamports: async () => 1_386_840n,
+    getPriorityFee: async () => 25_000,
     ...(logger ? { logger } : {}),
   };
 }
@@ -475,6 +480,7 @@ describe("executeDepositLiquidity — ledger outcome", () => {
     expect(Object.keys(meta).sort()).toEqual([
       "amountUsdcE6",
       "marketPda",
+      "reason",
       "signature",
       "userId",
     ]);

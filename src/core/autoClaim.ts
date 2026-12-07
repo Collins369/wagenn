@@ -53,6 +53,7 @@ import {
   buildClaimWinningsInstruction,
   markLpPositionsWithdrawnForUser,
 } from "./pmamm";
+import { safeErrorMessage } from "./safeError";
 
 // ---------------------------------------------------------------------------
 // Public constants / pure helpers (proof formatting is asserted by tests)
@@ -578,16 +579,6 @@ function resolveSeams(deps: AutoClaimDeps) {
       deps.listLpParticipants ??
       ((marketPda: string) => defaultListLpParticipants(deps.db, marketPda)),
   };
-}
-
-/** Redact long/untrusted error text before it can reach logs or a DM. */
-function safeErrorMessage(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  return raw
-    .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, "[redacted-db]")
-    .replace(/\b(?:https?|wss?):\/\/[^\s"']+/gi, "[redacted-url]")
-    .replace(/\b[1-9A-HJ-NP-Za-km-z]{43,90}\b/g, "[redacted-b58]")
-    .slice(0, 200);
 }
 
 // ---------------------------------------------------------------------------

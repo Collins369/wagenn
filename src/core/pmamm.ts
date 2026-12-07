@@ -12,12 +12,14 @@
 import {
   CU,
   PmAmmClient,
+  deriveLpPosition,
   randomU48,
   type MarketAccount,
   type Side,
   type SwapDirection,
 } from "@pm-amm/sdk";
 import {
+  createAssociatedTokenAccountIdempotentInstruction,
   createAssociatedTokenAccountInstruction,
   createTransferInstruction,
   getAssociatedTokenAddressSync,
@@ -26,6 +28,7 @@ import {
   Connection,
   Keypair,
   PublicKey,
+  SystemProgram,
   TransactionInstruction,
 } from "@solana/web3.js";
 import { and, eq, like, sql } from "drizzle-orm";
@@ -75,6 +78,7 @@ import {
   type PoolState,
   type QuoteResult,
 } from "./poolCache";
+import { logSafeError, logSafeWarn } from "./safeError";
 
 /** 1.4M CU ceiling for the heavy pm-AMM mutative paths. */
 const SWAP_COMPUTE_UNITS = CU.HEAVY;
@@ -472,6 +476,18 @@ export interface ExecuteDepositLiquidityParams {
   readonly sendGuarded?: (
     params: GuardedTransactionParams,
   ) => Promise<GuardedTransactionResult>;
+  /** Test seam: account-existence read (defaults to `connection.getAccountInfo`). */
+  readonly getAccountInfo?: (pubkey: PublicKey) => Promise<unknown | null>;
+  /** Test seam: lamport balance read (defaults to `connection.getBalance`). */
+  readonly getBalanceLamports?: (pubkey: PublicKey) => Promise<number>;
+  /** Test seam: dynamic rent read (defaults to `getDynamicRentLamports`). */
+  readonly getRentLamports?: (size: number) => Promise<bigint>;
+  /** Test seam: priority-fee estimate (defaults to Helius). */
+  readonly getPriorityFee?: () => Promise<number>;
+  /** Test seam: LP-ledger write (defaults to `persistLiquidityContribution`). */
+  readonly persistLedger?: (
+    params: PersistLiquidityContributionParams,
+  ) => Promise<PersistLiquidityContributionResult>;
 }
 
 export interface DepositLiquidityExecutionResult {
@@ -735,9 +751,49 @@ export async function countActiveCohosts(
 }
 
 /**
+ * Phase 15 — hard ceiling on a single relayer→user LpPosition rent subsidy.
+ * The PDA is 145 B (~1.386M lamports) so a genuine shortfall always fits; a
+ * larger value means the read is wrong and the deposit must not proceed.
+ */
+export const MAX_RENT_SUBSIDY_LAMPORTS = 2_000_000n;
+
+/** Phase 15 — deposit compute ceiling (matches the SDK's `CU.HEAVY`). */
+export const DEPOSIT_COMPUTE_UNITS = 1_400_000;
+
+/** Phase 15 — priority-fee fallback when Helius is unreachable/absurd. */
+export const DEPOSIT_PRIORITY_FEE_FALLBACK_MICRO_LAMPORTS = 25_000;
+
+/**
+ * Classify a thrown deposit error into a stable, secret-free reason.
+ *
+ * A `BlockhashExpired`/expiry error is ambiguous: the signed transaction may
+ * have landed before expiry, so we must never tell the user "no funds moved".
+ */
+function classifyDepositFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    /BlockhashExpired|TransactionExpired|TransactionExpiredBlockheightExceeded|blockhash not found|has expired/i.test(
+      message,
+    )
+  ) {
+    return "DEPOSIT_UNCONFIRMED";
+  }
+  return "DEPOSIT_EXECUTION_FAILED";
+}
+
+/**
  * Execute a Tier 1 Co-Host `depositLiquidity`, guarded exactly like the swap
  * paths (simulation, whitelist, size, idempotency). Returns `executed: false`
  * with a reason while `LIVE_TRADING_ENABLED` is off — never a false success.
+ *
+ * Phase 15 — the transaction is now complete and self-sufficient:
+ *   `[SetComputeUnitLimit(1.4M), SetComputeUnitPrice(priority),
+ *     USDC ATA create?, relayer→user rent transfer?, depositLiquidity]`.
+ *
+ * The program declares `payer = signer` for the 145-byte `LpPosition` PDA, so a
+ * fresh 0-SOL custodial wallet cannot pay its own rent. When (and only when)
+ * the PDA is absent and the user is short, the relayer transfers the exact
+ * shortfall (capped at `MAX_RENT_SUBSIDY_LAMPORTS`) in the SAME atomic tx.
  */
 export async function executeDepositLiquidity(
   params: ExecuteDepositLiquidityParams,
@@ -774,28 +830,139 @@ export async function executeDepositLiquidity(
     ? params.createClient(params.connection)
     : createPmammClient(params.connection);
   const marketKey = new PublicKey(params.marketPda);
-  const market = await client.fetchMarket(marketKey);
-  if (!market) {
-    return { executed: false, signature: null, reason: "Market not found" };
+  const userKey = params.user.wallet.publicKey;
+  const programId = new PublicKey(PREDICT_PROGRAM_ID);
+  const usdcMint = new PublicKey(MAINNET_USDC_MINT);
+
+  const getAccountInfo =
+    params.getAccountInfo ??
+    ((pubkey: PublicKey) => params.connection.getAccountInfo(pubkey));
+  const getBalanceLamports =
+    params.getBalanceLamports ??
+    ((pubkey: PublicKey) => params.connection.getBalance(pubkey));
+  const getRentLamports =
+    params.getRentLamports ??
+    ((size: number) => getDynamicRentLamports(params.connection, size));
+
+  let instructions: TransactionInstruction[] = [];
+  const sendGuarded = params.sendGuarded ?? sendGuardedTransaction;
+  try {
+    const market = await client.fetchMarket(marketKey);
+    if (!market) {
+      return { executed: false, signature: null, reason: "Market not found" };
+    }
+
+    // Priority fee: never let a Helius hiccup create a fresh deposit failure.
+    let priorityFeeMicroLamports =
+      DEPOSIT_PRIORITY_FEE_FALLBACK_MICRO_LAMPORTS;
+    try {
+      const estimate = params.getPriorityFee
+        ? await params.getPriorityFee()
+        : await getPriorityFeeMicroLamports(
+            params.config.heliusRpcUrl,
+            [params.marketPda, userKey.toBase58()],
+            params.config,
+          );
+      if (Number.isFinite(estimate) && estimate > 0) {
+        priorityFeeMicroLamports = Math.floor(estimate);
+      } else {
+        throw new Error("priority fee estimate was not a positive finite value");
+      }
+    } catch (error) {
+      logSafeWarn(params.logger, "DEPOSIT_PRIORITY_FEE_FALLBACK", error, {
+        marketPda: params.marketPda,
+      });
+      priorityFeeMicroLamports = DEPOSIT_PRIORITY_FEE_FALLBACK_MICRO_LAMPORTS;
+    }
+
+    // Read the three on-chain facts the transaction depends on.
+    const lpPosition = deriveLpPosition(programId, marketKey, userKey);
+    const usdcAta = getAssociatedTokenAddressSync(usdcMint, userKey);
+    const [lpInfo, ataInfo, balanceLamports, rentLamports] = await Promise.all([
+      getAccountInfo(lpPosition),
+      getAccountInfo(usdcAta),
+      getBalanceLamports(userKey),
+      getRentLamports(ACCOUNT_SIZES.LP_POSITION),
+    ]);
+    const userLamports = BigInt(balanceLamports);
+
+    // Conditional, exact-shortfall rent funding for a first-time LP.
+    let rentTransfer: TransactionInstruction | null = null;
+    if (!lpInfo && userLamports < rentLamports) {
+      const shortfall = rentLamports - userLamports;
+      if (shortfall > MAX_RENT_SUBSIDY_LAMPORTS) {
+        return {
+          executed: false,
+          signature: null,
+          reason: "RENT_SUBSIDY_EXCEEDS_CAP",
+        };
+      }
+      rentTransfer = SystemProgram.transfer({
+        fromPubkey: params.relayer.publicKey,
+        toPubkey: userKey,
+        lamports: Number(shortfall),
+      });
+    }
+
+    // Idempotent USDC ATA create, paid by the relayer, only when missing.
+    const ataCreate =
+      ataInfo == null
+        ? createAssociatedTokenAccountIdempotentInstruction(
+            params.relayer.publicKey,
+            usdcAta,
+            userKey,
+            usdcMint,
+          )
+        : null;
+
+    const depositInstruction = await buildDepositLiquidityInstruction(client, {
+      signer: userKey,
+      market: marketKey,
+      amount: params.amountUsdcE6,
+    });
+
+    instructions = [
+      ...buildComputeBudgetInstructions(
+        DEPOSIT_COMPUTE_UNITS,
+        priorityFeeMicroLamports,
+      ),
+      ...(ataCreate ? [ataCreate] : []),
+      ...(rentTransfer ? [rentTransfer] : []),
+      depositInstruction,
+    ];
+  } catch (error) {
+    const reason = classifyDepositFailure(error);
+    logSafeError(params.logger, "DEPOSIT_EXECUTION_FAILED", error, {
+      marketPda: params.marketPda,
+      userId: params.user.userId,
+      amountUsdcE6: params.amountUsdcE6.toString(),
+      reason,
+    });
+    return { executed: false, signature: null, reason };
   }
 
-  const instruction = await buildDepositLiquidityInstruction(client, {
-    signer: params.user.wallet.publicKey,
-    market: marketKey,
-    amount: params.amountUsdcE6,
-  });
-
-  const sendGuarded = params.sendGuarded ?? sendGuardedTransaction;
-  const guarded = await sendGuarded({
-    connection: params.connection,
-    feePayer: params.relayer.publicKey,
-    signers: [params.relayer, params.user.wallet],
-    instructions: [instruction],
-    config: params.config,
-    userId: params.user.userId,
-    idempotencyKey: params.idempotencyKey,
-  });
-  if (!guarded.signature) {
+  let guarded: GuardedTransactionResult | null = null;
+  try {
+    guarded = await sendGuarded({
+      connection: params.connection,
+      feePayer: params.relayer.publicKey,
+      signers: [params.relayer, params.user.wallet],
+      instructions,
+      config: params.config,
+      userId: params.user.userId,
+      idempotencyKey: params.idempotencyKey,
+    });
+  } catch (error) {
+    const reason = classifyDepositFailure(error);
+    logSafeError(params.logger, "DEPOSIT_EXECUTION_FAILED", error, {
+      marketPda: params.marketPda,
+      userId: params.user.userId,
+      amountUsdcE6: params.amountUsdcE6.toString(),
+      reason,
+    });
+    return { executed: false, signature: null, reason };
+  }
+  if (!guarded || !guarded.signature) {
     return {
       executed: false,
       signature: null,
@@ -807,43 +974,48 @@ export async function executeDepositLiquidity(
   // pool depth. Record/update lp_positions and bump markets.pool_usdc_e6.
   let sharesRaw = 0n;
   try {
-    const lp = await client.fetchLpPosition(
-      marketKey,
-      params.user.wallet.publicKey,
-    );
+    const lp = await client.fetchLpPosition(marketKey, userKey);
     if (lp?.shares) {
       sharesRaw = i80f48SharesToScaledBigInt(BigInt(lp.shares.toString()));
     }
-  } catch {
-    // Shares are advisory; contribution accounting still proceeds.
+  } catch (error) {
+    logSafeWarn(params.logger, "DEPOSIT_LP_SHARES_READ_FAILED", error, {
+      marketPda: params.marketPda,
+      userId: params.user.userId,
+    });
   }
 
-  const ledger = await persistLiquidityContribution({
-    db: params.db,
-    marketPda: params.marketPda,
-    userId: params.user.userId,
-    amountUsdcE6: params.amountUsdcE6,
-    sharesRaw,
-    sourceChatId: params.sourceChatId ?? null,
-  });
+  const persistLedger = params.persistLedger ?? persistLiquidityContribution;
+  let ledger: PersistLiquidityContributionResult;
+  try {
+    ledger = await persistLedger({
+      db: params.db,
+      marketPda: params.marketPda,
+      userId: params.user.userId,
+      amountUsdcE6: params.amountUsdcE6,
+      sharesRaw,
+      sourceChatId: params.sourceChatId ?? null,
+    });
+  } catch (error) {
+    // The helper is designed not to throw; guard the on-chain success anyway.
+    ledger = { persisted: false, attempts: 0, error };
+  }
 
   if (!ledger.persisted) {
     // Loud, structured, secret-free: an on-chain contributor would otherwise be
     // invisible to `Co-hosts: N`, auto-settlement, and `/portfolio` LP.
-    const meta = {
-      marketPda: params.marketPda,
-      userId: params.user.userId,
-      amountUsdcE6: params.amountUsdcE6.toString(),
-      signature: guarded.signature,
-    };
-    const message =
-      "LIQUIDITY_LEDGER_WRITE_FAILED: on-chain deposit succeeded but lp_positions was not persisted";
-    try {
-      if (params.logger?.error) params.logger.error(message, meta);
-      else console.error(`[wagenn] ${message} ${JSON.stringify(meta)}`);
-    } catch {
-      // Logging must never throw out of the settlement path.
-    }
+    logSafeError(
+      params.logger,
+      "LIQUIDITY_LEDGER_WRITE_FAILED: on-chain deposit succeeded but lp_positions was not persisted",
+      ledger.error,
+      {
+        marketPda: params.marketPda,
+        userId: params.user.userId,
+        amountUsdcE6: params.amountUsdcE6.toString(),
+        signature: guarded.signature,
+      },
+    );
+    // A confirmed signature must never be reported as a failed deposit.
     return {
       executed: true,
       signature: guarded.signature,

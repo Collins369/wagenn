@@ -37,6 +37,8 @@ import {
 } from "../config";
 import type { Database } from "../db";
 import { getQuickBetPresets } from "../core/canonical";
+import { checkPredictSolBalance } from "../core/predictSolPreflight";
+import { logSafeError, logSafeWarn } from "../core/safeError";
 import {
   computeSolPresets,
   convertAmountPure,
@@ -2202,7 +2204,8 @@ export function createTelegramBot(
     try {
       const balances = await deps.loadWalletBalances(user.walletPubkey);
       return balances.usdcE6;
-    } catch {
+    } catch (error) {
+      logSafeWarn(logger, "telegram: cohost balance read failed", error);
       return null;
     }
   }
@@ -2453,7 +2456,11 @@ export function createTelegramBot(
         amountUsdcE6: params.amountUsdcE6,
         idempotencyKey: `cohost:${params.receiverUserId}:${Bun.randomUUIDv7()}`,
       });
-    } catch {
+    } catch (error) {
+      logSafeError(logger, "telegram: cohost deposit failed", error, {
+        userId: user.id,
+        marketPda: market.marketPda,
+      });
       result = { executed: false, reason: "deposit failed" };
     }
 
@@ -3373,6 +3380,17 @@ export function createTelegramBot(
       await showAlert(ctx, "Open /wallet in DM to create or import a wallet first.");
       return;
     }
+    const solPreflight = await checkPredictSolBalance({
+      connection: deps.connection,
+      walletPubkey: user.walletPubkey,
+    });
+    if (!solPreflight.ok) {
+      logSafeWarn(logger, "telegram: predict buy sol preflight rejected", solPreflight.reason, {
+        userId: user.id,
+      });
+      await showAlert(ctx, solPreflight.message);
+      return;
+    }
 
     try {
       const market = await deps.prediction.getMarket(marketId);
@@ -3431,6 +3449,20 @@ export function createTelegramBot(
     const user = await loadUser(BigInt(userId));
     if (!user?.walletPubkey) {
       await showAlert(ctx, "Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+    const solPreflight = await checkPredictSolBalance({
+      connection: deps.connection,
+      walletPubkey: user.walletPubkey,
+    });
+    if (!solPreflight.ok) {
+      logSafeWarn(
+        logger,
+        "telegram: predict position sol preflight rejected",
+        solPreflight.reason,
+        { userId: user.id, kind },
+      );
+      await showAlert(ctx, solPreflight.message);
       return;
     }
     try {
@@ -4440,6 +4472,9 @@ export function createTelegramBot(
         await ctx.reply("Market creation is currently disabled (operator-gated).");
         return;
       }
+      logSafeError(logger, "telegram: create market failed", error, {
+        chatId: ctx.chat?.id,
+      });
       await ctx.reply("Market creation is unavailable right now.");
     }
   }
@@ -5344,7 +5379,11 @@ export function createTelegramBot(
             amountUsdcE6,
             idempotencyKey: `cohost:${ctx.update.update_id}:${ctx.message?.message_id ?? ""}`,
           });
-        } catch {
+        } catch (error) {
+          logSafeError(logger, "telegram: join cohost deposit failed", error, {
+            userId: user.id,
+            marketPda: market.marketPda,
+          });
           deposit = { executed: false, reason: "deposit failed" };
         }
         if (deposit.executed && deposit.signature) {
@@ -5467,6 +5506,9 @@ export function createTelegramBot(
         );
         return;
       }
+      logSafeError(logger, "telegram: resolve failed", error, {
+        shortCode: code,
+      });
       await ctx.reply("Resolution failed. Please try again.");
       return;
     }

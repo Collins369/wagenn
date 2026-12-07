@@ -845,3 +845,43 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to offline/static/fake-seam evidence).** Stage C gate PASS; all executable/static gates green.
 - **Smallest next action:** after live authorization, verify a 3-co-host same-group market updates `Co-hosts: 3` and all 3 receive Phase 13 auto-settlement; optionally add a Postgres-backed ledger test. No push/deploy/mainnet/bot action performed.
+
+---
+
+## [2026-12-07] Phase 15 — Final Code-Freeze Surgical Fixes (`PASS` bounded — offline/static/fake seams; no live chain/bot)
+
+### 1. Objective, Scope & Baseline
+- **Objective (only the 3 audit-approved fixes):** (1) valid `executeDepositLiquidity` transaction (1.4M CU + priority fee, idempotent USDC ATA create, atomic conditional LpPosition rent funding); (2) remove silent critical-path swallowing with a shared secret-free logger; (3) clean SOL preflight on Jupiter `/predict` buy/sell/claim.
+- **Baseline:** HEAD `e0a5d2c`; only untracked `docs/reports/wagenn_reality_audit_e0a5d2c.md`; Phase 15 changes uncommitted.
+- **Constraints honored:** no schema/package/bun.lock/`src/workers/pythResolver.ts`/`src/core/jupPredict.ts`/Railway changes; no new commands/UX/features; no mainnet/bot/push.
+
+### 2. Root Findings & Implementation
+- **Deposit tx was under-constructed:** bare PREDICT instruction; no CU budget, no USDC ATA create, no LpPosition PDA rent. SDK high-level uses `CU.HEAVY=1.4M` + ATA create; program has `init_if_needed, payer=signer` for `LpPosition` (145 B), so the user—not the relayer fee payer—must fund ~1,386,840 lamports.
+- **Fix 1:** instruction order `[SetComputeUnitLimit(1_400_000), SetComputeUnitPrice(priority), idempotent USDC ATA create?, SystemProgram.transfer?, depositLiquidity]`; priority fee fallback 25,000 on RPC error/non-finite; ATA create only when missing (payer relayer); rent transfer only when LpPosition PDA absent AND user lamports < dynamic rent; exact shortfall capped 2,000,000; same atomic tx; fee payer relayer, signers [relayer,user]; 1,232 guard. Measured worst-case tx **746 B**. Try/catch logs redacted `DEPOSIT_EXECUTION_FAILED`; ambiguous `BlockhashExpired`/send errors use `DEPOSIT_UNCONFIRMED` (never “no funds moved”); ledger throw/`persisted:false` returns `executed:true` + signature + `ledgerPersisted:false` + redacted `ledger.error`; LP-share read failure logs.
+- **Fix 2:** new `src/core/safeError.ts` single redactor/no-throw log helpers; `autoClaim.ts` imports shared `safeErrorMessage`; all audited catches now log (Telegram/Discord Co-Host/join/resolve/create/balance, index lookup/relayer/deposit, pmamm fetch/build/send/ledger/LP-share, authorityOps seed/syndication). Redaction covers PEM/DB/HTTP/WS URLs, credentials/Bearer, long int arrays (including labeled), 64-hex, base64, base58, 200 cap.
+- **Fix 3:** new `src/core/predictSolPreflight.ts`; `PREDICT_MIN_SOL_LAMPORTS=5_000_000n`; exact message; Telegram/Discord buy/sell/claim checks SOL after wallet and before any Jupiter mutation; 0 SOL → alert + 0 mutation calls; read error fail-closed; no connection → skip (unit fakes); funded proceeds; `jupPredict.ts` untouched.
+
+### 3. Actual Files Changed
+- **Source:** `src/core/pmamm.ts`, `src/core/autoClaim.ts`, `src/core/safeError.ts` (new), `src/core/predictSolPreflight.ts` (new), `src/bots/telegram.ts`, `src/bots/discord.ts`, `src/index.ts`, `src/bots/authorityOps.ts`.
+- **Tests:** new `tests/phase15.depositTx.test.ts`, `tests/phase15.logging.test.ts`; updated `tests/phase14.cohostLedger.test.ts`, `tests/jupPredict.bots.test.ts`; guard re-pinned `pmamm.ts`/`autoClaim.ts` (9 entries; five prohibited files double-gated).
+- **Docs:** phase 15 reports; this memory entry.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **1027 pass / 0 fail / 5789 expect() / 45 files / 2.71s**.
+- Focused (logging + jupPredict bots + depositTx) → **59 pass / 0 fail / 273 expect() / 3 files**.
+- Deposit tx: **746 B ≤ 1,232**; CU/priority/ATA/rent/ledger conditions verified.
+- Logging: P15-C1 labeled-int-array leak **CLOSED** (zero key digits; `[redacted]`); P15-C2 0-SOL buy/sell/claim mutation-call assertions **CLOSED**.
+- Prohibited hashes unchanged: `schema.ts`, `package.json`, `bun.lock`, `pythResolver.ts`, `jupPredict.ts`; no `.env`/Railway/scripts/mainnet; no new deps.
+- No mainnet/bot/Railway/push; Stage C gate `PASS` bounded to offline/static/fake seams.
+
+### 5. Findings & Dispositions
+- **No blocking findings.**
+- **P15-C1:** **CLOSED** (redaction ordering + bracket handling + regression test).
+- **P15-C2:** **CLOSED** (0-SOL Telegram/Discord buy/sell/claim assertions; funded paths unchanged).
+- **Live tier:** **NOT VERIFIED (authorization)** — no on-chain simulate/deposit; next is an authorized `$0 simulateTransaction` with 0-SOL user + 1.4M CU, then a `$2` Co-Host canary.
+- **Residual:** funded-sell positive `close=1` assertion not separately added (Low, pre-existing); rent/ATA subsidy bounded per tx but not per day beyond velocity limits; post-broadcast confirmation ambiguity remains a pre-existing guarded-send property.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static/fake-seam evidence).** Stage C gate PASS; all executable/static gates green.
+- **Smallest next action:** authorized `$0` `simulateTransaction` for a fresh 0-SOL user on a seeded market with 1.4M CU; log `unitsConsumed`/error; then a single `$2` live Co-Host canary and resolution/auto-settlement canary. No push/deploy/mainnet/bot action performed.
