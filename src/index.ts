@@ -78,10 +78,11 @@ import {
   type TelegramWagerRequest,
 } from "./bots/telegram";
 import {
-  createPythMarketFromSpec,
+  createMarketFromSpec,
   OperatorDisabledError,
   resolveSocialMarket,
 } from "./bots/authorityOps";
+import { buildPredictionWiring } from "./bots/predictionWiring";
 import {
   createDiscordBot,
   createDiscordCardApiFromClient,
@@ -242,7 +243,7 @@ function createTelegramAuthorityOps(params: {
           ? request.idempotencyKey
           : `${params.platform.toLowerCase()}:create:${Bun.randomUUIDv7()}`;
 
-      return createPythMarketFromSpec({
+      return createMarketFromSpec({
         db: params.db,
         config: params.config,
         connection: params.connection,
@@ -644,6 +645,11 @@ export async function start(): Promise<StartedServer> {
       `[${SERVICE_NAME}] Jupiter Prediction enabled (user-paid SOL fees)`,
     );
   }
+  // ONE shared prediction service instance for BOTH bot factories (Phase 10).
+  const predictionWiring = buildPredictionWiring({
+    enabled: config.JUP_PREDICT_ENABLED,
+    prediction,
+  });
   const telegram = config.TG_BOT_TOKEN
     ? createTelegramBot(config, {
         db,
@@ -652,7 +658,7 @@ export async function start(): Promise<StartedServer> {
         linkCodes,
         connection,
         pmammClient: client,
-        prediction,
+        ...predictionWiring,
         claimWinnings: (request) =>
           claimUserMarketWinnings(autoClaimDeps, request),
         refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
@@ -862,6 +868,12 @@ export async function start(): Promise<StartedServer> {
     : null;
 
   telegramHandle = telegram;
+
+  // Phase 10: register the Telegram command menu at boot in BOTH polling and
+  // webhook modes (bounded inside `start`, so an API outage cannot hang boot).
+  if (telegram) {
+    void telegram.start();
+  }
 
   if (telegram) {
     cardEditAdapter = createTelegramCardAdapter(
@@ -1092,7 +1104,7 @@ export async function start(): Promise<StartedServer> {
           );
         },
         liveTradingEnabled: config.liveTradingEnabled,
-        prediction,
+        ...predictionWiring,
         claimWinnings: (request) =>
           claimUserMarketWinnings(autoClaimDeps, request),
       })
@@ -1172,12 +1184,18 @@ export async function start(): Promise<StartedServer> {
         token: config.DISCORD_BOT_TOKEN,
         appId: config.DISCORD_APP_ID,
         guildId: config.DISCORD_GUILD_ID,
-        includePredict: config.JUP_PREDICT_ENABLED,
-      }).catch((error) => {
-        console.warn(
-          `[${SERVICE_NAME}] discord command registration failed (${safeMessage(error)})`,
-        );
-      });
+        includePredict: prediction !== undefined,
+      })
+        .then(() => {
+          console.log(
+            `[${SERVICE_NAME}] discord commands registered (predict=${prediction !== undefined})`,
+          );
+        })
+        .catch((error) => {
+          console.warn(
+            `[${SERVICE_NAME}] discord command registration failed (${safeMessage(error)})`,
+          );
+        });
     }
   }
 

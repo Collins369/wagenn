@@ -37,7 +37,9 @@ const MINIMAL_ENV = {
 const config = loadConfig({ ...MINIMAL_ENV });
 const FAKE_CONNECTION = {} as unknown as Connection;
 const XRP_ID = `0x${"ab".repeat(32)}`;
-const NOW = 1_700_000_000;
+// Phase 10: the create-spec parser now honors the injected `nowSecs`, so the
+// feed timestamp and the spec date must share one clock. Anchor it to real time.
+const NOW = Math.floor(Date.now() / 1000);
 
 function futureDate(daysAhead = 2): string {
   return new Date(Date.now() + daysAhead * 86_400_000).toISOString().slice(0, 10);
@@ -485,5 +487,53 @@ describe("createPythMarketFromSpec — errors", () => {
         }),
       ),
     ).rejects.toBeInstanceOf(OperatorDisabledError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 10 — natural PRICE_PYTH persistence + dedup (fixed nowSecs)
+// ---------------------------------------------------------------------------
+
+describe("createPythMarketFromSpec — natural PRICE_PYTH", () => {
+  const FIXED_NOW = Date.UTC(2026, 11, 7, 10, 0, 0) / 1000;
+
+  test("persists a natural spec and dedups a repeated natural create", async () => {
+    const { db, state } = makeFakeDb();
+    let createCalls = 0;
+    const createMarketFn = async () => {
+      createCalls += 1;
+      return sentResult("sig-natural");
+    };
+
+    const first = await createPythMarketFromSpec(
+      baseParams({
+        db,
+        raw: "SOL above 200 in 15m",
+        chatId: "-1001",
+        nowSecs: FIXED_NOW,
+        createMarketFn,
+      }),
+    );
+    const second = await createPythMarketFromSpec(
+      baseParams({
+        db,
+        raw: "SOL above 200 in 15m",
+        chatId: "-1002",
+        nowSecs: FIXED_NOW,
+        createMarketFn,
+      }),
+    );
+
+    expect(first.ok && first.existing).toBe(false);
+    expect(second.ok && second.existing).toBe(true);
+    if (!first.ok || !second.ok) return;
+    expect(first.marketPda).toBe(second.marketPda);
+    expect(first.expiryTs).toBe(BigInt(FIXED_NOW + 15 * 60));
+    expect(first.question).toBe(
+      "Will SOL/USD be above $200 by 2026-12-07 10:15 UTC?",
+    );
+    expect(createCalls).toBe(1);
+    expect(state.marketInserts).toBe(1);
+    expect(state.syndications).toHaveLength(2);
   });
 });

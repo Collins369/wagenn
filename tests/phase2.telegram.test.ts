@@ -1086,6 +1086,102 @@ describe("H4 — /wager operator authorization", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Phase 10 — /create grammar routing (SOCIAL + natural PRICE + usage)
+// ---------------------------------------------------------------------------
+
+describe("Phase 10 — /create grammar routing", () => {
+  test("SOCIAL result renders the SOCIAL success message", async () => {
+    const expiryTs = BigInt(Date.UTC(2026, 11, 7, 15, 0, 0) / 1000);
+    const harness = makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async () => ({
+          ok: true,
+          existing: false,
+          marketType: "SOCIAL",
+          shortCode: "WGN-AAAA",
+          question: "Will Wagenn ship Phase 10?",
+          expiryTs,
+          resolverHandle: "alice",
+          signature: "sig",
+        }),
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate(
+        '/create "Will Wagenn ship Phase 10?" 15m',
+        -1_000,
+        700,
+      ),
+    );
+
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""));
+    const message = replies.find((text) =>
+      text.includes("SOCIAL market created"),
+    );
+    expect(message).toBeDefined();
+    expect(message).toContain("WGN-AAAA");
+    expect(message).toContain('"Will Wagenn ship Phase 10?"');
+    expect(message).toContain("2026-12-07 15:00 UTC");
+    expect(message).toContain("admin @alice");
+  });
+
+  test("natural PRICE_PYTH raw is forwarded unchanged", async () => {
+    const raws: string[] = [];
+    const harness = makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async (input: unknown) => {
+          raws.push(String((input as { raw?: unknown }).raw ?? ""));
+          return { ok: true, existing: false, shortCode: "WGN-BBBB" };
+        },
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/create XRP above 0.50 in 15m", -1_000, 700),
+    );
+
+    expect(raws).toEqual(["XRP above 0.50 in 15m"]);
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""));
+    expect(replies).toContain("Market creation submitted.");
+  });
+
+  test("invalid spec surfaces the /create usage examples", async () => {
+    const harness = makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async () => ({
+          ok: false,
+          code: "INVALID_SPEC",
+          message:
+            "Usage: /create <spec>\n• SOCIAL: \"Will ...?\" 15m",
+        }),
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/create garbage", -1_000, 700),
+    );
+
+    const replies = harness.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .join("\n");
+    expect(replies).toContain("Usage: /create");
+    expect(replies).toContain("SOCIAL");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Key export — group refusal + 30s delete
 // ---------------------------------------------------------------------------
 

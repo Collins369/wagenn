@@ -1295,3 +1295,94 @@ describe("Discord /create — dedup-existing reply", () => {
     expect(content).not.toBe("Market creation submitted.");
   });
 });
+
+// ---------------------------------------------------------------------------
+// Phase 10 — /create grammar routing (SOCIAL + natural PRICE + usage)
+// ---------------------------------------------------------------------------
+
+describe("Discord /create — Phase 10 grammar", () => {
+  const AUTHORITY_ENV = {
+    AUTHORITY_OPS_ENABLED: "true",
+    FEE_ROUTER_PRIVATE_KEY: "test-fee-router-secret",
+    FEE_ROUTER_PUBKEY: "test-fee-router-pubkey",
+  } as const;
+
+  test("SOCIAL result renders the SOCIAL success message", async () => {
+    const expiryTs = BigInt(Date.UTC(2026, 11, 7, 15, 0, 0) / 1000);
+    const bot = makeBot({
+      configOverrides: { ...AUTHORITY_ENV },
+      operatorUserIds: ["111"],
+      createMarket: async () => ({
+        ok: true,
+        existing: false,
+        marketType: "SOCIAL",
+        shortCode: "WGN-CCCC",
+        question: "Will Wagenn ship Phase 10?",
+        expiryTs,
+        resolverHandle: "alice",
+        signature: "sig",
+      }),
+    });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "create",
+      options: makeOptions({
+        strings: { raw: '"Will Wagenn ship Phase 10?" 15m' },
+      }),
+    });
+
+    await handle.handlers.handleCommand(interaction as never);
+
+    const content = String(interaction.editReplyCalls.at(-1)!.content ?? "");
+    expect(content).toContain("SOCIAL market created");
+    expect(content).toContain("WGN-CCCC");
+    expect(content).toContain("2026-12-07 15:00 UTC");
+    expect(content).toContain("admin @alice");
+  });
+
+  test("natural PRICE_PYTH raw is forwarded unchanged", async () => {
+    const raws: string[] = [];
+    const bot = makeBot({
+      configOverrides: { ...AUTHORITY_ENV },
+      operatorUserIds: ["111"],
+      createMarket: async (request) => {
+        raws.push(request.raw);
+        return { ok: true, existing: false, shortCode: "WGN-DDDD" };
+      },
+    });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "create",
+      options: makeOptions({ strings: { raw: "XRP above 0.50 in 15m" } }),
+    });
+
+    await handle.handlers.handleCommand(interaction as never);
+
+    expect(raws).toEqual(["XRP above 0.50 in 15m"]);
+    const content = String(interaction.editReplyCalls.at(-1)!.content ?? "");
+    expect(content).toBe("Market creation submitted.");
+  });
+
+  test("invalid spec surfaces the /create usage examples", async () => {
+    const bot = makeBot({
+      configOverrides: { ...AUTHORITY_ENV },
+      operatorUserIds: ["111"],
+      createMarket: async () => ({
+        ok: false,
+        code: "INVALID_SPEC",
+        message: 'Usage: /create <spec>\n• SOCIAL: "Will ...?" 15m',
+      }),
+    });
+    const handle = createDiscordBot(withRecording(bot));
+    const interaction = makeInteraction({
+      commandName: "create",
+      options: makeOptions({ strings: { raw: "garbage" } }),
+    });
+
+    await handle.handlers.handleCommand(interaction as never);
+
+    const content = String(interaction.editReplyCalls.at(-1)!.content ?? "");
+    expect(content).toContain("Usage: /create");
+    expect(content).toContain("SOCIAL");
+  });
+});

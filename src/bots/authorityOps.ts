@@ -10,7 +10,7 @@
 import { PublicKey, type Connection } from "@solana/web3.js";
 import { deriveMarketPda } from "@pm-amm/sdk";
 import type { PmAmmClient } from "@pm-amm/sdk";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 import {
   DEV_SAFETY_CAPS,
@@ -33,8 +33,13 @@ import {
   type PriceOperator,
 } from "../core/canonical";
 import {
+  CREATE_USAGE_TEXT,
   PythCreateSpecError,
+  SOCIAL_QUOTE_REQUIRED_HINT,
+  classifyCreateSpec,
   parsePythCreateSpec,
+  parseSocialCreateSpec,
+  truncateUtf8,
 } from "../core/pythCreateSpec";
 import {
   PythFeedUnavailableError,
@@ -437,6 +442,10 @@ export type CreatePythMarketErrorCode =
   | "INVALID_SPEC"
   | "INVALID_STRIKE"
   | "INVALID_DATE"
+  | "INVALID_DURATION"
+  | "INVALID_EXPIRY"
+  | "INVALID_QUESTION"
+  | "SOCIAL_QUOTE_REQUIRED"
   | "INVALID_TICKER"
   | "NO_ACTIVE_FEED"
   | "AMBIGUOUS_FEED"
@@ -551,7 +560,7 @@ export async function createPythMarketFromSpec(
   // 1) Parse.
   let spec;
   try {
-    spec = parsePythCreateSpec(params.raw);
+    spec = parsePythCreateSpec(params.raw, { nowSecs: params.nowSecs });
   } catch (error) {
     if (error instanceof PythCreateSpecError) {
       return { ok: false, code: error.code, message: error.message };
@@ -752,5 +761,243 @@ export async function createPythMarketFromSpec(
     strikePriceE6: spec.strikePriceE6,
     expiryTs: spec.expiryTs,
     question: spec.question,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Phase 10 — SOCIAL create orchestration + unified `/create` dispatcher
+// ---------------------------------------------------------------------------
+
+export interface CreateSocialMarketSuccess {
+  readonly ok: true;
+  readonly existing: false;
+  readonly marketType: "SOCIAL";
+  readonly marketPda: string;
+  readonly shortCode: string;
+  readonly signature: string;
+  readonly question: string;
+  readonly expiryTs: bigint;
+  readonly resolverHandle: string;
+}
+
+export type CreateSocialMarketResult =
+  | CreateSocialMarketSuccess
+  | {
+      readonly ok: false;
+      readonly code: CreatePythMarketErrorCode;
+      readonly message: string;
+    };
+
+/** Unified `/create` result: PRICE_PYTH (legacy or natural) or SOCIAL. */
+export type CreateMarketResult = CreatePythMarketResult | CreateSocialMarketResult;
+
+/** Both create flows share the same injected params shape. */
+export type CreateMarketFromSpecParams = CreatePythMarketFromSpecParams;
+
+/**
+ * Shared Telegram + Discord `/create` dispatcher (Phase 10).
+ *
+ * Routes with zero ambiguity via `classifyCreateSpec`:
+ *   - SOCIAL → on-chain create + DB persistence (`createSocialMarketFromSpec`)
+ *   - PRICE_PYTH (legacy or natural) → existing `createPythMarketFromSpec`
+ *   - unquoted social-like → explicit "quote the question" hint
+ *   - anything else → the combined usage text
+ */
+export async function createMarketFromSpec(
+  params: CreateMarketFromSpecParams,
+): Promise<CreateMarketResult> {
+  const kind = classifyCreateSpec(params.raw);
+  switch (kind) {
+    case "SOCIAL":
+      return createSocialMarketFromSpec(params);
+    case "PRICE_PYTH":
+      return createPythMarketFromSpec(params);
+    case "INVALID_SOCIAL_LIKE":
+      return {
+        ok: false,
+        code: "SOCIAL_QUOTE_REQUIRED",
+        message: SOCIAL_QUOTE_REQUIRED_HINT,
+      };
+    default:
+      return { ok: false, code: "INVALID_SPEC", message: CREATE_USAGE_TEXT };
+  }
+}
+
+/**
+ * Create a SOCIAL market end-to-end: parse → on-chain create with the isolated
+ * authority signer → persist `markets` + `group_syndications`.
+ *
+ * Persistence is gated on a REAL send (`sent === true` AND a signature); a
+ * simulation/dry-run writes NOTHING and returns `SIMULATED`. SOCIAL is not
+ * deduped (`canonicalHash: null`) — every create gets a fresh market/short code.
+ */
+export async function createSocialMarketFromSpec(
+  params: CreateMarketFromSpecParams,
+): Promise<CreateSocialMarketResult> {
+  // Capture `now` once and reuse it for parsing + the sanity guard.
+  const nowSecs = params.nowSecs ?? Math.floor(Date.now() / 1000);
+
+  // 1) Parse (quote-led only).
+  let spec;
+  try {
+    spec = parseSocialCreateSpec(params.raw, { nowSecs });
+  } catch (error) {
+    if (error instanceof PythCreateSpecError) {
+      return { ok: false, code: error.code, message: error.message };
+    }
+    return {
+      ok: false,
+      code: "INVALID_SPEC",
+      message: "Invalid market specification.",
+    };
+  }
+
+  // 2) Resolve creator metadata via the platform identity helper.
+  const creator = await getUserByPlatformIdentity(params.db, {
+    platform: params.platform,
+    platformUserId: params.platformUserId,
+  }).catch(() => null);
+  const creatorUserId = creator?.id ?? params.creatorUserId ?? null;
+  const resolverWallet = creator?.walletPubkey ?? null;
+  const resolverHandle = creator?.username ?? "operator";
+
+  // 3) Derive the on-chain identity.
+  const marketId = params.marketIdFactory?.() ?? generateMarketId();
+  const marketPda = deriveMarketPda(
+    new PublicKey(PREDICT_PROGRAM_ID),
+    marketId,
+  ).toBase58();
+  const shortCode = generateShortCode();
+  // UTF-8 byte-safe on-chain name; the DB keeps the full question.
+  const name = truncateUtf8(spec.question, 32);
+
+  // 4) On-chain create with the isolated authority signer.
+  const createFn = params.createMarketFn ?? createMarketWithAuthority;
+  let result: AuthorityTransactionResult;
+  try {
+    result = await createFn({
+      connection: params.connection,
+      config: params.config,
+      marketId,
+      endTs: spec.expiryTs,
+      name,
+      initialPriceBps: 5_000,
+      idempotencyKey: params.idempotencyKey,
+      client: params.client,
+      dryRunOnly: params.dryRunOnly,
+    });
+  } catch (error) {
+    if (error instanceof OperatorDisabledError) throw error;
+    const message = error instanceof Error ? error.message : "creation failed";
+    return { ok: false, code: "FAILED", message: message.slice(0, 220) };
+  }
+
+  // 5) Simulation guard: only a real send with a signature may write Postgres.
+  const signature = result.signature;
+  if (result.sent !== true || !signature) {
+    return {
+      ok: false,
+      code: "SIMULATED",
+      message: "Market creation simulated; no market was persisted.",
+    };
+  }
+
+  // 6) Persist the SOCIAL market (never deduped).
+  let insertedMarketPda = marketPda;
+  let insertedShortCode = shortCode;
+  try {
+    const inserted = await params.db
+      .insert(markets)
+      .values({
+        marketPda,
+        shortCode,
+        canonicalHash: null,
+        marketType: "SOCIAL",
+        question: spec.question,
+        pythFeedId: null,
+        priceOperator: null,
+        strikePriceE6: null,
+        expiryTs: spec.expiryTs,
+        resolverWallet,
+        resolverHandle,
+        creatorUserId,
+        status: "FUNDING",
+        targetUsdcE6: 0n,
+        poolUsdcE6: 0n,
+      })
+      .onConflictDoNothing({ target: markets.marketPda })
+      .returning({
+        marketPda: markets.marketPda,
+        shortCode: markets.shortCode,
+      });
+
+    if (!inserted[0]) {
+      // A missing returned row is a failure, never a false success.
+      return {
+        ok: false,
+        code: "FAILED",
+        message:
+          "Market was created on-chain but could not be recorded; contact an operator.",
+      };
+    }
+    insertedMarketPda = inserted[0].marketPda;
+    insertedShortCode = inserted[0].shortCode;
+  } catch {
+    // The on-chain market exists but we could not persist it. Do NOT claim
+    // success; surface a failure the operator can reconcile.
+    return {
+      ok: false,
+      code: "FAILED",
+      message:
+        "Market was created on-chain but could not be recorded; contact an operator.",
+    };
+  }
+
+  // 7) Upsert the origin syndication ("MIRROR" only if it somehow pre-exists).
+  let joinTier: "ORIGIN" | "MIRROR" = "ORIGIN";
+  try {
+    const existing = await params.db
+      .select()
+      .from(groupSyndications)
+      .where(
+        and(
+          eq(groupSyndications.marketPda, insertedMarketPda),
+          eq(groupSyndications.platform, params.platform),
+          eq(groupSyndications.chatId, params.chatId),
+        ),
+      )
+      .limit(1);
+    if (
+      existing.some(
+        (row) =>
+          row.marketPda === insertedMarketPda &&
+          row.platform === params.platform &&
+          row.chatId === params.chatId,
+      )
+    ) {
+      joinTier = "MIRROR";
+    }
+  } catch {
+    // Non-fatal: default to ORIGIN.
+  }
+  await upsertPythSyndication({
+    db: params.db,
+    marketPda: insertedMarketPda,
+    platform: params.platform,
+    chatId: params.chatId,
+    chatTitle: params.chatTitle,
+    joinTier,
+  });
+
+  return {
+    ok: true,
+    existing: false,
+    marketType: "SOCIAL",
+    marketPda: insertedMarketPda,
+    shortCode: insertedShortCode,
+    signature,
+    question: spec.question,
+    expiryTs: spec.expiryTs,
+    resolverHandle,
   };
 }

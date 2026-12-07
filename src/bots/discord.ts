@@ -94,6 +94,7 @@ import {
   type ResolveSocialMarketParams,
   type ResolveSocialMarketResult,
 } from "./authorityOps";
+import { formatExpiryMinuteUtc } from "../core/pythCreateSpec";
 import { normalizeLinkCode, LinkCodeStore } from "./linkCodes";
 import {
   DiscordEditSkippedError,
@@ -424,7 +425,9 @@ export function buildDiscordSlashCommands(
     .addStringOption((option) =>
       option
         .setName("raw")
-        .setDescription("PRICE_PYTH <asset> <op> <strike> <YYYY-MM-DD>")
+        .setDescription(
+          'XRP above 0.50 in 15m · PRICE_PYTH XRP ABOVE 0.50 2026-12-07 · "Will ...?" 15m',
+        )
         .setRequired(false),
     );
   const resolve = new SlashCommandBuilder()
@@ -1699,15 +1702,46 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       const candidate = result as {
         ok?: unknown;
         existing?: unknown;
+        marketType?: unknown;
         shortCode?: unknown;
+        question?: unknown;
+        expiryTs?: unknown;
+        resolverHandle?: unknown;
       };
       if (candidate.ok === true && candidate.existing === true) {
         return typeof candidate.shortCode === "string"
           ? `Market ${candidate.shortCode} already exists; this chat joined it.`
           : "This market already exists; this chat joined it.";
       }
+      if (candidate.ok === true && candidate.marketType === "SOCIAL") {
+        const code =
+          typeof candidate.shortCode === "string"
+            ? candidate.shortCode
+            : "WGN-????";
+        const question =
+          typeof candidate.question === "string" ? candidate.question : "";
+        const expiry = formatSocialExpiry(candidate.expiryTs);
+        const handle =
+          typeof candidate.resolverHandle === "string" &&
+          candidate.resolverHandle.length > 0
+            ? candidate.resolverHandle
+            : "operator";
+        return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
+      }
     }
     return "Market creation submitted.";
+  }
+
+  /** Format a SOCIAL expiry (bigint/number/string seconds) as `YYYY-MM-DD HH:MM`. */
+  function formatSocialExpiry(value: unknown): string {
+    if (typeof value === "bigint") return formatExpiryMinuteUtc(value);
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return formatExpiryMinuteUtc(BigInt(Math.floor(value)));
+    }
+    if (typeof value === "string" && /^\d+$/.test(value)) {
+      return formatExpiryMinuteUtc(BigInt(value));
+    }
+    return "soon";
   }
 
   async function handleCreateCommand(
@@ -1905,6 +1939,10 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       (predictEnabled ? "/predict — browse Jupiter prediction markets\n" : "") +
       "/cap <usd> — set your per-transaction cap\n" +
       "/create <spec> — create a market (operators)\n" +
+      "  • XRP above 0.50 in 15m\n" +
+      "  • XRP above 0.50 by Mon 15:00 UTC\n" +
+      "  • PRICE_PYTH XRP ABOVE 0.50 2026-12-07\n" +
+      '  • "Will Wagenn ship Phase 10?" 15m\n' +
       "/resolve <code> <YES|NO> — resolve a SOCIAL market (operators)\n" +
       "/link [code] — link your Telegram account\n" +
       "/help — this help";

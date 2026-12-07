@@ -19,6 +19,7 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { Bot, type Context } from "grammy";
 import type {
+  BotCommand,
   InlineKeyboardButton,
   InlineKeyboardMarkup,
   KeyboardButton,
@@ -91,6 +92,7 @@ import {
 } from "./confirmNonce";
 import { LinkCodeStore } from "./linkCodes";
 import { OperatorDisabledError } from "./authorityOps";
+import { formatExpiryMinuteUtc } from "../core/pythCreateSpec";
 import {
   resolveSocialMarket as defaultResolveSocialMarket,
   type ResolveSocialMarketResult,
@@ -268,6 +270,16 @@ export interface TelegramBotDeps {
 export interface TelegramBotHandle {
   readonly bot: Bot;
   readonly nonceStore: ConfirmNonceStore;
+  /**
+   * Idempotent, retryable command registration. Safe to call repeatedly; a
+   * failed attempt leaves the bot unregistered so a later call retries.
+   */
+  readonly registerCommands: () => Promise<void>;
+  /**
+   * Boot-time command registration with a bounded wait. Never throws and never
+   * hangs startup on a Telegram API outage.
+   */
+  readonly start: () => Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2367,12 +2379,11 @@ export function createTelegramBot(
     return undefined;
   }
 
-  async function sendPredictEvents(
-    ctx: Context,
+  function renderPredictEvents(
     userId: string,
     events: readonly JupPredictEvent[],
     heading?: string,
-  ): Promise<void> {
+  ): { text: string; buttons: CardButton[][] } {
     const items: PredictEventListItem[] = events.map((event) => ({
       eventId: event.eventId,
       title: event.title,
@@ -2384,11 +2395,107 @@ export function createTelegramBot(
         eventTitle: event.title,
       }),
     }));
-    const rendered = renderEventList(items, {
+    return renderEventList(items, {
       platform: "TELEGRAM",
       ...(heading ? { heading } : {}),
     });
-    await sendPredictRendered(ctx, rendered);
+  }
+
+  /** True when the incoming update already carries an ephemeral message context. */
+  function hasPredictEphemeralContext(ctx: Context): boolean {
+    const message = ctx.message as { ephemeral_message_id?: unknown } | undefined;
+    if (typeof message?.ephemeral_message_id === "number") return true;
+    const callbackMessage = ctx.callbackQuery?.message as
+      | { ephemeral_message_id?: unknown }
+      | undefined;
+    return typeof callbackMessage?.ephemeral_message_id === "number";
+  }
+
+  /** Reply with the rendered result as an ephemeral message to `ctx.from`. */
+  async function sendPredictRenderedEphemeral(
+    ctx: Context,
+    rendered: { text: string; buttons: CardButton[][] },
+  ): Promise<boolean> {
+    const chatId = ctx.chat?.id;
+    const userId = ctx.from?.id;
+    if (chatId == null || userId == null) return false;
+    try {
+      await ctx.api.sendMessage(chatId, rendered.text, {
+        parse_mode: "HTML",
+        ...(rendered.buttons.length > 0
+          ? { reply_markup: toInlineKeyboard(rendered.buttons) }
+          : {}),
+        ephemeral_message_parameters: { receiver_user_id: userId },
+      } as never);
+      return true;
+    } catch (error) {
+      logger?.warn?.(
+        "telegram: predict ephemeral reply failed",
+        JSON.stringify(describeTelegramError(error)),
+      );
+      return false;
+    }
+  }
+
+  /** Attempt DM delivery of the rendered result; returns false on failure. */
+  async function sendPredictDm(
+    ctx: Context,
+    rendered: { text: string; buttons: CardButton[][] },
+  ): Promise<boolean> {
+    const userId = ctx.from?.id;
+    if (userId == null) return false;
+    try {
+      await ctx.api.sendMessage(userId, rendered.text, {
+        parse_mode: "HTML",
+        ...(rendered.buttons.length > 0
+          ? { reply_markup: toInlineKeyboard(rendered.buttons) }
+          : {}),
+      });
+      return true;
+    } catch (error) {
+      logger?.warn?.(
+        "telegram: predict DM delivery failed",
+        JSON.stringify(describeTelegramError(error)),
+      );
+      return false;
+    }
+  }
+
+  /** Zero-leak generic hint posted in a group so the command is never silent. */
+  async function sendPredictGroupHint(ctx: Context): Promise<void> {
+    const chatId = ctx.chat?.id;
+    if (chatId == null) return;
+    try {
+      await ctx.api.sendMessage(
+        chatId,
+        "Prediction browsing is in a private chat with me: /predict",
+      );
+    } catch (error) {
+      logger?.warn?.(
+        "telegram: predict group hint failed",
+        JSON.stringify(describeTelegramError(error)),
+      );
+    }
+  }
+
+  /** Log + surface a prediction error without leaking into a group. */
+  async function sendPredictCommandError(
+    ctx: Context,
+    error: unknown,
+  ): Promise<void> {
+    logger?.warn?.("telegram: prediction failed", {
+      code: predictErrorCode(error),
+    });
+    const message =
+      error instanceof JupPredictError
+        ? error.message
+        : "Prediction request failed. Please try again.";
+    if (ctx.chat?.type === "private") {
+      await ctx.reply(message);
+      return;
+    }
+    await sendPredictGroupHint(ctx);
+    await sendPredictDm(ctx, { text: message, buttons: [] });
   }
 
   async function handlePredictCommand(
@@ -2399,34 +2506,47 @@ export function createTelegramBot(
       await ctx.reply(predictDisabledText());
       return;
     }
-    if (ctx.chat?.type !== "private") {
-      await sendDm(ctx, "Open /predict in a private chat with me.");
-      return;
-    }
     const from = ctx.from;
-    if (!from) return;
     const query = (
       rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "")
     ).trim();
+    const userId = from ? String(from.id) : "";
+
+    // Build the rendered result first, then choose the delivery channel.
+    let rendered: { text: string; buttons: CardButton[][] };
     try {
       if (query.length > 0) {
         const events = await deps.prediction.searchEvents({
           query,
           limit: 10,
         });
-        await sendPredictEvents(
-          ctx,
-          String(from.id),
+        rendered = renderPredictEvents(
+          userId,
           events,
           `🔎 Results for “${query}”`,
         );
       } else {
         const events = await deps.prediction.getTrendingEvents({ limit: 10 });
-        await sendPredictEvents(ctx, String(from.id), events);
+        rendered = renderPredictEvents(userId, events);
       }
     } catch (error) {
-      await replyPredictError(ctx, error);
+      await sendPredictCommandError(ctx, error);
+      return;
     }
+
+    if (ctx.chat?.type === "private") {
+      await sendPredictRendered(ctx, rendered);
+      return;
+    }
+
+    // Group / supergroup: NEVER silently return.
+    if (hasPredictEphemeralContext(ctx)) {
+      const delivered = await sendPredictRenderedEphemeral(ctx, rendered);
+      if (delivered) return;
+    }
+    // Zero-leak public hint + a DM carrying the actual rendered result.
+    await sendPredictGroupHint(ctx);
+    await sendPredictDm(ctx, rendered);
   }
 
   async function handlePredictEvent(
@@ -3360,15 +3480,46 @@ export function createTelegramBot(
       const candidate = result as {
         ok?: unknown;
         existing?: unknown;
+        marketType?: unknown;
         shortCode?: unknown;
+        question?: unknown;
+        expiryTs?: unknown;
+        resolverHandle?: unknown;
       };
       if (candidate.ok === true && candidate.existing === true) {
         return typeof candidate.shortCode === "string"
           ? `Market ${candidate.shortCode} already exists; this chat joined it.`
           : "This market already exists; this chat joined it.";
       }
+      if (candidate.ok === true && candidate.marketType === "SOCIAL") {
+        const code =
+          typeof candidate.shortCode === "string"
+            ? candidate.shortCode
+            : "WGN-????";
+        const question =
+          typeof candidate.question === "string" ? candidate.question : "";
+        const expiry = formatSocialExpiry(candidate.expiryTs);
+        const handle =
+          typeof candidate.resolverHandle === "string" &&
+          candidate.resolverHandle.length > 0
+            ? candidate.resolverHandle
+            : "operator";
+        return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.`;
+      }
     }
     return "Market creation submitted.";
+  }
+
+  /** Format a SOCIAL expiry (bigint/number/string seconds) as `YYYY-MM-DD HH:MM`. */
+  function formatSocialExpiry(value: unknown): string {
+    if (typeof value === "bigint") return formatExpiryMinuteUtc(value);
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return formatExpiryMinuteUtc(BigInt(Math.floor(value)));
+    }
+    if (typeof value === "string" && /^\d+$/.test(value)) {
+      return formatExpiryMinuteUtc(BigInt(value));
+    }
+    return "soon";
   }
 
   /** Operator-only market creation (`/create <spec>`). */
@@ -4129,7 +4280,11 @@ export function createTelegramBot(
       (predictEnabled
         ? "/predict [query] — browse Jupiter prediction markets\n"
         : "") +
-      "/create &lt;spec&gt; — create a market (operators)\n" +
+      "/create &lt;spec&gt; — create a market (operators). Examples:\n" +
+      "  • XRP above 0.50 in 15m\n" +
+      "  • XRP above 0.50 by Mon 15:00 UTC\n" +
+      "  • PRICE_PYTH XRP ABOVE 0.50 2026-12-07\n" +
+      "  • “Will Wagenn ship Phase 10?” 15m\n" +
       "/resolve &lt;code&gt; &lt;YES|NO&gt; — resolve a SOCIAL market (operators)\n" +
       "/link — link your Discord account\n" +
       "/help — this help";
@@ -4526,59 +4681,111 @@ export function createTelegramBot(
     }
   });
 
-  // Register the command list as part of `bot.init()` so `is_ephemeral` is
-  // advertised before the bot starts serving updates.
+  // Command list, built once. `is_ephemeral` advertises in-thread privacy on
+  // Bot API servers that support it; the standard variant is the 400 fallback.
+  const commandsWithEphemeral: BotCommand[] = [
+    {
+      command: "wager",
+      description: "Place a wager (min $10)",
+      is_ephemeral: true,
+    },
+    { command: "join", description: "Post a market card by code" },
+    {
+      command: "wallet",
+      description: "Open your private wallet",
+      is_ephemeral: true,
+    },
+    {
+      command: "portfolio",
+      description: "View positions & balances",
+      is_ephemeral: true,
+    },
+    ...(predictEnabled
+      ? [
+          {
+            command: "predict",
+            description: "Browse Jupiter prediction markets",
+            is_ephemeral: true,
+          },
+        ]
+      : []),
+    {
+      command: "cap",
+      description: "Set your per-transaction USDC cap",
+      is_ephemeral: true,
+    },
+    { command: "create", description: "Create a market (operator)" },
+    { command: "resolve", description: "Resolve a market (operator)" },
+    {
+      command: "help",
+      description: "Show the command cheat-sheet",
+      is_ephemeral: true,
+    },
+    {
+      command: "link",
+      description: "Link your Discord account",
+      is_ephemeral: true,
+    },
+  ];
+  const standardCommands: BotCommand[] = commandsWithEphemeral.map(
+    (command) => ({
+      command: command.command,
+      description: command.description,
+    }),
+  );
+
+  const REGISTRATION_TIMEOUT_MS = 10_000;
   let commandsRegistered = false;
+  let registrationInFlight: Promise<void> | null = null;
+
+  // Idempotent + retryable: a failed attempt clears the in-flight guard and
+  // leaves `commandsRegistered` false, so the next call tries again.
   const registerCommands = async (): Promise<void> => {
     if (commandsRegistered) return;
-    commandsRegistered = true;
+    if (registrationInFlight) return registrationInFlight;
+    registrationInFlight = (async () => {
+      try {
+        await bot.api.setMyCommands(commandsWithEphemeral);
+        commandsRegistered = true;
+        logger?.info?.("telegram commands registered", {
+          count: commandsWithEphemeral.length,
+        });
+        return;
+      } catch (error) {
+        // Older Bot API servers reject `is_ephemeral`. Retry once without it;
+        // only fail (and stay retryable) if BOTH attempts fail.
+        try {
+          await bot.api.setMyCommands(standardCommands);
+          commandsRegistered = true;
+          logger?.warn?.(
+            "telegram commands registered without ephemeral support",
+            JSON.stringify(describeTelegramError(error)),
+          );
+          return;
+        } catch (fallbackError) {
+          logger?.error?.(
+            "telegram command registration failed",
+            JSON.stringify(describeTelegramError(fallbackError)),
+          );
+          throw fallbackError;
+        }
+      } finally {
+        registrationInFlight = null;
+      }
+    })();
+    return registrationInFlight;
+  };
+
+  // Boot-time registration for BOTH polling and webhook modes. Bounded so a
+  // Telegram API outage cannot hang startup; the failure is logged and ignored.
+  const start = async (): Promise<void> => {
     try {
-      await bot.api.setMyCommands([
-        {
-          command: "wager",
-          description: "Place a wager (min $10)",
-          is_ephemeral: true,
-        },
-        { command: "join", description: "Post a market card by code" },
-        {
-          command: "wallet",
-          description: "Open your private wallet",
-          is_ephemeral: true,
-        },
-        {
-          command: "portfolio",
-          description: "View positions & balances",
-          is_ephemeral: true,
-        },
-        ...(predictEnabled
-          ? [
-              {
-                command: "predict",
-                description: "Browse Jupiter prediction markets",
-                is_ephemeral: true,
-              },
-            ]
-          : []),
-        {
-          command: "cap",
-          description: "Set your per-transaction USDC cap",
-          is_ephemeral: true,
-        },
-        { command: "create", description: "Create a market (operator)" },
-        { command: "resolve", description: "Resolve a market (operator)" },
-        {
-          command: "help",
-          description: "Show the command cheat-sheet",
-          is_ephemeral: true,
-        },
-        {
-          command: "link",
-          description: "Link your Discord account",
-          is_ephemeral: true,
-        },
-      ]);
-    } catch {
-      // Network failure is non-fatal; commands can be registered later.
+      await withPredictTimeout(registerCommands(), REGISTRATION_TIMEOUT_MS);
+    } catch (error) {
+      logger?.warn?.(
+        "telegram command registration at boot failed",
+        JSON.stringify(describeTelegramError(error)),
+      );
     }
   };
 
@@ -4587,9 +4794,15 @@ export function createTelegramBot(
     init: (signal?: AbortSignal) => Promise<unknown>;
   }).init = async (signal?: AbortSignal) => {
     const info = await originalInit(signal as never);
-    await registerCommands();
+    // Keep init working for polling/tests; registration is idempotent and its
+    // failure is already logged, so never fail init because of it.
+    try {
+      await registerCommands();
+    } catch {
+      // Retried later / logged inside registerCommands.
+    }
     return info;
   };
 
-  return { bot, nonceStore };
+  return { bot, nonceStore, registerCommands, start };
 }

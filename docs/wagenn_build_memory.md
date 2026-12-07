@@ -626,3 +626,44 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to offline/static evidence).** The implementation and local gates are green; live mainnet claim/ATA-close/Solscan remains `BLOCKED` on explicit authorization.
 - **Smallest next action:** add a Postgres-backed integration test for `defaultAppendProofUrl` (duplicate + multi-signature compounding) and optionally a fake Discord DM sender test; before release, run a single authorized live claim canary with explicit spend authorization, monitoring, and rollback notes. No push/deploy/mainnet/bot action performed.
+
+---
+
+## [2026-12-07] Phase 10 — Telegram `/predict` Silence & Natural/SOCIAL `/create` (`PASS` bounded — local/static; live production confirmation not run)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Fix the live Telegram `/predict` zero-reply/zero-log/missing-menu defect; upgrade `/create` PRICE_PYTH to natural chat syntax and short expiries while preserving legacy syntax; implement the approved SOCIAL `/create` flow end-to-end with zero routing ambiguity.
+- **Baseline:** HEAD `9fff8e9` (Phase 9 committed), clean working tree. Phase 10 changes are uncommitted.
+- **Decisions:** SOCIAL `/create` implemented end-to-end; existing `assertExpirySanity` invariant (`> now+300`) unchanged, practical natural minimum **6m**; SOCIAL uses `canonicalHash: null` and is intentionally not deduped; no schema/package/dependency changes.
+- **Prohibited files honored:** `src/db/schema.ts`, `package.json`, `bun.lock`, `src/core/pmamm.ts`, `src/workers/pythResolver.ts`, `src/core/autoClaim.ts`, `src/core/canonical.ts`, `.env`, Railway.
+
+### 2. Root Cause & Implementation
+- **`/predict` root cause (PROVEN):** `prediction` was already passed to both bots; the silent path was Telegram group `/predict` diverting to `sendDm(...)` with an empty catch (zero in-chat reply, zero log if DM failed). Command registration also ran only lazily inside `bot.init()` on the first webhook update, set `commandsRegistered` before the attempt, and swallowed `setMyCommands` failures, so `/predict` could remain absent from the menu. `BotCommand.is_ephemeral` is valid; schema was not the cause.
+- **`/predict` fix:** exported idempotent/retryable `registerCommands`; boot-time `start()` in both polling/webhook modes with bounded wait; success/failure logging; one retry without `is_ephemeral` on 400; group path uses ephemeral reply when supported, otherwise a generic zero-leak public hint plus DM; DM/ephemeral failures logged; handler errors surfaced; Discord `includePredict` aligned with `prediction !== undefined`.
+- **`/create` grammar:** `classifyCreateSpec` (quote-led→SOCIAL, `PRICE_PYTH`/ticker+above|below→PRICE, unquoted social-like→quote hint); legacy 5-token byte-compatible; natural `in <m|h|d>` and `by <HH:MM|Day HH:MM|YYYY-MM-DD HH:MM> UTC` with optional `$`, `_`, case-insensitive, next-upcoming weekday, past rejection, 6m minimum; SOCIAL quoted question 1–200 code points, verbatim, duration 6m–30d.
+- **SOCIAL persistence:** `createMarketFromSpec` dispatcher; `createSocialMarketFromSpec` reuses `createMarketWithAuthority` with `truncateUtf8(question,32)` and 5000 bps; persists only on `sent===true && signature`; `markets` row `marketType:"SOCIAL"`, full question, `canonicalHash:null`, null Pyth fields, resolver/creator metadata, `status:"FUNDING"`, 0 targets/pool; `onConflictDoNothing(marketPda)`; ORIGIN/MIRROR syndication; `/resolve` compatibility preserved; PRICE path/dedup unchanged.
+- **Composition:** new `src/bots/predictionWiring.ts` pure helper; `src/index.ts` builds once and spreads `...predictionWiring` into both Telegram and Discord factories; runtime test proves same prediction instance reaches both when enabled and none when disabled.
+
+### 3. Actual Files Changed
+- **Modified:** `src/bots/authorityOps.ts` +251; `src/bots/discord.ts` +40; `src/bots/telegram.ts` +347; `src/core/pythCreateSpec.ts` +478; `src/index.ts` +28; plus tests `jupPredict.bots`, `phase2.telegram`, `phase3.discord`, `pythCreatePersist`, `pythCreateSpec`.
+- **New:** `src/bots/predictionWiring.ts`, `tests/phase10.socialCreate.test.ts`, phase 10 reports.
+- **Final tracked diff:** 10 files, +1944/−170 (test-worker report); new files/docs untracked.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **856 pass / 0 fail / 4932 expect() / 29 files / 6.21s**.
+- Focused `jupPredict.bots` + `pythCreateSpec` + `phase10.socialCreate` → **67 pass / 0 fail / 306 expect() / 3 files**.
+- Prohibited hashes unchanged: `schema.ts`, `package.json`, `bun.lock`, `pmamm.ts`, `pythResolver.ts`, `autoClaim.ts`, `canonical.ts`; `canonical.ts` diff empty; no new deps; no `.env`/Railway/scripts/mainnet/bot changes.
+- F3 guard: seven-file SHA-256 + `git diff --name-only HEAD`; verified to fail on modification (non-destructive probe) and pass clean. F4 runtime composition test 3 pass. F5 Stage B Revision 2 accurately describes the guard; a superseded literal “six-file SHA-256 guard” phrase remains in the old section (doc-only).
+- `/predict` group/DM, ephemeral fallback, DM failure warning, boot-time registration, setMyCommands, 400 fallback; natural/SOCIAL parser boundaries; SOCIAL persistence/simulation/DB-failure/`/resolve` compatibility all independently verified.
+
+### 5. Findings & Dispositions
+- **F3/F4/F5:** **CLOSED** — strong guard, runtime composition test, corrected report. Doc-only superseded phrase remains (Low/DEFERRED-doc).
+- **Live production trigger:** **NOT VERIFIED (authorization)** — no bot start/live Telegram; privacy mode/admin status/`getMyCommands` require a live probe. Code causes are PROVEN and covered.
+- **SOCIAL dedup:** intentionally absent (`canonicalHash:null`); a future social hash requires a schema change (prohibited).
+- **6m minimum:** intentional due to unchanged `> now+300` canonical invariant; `in 5m` returns the clear 6m error.
+- **No mainnet/bot/Railway/push.**
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to local/static evidence).** Stage C gate PASS; all executable/static gates green.
+- **Smallest next action:** after authorized production bot access, verify `getMe().can_read_all_group_messages`, `getMyCommands()` and a group `/predict@bot` probe; optionally remove the superseded doc phrase. No push/deploy/mainnet/bot action performed.

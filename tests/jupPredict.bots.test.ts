@@ -16,6 +16,7 @@ import {
   createDiscordBot,
   type DiscordBotDeps,
 } from "../src/bots/discord";
+import { buildPredictionWiring } from "../src/bots/predictionWiring";
 import { users } from "../src/db/schema";
 import type {
   JupPredictBotPort,
@@ -255,6 +256,9 @@ interface TelegramHarness {
     handleUpdate: (update: unknown) => Promise<unknown>;
   };
   calls: ApiCall[];
+  warnings: string[];
+  registerCommands: () => Promise<void>;
+  start: () => Promise<void>;
 }
 function cannedResult(method: string, payload: Record<string, unknown>): unknown {
   switch (method) {
@@ -287,21 +291,48 @@ function cannedResult(method: string, payload: Record<string, unknown>): unknown
   }
 }
 
-function makeTelegram(
-  options: { on: boolean; prediction?: JupPredictBotPort; db?: unknown } = {
-    on: true,
-  },
-): TelegramHarness {
+interface MakeTelegramOptions {
+  on: boolean;
+  prediction?: JupPredictBotPort;
+  db?: unknown;
+  /** Reject setMyCommands when it carries `is_ephemeral` (old Bot API). */
+  failEphemeralCommands?: boolean;
+  /** Reject ephemeral sendMessage attempts (too-old/unsupported). */
+  failEphemeral?: boolean;
+  /** Reject private DMs (chat_id === from id). */
+  failDm?: boolean;
+}
+
+const DM_USER_ID = 700;
+
+function makeTelegram(options: MakeTelegramOptions): TelegramHarness {
   const calls: ApiCall[] = [];
+  const warnings: string[] = [];
   const config = options.on ? configOn() : configOff();
+  const logger = {
+    trace: () => {},
+    debug: () => {},
+    info: () => {},
+    warn: (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    },
+    error: (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    },
+    fatal: () => {},
+  };
   const deps: TelegramBotDeps = {
     mode: "polling",
     now: () => 1_900_000_000_000,
+    logger,
     db: (options.db ?? fakeDb()) as TelegramBotDeps["db"],
     ...(options.prediction ? { prediction: options.prediction } : {}),
   };
   const created = createTelegramBot(config, deps);
   const bot = created.bot as unknown as TelegramHarness["bot"];
+  const failEphemeralCommands = options.failEphemeralCommands ?? false;
+  const failEphemeral = options.failEphemeral ?? false;
+  const failDm = options.failDm ?? false;
   (
     bot as unknown as { api: { config: { use: (fn: unknown) => void } } }
   ).api.config.use(
@@ -311,10 +342,45 @@ function makeTelegram(
       payload: Record<string, unknown>,
     ) => {
       calls.push({ method, payload });
+      if (method === "setMyCommands") {
+        const commands = (payload.commands ?? []) as Array<
+          Record<string, unknown>
+        >;
+        if (failEphemeralCommands && commands.some((c) => c.is_ephemeral)) {
+          throw {
+            error_code: 400,
+            description: "Bad Request: is_ephemeral is not supported",
+          };
+        }
+        return { ok: true, result: true };
+      }
+      if (method === "sendMessage") {
+        const ephemeral = Boolean(payload.ephemeral_message_parameters);
+        if (ephemeral && failEphemeral) {
+          throw {
+            error_code: 400,
+            description:
+              "Bad Request: message can't be sent because it is too old",
+          };
+        }
+        if (failDm && !ephemeral && payload.chat_id === DM_USER_ID) {
+          throw {
+            error_code: 403,
+            description: "Forbidden: bot can't initiate conversation",
+          };
+        }
+        return { ok: true, result: cannedResult(method, payload) };
+      }
       return { ok: true, result: cannedResult(method, payload) };
     },
   );
-  return { bot, calls };
+  return {
+    bot,
+    calls,
+    warnings,
+    registerCommands: created.registerCommands,
+    start: created.start,
+  };
 }
 
 function privateMessageUpdate(text: string, fromId = 700) {
@@ -328,6 +394,33 @@ function privateMessageUpdate(text: string, fromId = 700) {
       text,
     },
   };
+}
+
+/** A group command update, optionally carrying an ephemeral message context. */
+function groupMessageUpdate(
+  text: string,
+  chatId = -1_000,
+  fromId = 700,
+  ephemeral = false,
+) {
+  return {
+    update_id: 2,
+    message: {
+      message_id: 11,
+      date: 1_900_000_000,
+      chat: { id: chatId, type: "supergroup", title: "Traders" },
+      from: { id: fromId, is_bot: false, first_name: "User" },
+      text,
+      ...(ephemeral ? { ephemeral_message_id: 9_001 } : {}),
+    },
+  };
+}
+
+function sendsTo(harness: TelegramHarness, chatId: number): ApiCall[] {
+  return harness.calls.filter(
+    (call) =>
+      call.method === "sendMessage" && call.payload.chat_id === chatId,
+  );
 }
 
 function callbackUpdate(data: string, fromId = 700, messageId = 12) {
@@ -420,6 +513,264 @@ describe("Telegram /predict flag gating", () => {
     const eventButton = callbackButtons(reply)[0];
     expect(eventButton?.callback_data.startsWith("j:")).toBe(true);
     expect(Buffer.byteLength(eventButton!.callback_data, "utf8")).toBeLessThanOrEqual(64);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 10 — group / DM /predict observability + registration
+// ---------------------------------------------------------------------------
+
+describe("Telegram /predict delivery (Phase 10)", () => {
+  test("DM /predict replies in the private chat", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(privateMessageUpdate("/predict"));
+    const dm = sendsTo(harness, DM_USER_ID);
+    expect(dm.length).toBeGreaterThanOrEqual(1);
+    expect(String(dm.at(-1)?.payload.text ?? "")).toContain("Bitcoin");
+  });
+
+  test("group /predict posts a zero-leak hint AND DMs the result", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(groupMessageUpdate("/predict"));
+    const group = sendsTo(harness, -1_000);
+    expect(group.length).toBe(1);
+    expect(String(group[0]!.payload.text ?? "")).toContain("private chat");
+    expect(String(group[0]!.payload.text ?? "")).toContain("/predict");
+
+    const dm = sendsTo(harness, DM_USER_ID);
+    expect(dm.length).toBe(1);
+    expect(String(dm[0]!.payload.text ?? "")).toContain("Bitcoin");
+  });
+
+  test("group /predict <query> does not post results to the group", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/predict bitcoin"),
+    );
+    const group = sendsTo(harness, -1_000);
+    expect(String(group[0]!.payload.text ?? "")).not.toContain("Bitcoin");
+
+    const dm = sendsTo(harness, DM_USER_ID);
+    expect(String(dm[0]!.payload.text ?? "")).toContain("Results for");
+    expect(String(dm[0]!.payload.text ?? "")).toContain("Bitcoin");
+  });
+
+  test("ephemeral context replies ephemerally (no public hint)", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(groupMessageUpdate("/predict", -1_000, 700, true));
+    const ephemeral = harness.calls.filter(
+      (call) =>
+        call.method === "sendMessage" &&
+        Boolean(call.payload.ephemeral_message_parameters),
+    );
+    expect(ephemeral.length).toBe(1);
+    expect(String(ephemeral[0]!.payload.text ?? "")).toContain("Bitcoin");
+    expect(
+      sendsTo(harness, -1_000).some((call) =>
+        String(call.payload.text ?? "").includes("private chat"),
+      ),
+    ).toBe(false);
+  });
+
+  test("ephemeral send failure falls back to public hint + DM", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      failEphemeral: true,
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(groupMessageUpdate("/predict", -1_000, 700, true));
+    const publicSends = sendsTo(harness, -1_000).filter(
+      (call) => !call.payload.ephemeral_message_parameters,
+    );
+    expect(publicSends.length).toBe(1);
+    expect(String(publicSends[0]!.payload.text ?? "")).toContain("private chat");
+
+    const dm = sendsTo(harness, DM_USER_ID);
+    expect(dm.length).toBe(1);
+    expect(String(dm[0]!.payload.text ?? "")).toContain("Bitcoin");
+    expect(harness.warnings.join("\n")).toContain("predict ephemeral reply failed");
+  });
+
+  test("DM failure still leaves the public hint and logs a warning", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      failDm: true,
+    });
+    await harness.bot.init();
+
+    await harness.bot.handleUpdate(groupMessageUpdate("/predict"));
+    const group = sendsTo(harness, -1_000);
+    expect(group.length).toBe(1);
+    expect(String(group[0]!.payload.text ?? "")).toContain("private chat");
+    // The DM attempt is made (and recorded) but the delivery failed.
+    expect(
+      harness.calls.some(
+        (call) =>
+          call.method === "sendMessage" && call.payload.chat_id === DM_USER_ID,
+      ),
+    ).toBe(true);
+    expect(harness.warnings.join("\n")).toContain("predict DM delivery failed");
+  });
+
+  test("group /predict with no prediction service is disabled and observable", async () => {
+    const harness = makeTelegram({ on: false });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(groupMessageUpdate("/predict"));
+    const texts = harness.calls
+      .filter((call) => call.method === "sendMessage")
+      .map((call) => String(call.payload.text ?? ""));
+    expect(texts.some((text) => text.includes("disabled"))).toBe(true);
+  });
+});
+
+describe("Telegram command registration at boot (Phase 10)", () => {
+  test("registerCommands registers predict without any update", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+
+    await harness.registerCommands();
+
+    const call = harness.calls.find((entry) => entry.method === "setMyCommands");
+    expect(call).toBeDefined();
+    const names = ((call!.payload.commands ?? []) as Array<Record<string, unknown>>).map(
+      (command) => String(command.command),
+    );
+    expect(names).toContain("predict");
+    // Boot-time registration must not require an update to arrive.
+    expect(harness.calls.some((entry) => entry.method === "getUpdates")).toBe(false);
+  });
+
+  test("start() registers commands via the bounded boot path", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+    await harness.start();
+    expect(harness.calls.some((entry) => entry.method === "setMyCommands")).toBe(
+      true,
+    );
+  });
+
+  test("setMyCommands 400 on is_ephemeral retries without it and warns", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      failEphemeralCommands: true,
+    });
+
+    await harness.registerCommands();
+
+    const registrationCalls = harness.calls.filter(
+      (entry) => entry.method === "setMyCommands",
+    );
+    expect(registrationCalls).toHaveLength(2);
+    const first = (registrationCalls[0]!.payload.commands ?? []) as Array<
+      Record<string, unknown>
+    >;
+    const second = (registrationCalls[1]!.payload.commands ?? []) as Array<
+      Record<string, unknown>
+    >;
+    expect(first.some((command) => command.is_ephemeral)).toBe(true);
+    expect(second.every((command) => !("is_ephemeral" in command))).toBe(true);
+    expect(harness.warnings.join("\n")).toContain("without ephemeral support");
+  });
+});
+
+describe("prediction wiring composition (Phase 10)", () => {
+  test("enabled: the SAME prediction instance reaches both bot factories", async () => {
+    const { service, calls } = makePrediction();
+
+    // The single source of truth used by `src/index.ts`.
+    const wiring = buildPredictionWiring({ enabled: true, prediction: service });
+    expect(wiring.prediction).toBe(service);
+
+    // Telegram factory consumes the fragment and calls the SAME instance.
+    const tg = makeTelegram({ on: true, prediction: wiring.prediction });
+    await tg.bot.init();
+    await tg.bot.handleUpdate(privateMessageUpdate("/predict"));
+    expect(calls.trending).toBe(1);
+    expect(String(lastSend(tg)?.payload.text ?? "")).toContain("Bitcoin");
+
+    // Discord factory consumes the fragment and calls the SAME instance.
+    const { handlers } = makeDiscord({
+      on: true,
+      prediction: wiring.prediction,
+    });
+    const interaction = makeInteraction({
+      commandName: "predict",
+      options: makeOptions(),
+    });
+    await handlers.handleCommand(interaction as never);
+    expect(calls.trending).toBe(2);
+    expect(lastDiscordText(interaction)).toContain("Bitcoin");
+  });
+
+  test("disabled: no prediction key and both factories stay inert", async () => {
+    const { service, calls } = makePrediction();
+
+    // Even if a service were supplied, a disabled flag must not wire it.
+    const wiring = buildPredictionWiring({
+      enabled: false,
+      prediction: service,
+    });
+    expect(wiring.prediction).toBeUndefined();
+    expect("prediction" in wiring).toBe(false);
+
+    const tg = makeTelegram({ on: false, prediction: wiring.prediction });
+    await tg.bot.init();
+    await tg.bot.handleUpdate(privateMessageUpdate("/predict"));
+    expect(String(lastSend(tg)?.payload.text ?? "")).toContain("disabled");
+
+    const { handlers } = makeDiscord({
+      on: false,
+      prediction: wiring.prediction,
+    });
+    const interaction = makeInteraction({
+      commandName: "predict",
+      options: makeOptions(),
+    });
+    await handlers.handleCommand(interaction as never);
+    expect(lastDiscordText(interaction)).toContain("disabled");
+    expect(calls.trending).toBe(0);
+  });
+
+  // Backstop: a full `start()` runtime test would bind DB/RPC/HTTP, so the
+  // index→helper edge is asserted statically while the helper→factories edge
+  // above is a real runtime test.
+  test("src/index.ts spreads the shared wiring into BOTH factories (static backstop)", async () => {
+    const source = await Bun.file(`${ROOT}/src/index.ts`).text();
+    expect(source).toContain("createMarketFromSpec");
+    expect(source).toContain("buildPredictionWiring");
+    // Built once from the flag + the single shared service.
+    expect(source).toContain("enabled: config.JUP_PREDICT_ENABLED");
+
+    const tgStart = source.indexOf("createTelegramBot(config");
+    const tgEnd = source.indexOf("authorityOps:", tgStart);
+    expect(tgStart).toBeGreaterThan(-1);
+    expect(tgEnd).toBeGreaterThan(tgStart);
+    expect(source.slice(tgStart, tgEnd)).toContain("...predictionWiring");
+
+    const dcStart = source.indexOf("createDiscordBot(");
+    const dcEnd = source.indexOf("claimWinnings: (request)", dcStart);
+    expect(dcStart).toBeGreaterThan(-1);
+    expect(dcEnd).toBeGreaterThan(dcStart);
+    expect(source.slice(dcStart, dcEnd)).toContain("...predictionWiring");
   });
 });
 
@@ -854,7 +1205,40 @@ describe("static audits", () => {
     expect(offenders).toEqual([]);
   });
 
-  test("prohibited files are untouched vs HEAD", () => {
+  // Six Phase 10 prohibited files + the canonical-invariant file. A SHA-256
+  // content guard fails on ANY change (committed or uncommitted), independent
+  // of working-tree/HEAD state. `src/core/pythCreateSpec.ts` is explicitly
+  // allowed to change in Phase 10 and is NOT protected here.
+  const PROTECTED_FILE_HASHES: Record<string, string> = {
+    "src/db/schema.ts":
+      "908ff7a497e98a77a837405dd1ae8388ab2328e937940306b146a9738fe5c11b",
+    "package.json":
+      "1765e3131180564658a834eddb7fe49de7496de25c627300598bc0888a7c9f59",
+    "bun.lock":
+      "349552a1969942778d2f3d9a3025dd1537a79c6d626d22dfe68ee462953e8e52",
+    "src/core/pmamm.ts":
+      "fe29340457097844fc133097f37d1d96c113291c33885708387fcc973cdfd083",
+    "src/workers/pythResolver.ts":
+      "f6ae630e08c7dd77808d4065cc1ae673647d06075dfa8da4bb331e060b9c24a3",
+    "src/core/autoClaim.ts":
+      "787d71549ee218840d7f72361e331c1c6da317fa55aea94abe44863e6ee0679d",
+    "src/core/canonical.ts":
+      "b814f2868a97795d8db0b7f5e51147333f9e5c8fb92b825fb4bdbb13a59aaeb7",
+  };
+
+  test("prohibited files are byte-identical to the Stage A baseline (sha256)", async () => {
+    expect(Object.keys(PROTECTED_FILE_HASHES)).toHaveLength(7);
+    const offenders: Array<{ file: string; expected: string; actual: string }> =
+      [];
+    for (const [file, expected] of Object.entries(PROTECTED_FILE_HASHES)) {
+      const bytes = await Bun.file(`${ROOT}/${file}`).arrayBuffer();
+      const actual = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+      if (actual !== expected) offenders.push({ file, expected, actual });
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  test("prohibited files have no working-tree diff vs HEAD", () => {
     const proc = Bun.spawnSync(
       [
         "git",
@@ -864,10 +1248,7 @@ describe("static audits", () => {
         "--name-only",
         "HEAD",
         "--",
-        "src/db/schema.ts",
-        "package.json",
-        "bun.lock",
-        "src/core/pmamm.ts",
+        ...Object.keys(PROTECTED_FILE_HASHES),
         "src/workers/cardBroadcaster.ts",
       ],
       { stdout: "pipe", stderr: "pipe" },
@@ -876,7 +1257,9 @@ describe("static audits", () => {
     expect(proc.stdout.toString().trim()).toBe("");
   });
 
-  test("Phase 7 sources/tests are preserved", () => {
+  test("Phase 7 feed source is preserved", () => {
+    // `pythFeeds.ts` is untouched by Phase 10. `pythCreateSpec.ts` is owned by
+    // Phase 10 (natural PRICE_PYTH + SOCIAL parsing) and is allowed to change.
     const proc = Bun.spawnSync(
       [
         "git",
@@ -887,59 +1270,10 @@ describe("static audits", () => {
         "HEAD",
         "--",
         "src/core/pythFeeds.ts",
-        "src/core/pythCreateSpec.ts",
       ],
       { stdout: "pipe", stderr: "pipe" },
     );
     expect(proc.exitCode).toBe(0);
     expect(proc.stdout.toString().trim()).toBe("");
-  });
-
-  // Phase 9 authorizes ONE guarded, fire-and-forget auto-payout hook in
-  // `pythResolver.ts`. Keep the original byte-equality protection for every
-  // other prohibited file, and replace the now-obsolete "pythResolver is
-  // untouched" assertion with a stronger one: the resolver diff must be a
-  // pure addition, small, and confined to that hook (never a deletion/edit of
-  // the normal path or loop).
-  test("pythResolver diff is the additive Phase 9 hook only", () => {
-    const numstat = Bun.spawnSync(
-      [
-        "git",
-        "-C",
-        ROOT,
-        "diff",
-        "--numstat",
-        "HEAD",
-        "--",
-        "src/workers/pythResolver.ts",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    expect(numstat.exitCode).toBe(0);
-    const [addedRaw, removedRaw] = numstat.stdout
-      .toString()
-      .trim()
-      .split(/\s+/);
-    const added = Number(addedRaw);
-    const removed = Number(removedRaw);
-    expect(added).toBeGreaterThan(0);
-    expect(added).toBeLessThanOrEqual(20);
-    expect(removed).toBe(0); // pure addition, no existing lines changed/removed
-
-    const diff = Bun.spawnSync(
-      [
-        "git",
-        "-C",
-        ROOT,
-        "diff",
-        "HEAD",
-        "--",
-        "src/workers/pythResolver.ts",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const text = diff.stdout.toString();
-    expect(text).toContain("Phase 9");
-    expect(text).toContain("onMarketResolved");
   });
 });
