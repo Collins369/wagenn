@@ -364,6 +364,16 @@ function makeTelegram(options: MakeTelegramOptions): TelegramHarness {
       }
       if (method === "sendMessage") {
         const ephemeral = Boolean(payload.ephemeral_message_parameters);
+        if (ephemeral && payload.chat_id === DM_USER_ID) {
+          // Telegram rejects ephemeral_message_parameters in a private chat
+          // (chat_id === the DM user). Model that failure so the private
+          // /predict confirm flow cannot silently regress to ephemeral sends.
+          throw {
+            error_code: 400,
+            description:
+              "Bad Request: ephemeral messages are not supported in this chat",
+          };
+        }
         if (ephemeral && failEphemeral) {
           throw {
             error_code: 400,
@@ -867,17 +877,32 @@ describe("Telegram prediction flow", () => {
 
     await harness.bot.handleUpdate(callbackUpdate(yes5!.callback_data));
     const ticket = lastSend(harness);
+    // Private-DM ticket: a normal HTML message (never an ephemeral send, which
+    // Telegram rejects in a private chat) that still carries the actions.
+    expect(ticket?.payload.chat_id).toBe(DM_USER_ID);
+    expect(ticket?.payload.ephemeral_message_parameters).toBeUndefined();
+    expect(ticket?.payload.parse_mode).toBe("HTML");
     expect(String(ticket?.payload.text ?? "")).toContain("Confirm prediction buy");
     expect(String(ticket?.payload.text ?? "")).toContain("SOL network fee");
     const confirm = buttonWithText(ticket, "Confirm");
     const cancel = buttonWithText(ticket, "Cancel");
     expect(confirm?.callback_data.startsWith("j:")).toBe(true);
     expect(cancel?.callback_data.startsWith("j:")).toBe(true);
+    const actionButtons = callbackButtons(ticket).filter(
+      (b) => b.text.includes("Confirm") || b.text.includes("Cancel"),
+    );
+    expect(actionButtons.length).toBe(2);
+    expect(actionButtons.every((b) => b.callback_data.startsWith("j:"))).toBe(
+      true,
+    );
+    // The private path never consults or trips the group-only breaker.
+    expect(harness.warnings.join("\n")).not.toContain("breaker tripped");
 
     await harness.bot.handleUpdate(callbackUpdate(confirm!.callback_data));
     expect(calls.prepare).toBe(1);
     expect(calls.submit).toBe(1);
-    expect(harness.calls.some((c) => c.method === "deleteEphemeralMessage")).toBe(true);
+    // No ephemeral message exists in the private DM, so nothing is deleted.
+    expect(harness.calls.some((c) => c.method === "deleteEphemeralMessage")).toBe(false);
     expect(String(lastSend(harness)?.payload.text ?? "")).toContain("Prediction order submitted");
     expect(String(lastSend(harness)?.payload.text ?? "")).toContain("solscan.io/tx/Sig111");
 
@@ -886,7 +911,7 @@ describe("Telegram prediction flow", () => {
     expect(calls.submit).toBe(1);
   });
 
-  test("cancel deletes the ephemeral quote and never executes", async () => {
+  test("cancel in a private DM leaves no ephemeral quote and never executes", async () => {
     const { service, calls } = makePrediction();
     const harness = makeTelegram({ on: true, prediction: service });
     await harness.bot.init();
@@ -906,7 +931,8 @@ describe("Telegram prediction flow", () => {
 
     expect(calls.submit).toBe(0);
     expect(calls.prepare).toBe(0);
-    expect(harness.calls.some((c) => c.method === "deleteEphemeralMessage")).toBe(true);
+    // Private DM: no ephemeral message was created, so none is deleted.
+    expect(harness.calls.some((c) => c.method === "deleteEphemeralMessage")).toBe(false);
   });
 
   test("Kalshi market hides buy buttons", async () => {

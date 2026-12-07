@@ -885,3 +885,42 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to offline/static/fake-seam evidence).** Stage C gate PASS; all executable/static gates green.
 - **Smallest next action:** authorized `$0` `simulateTransaction` for a fresh 0-SOL user on a seeded market with 1.4M CU; log `unitsConsumed`/error; then a single `$2` live Co-Host canary and resolution/auto-settlement canary. No push/deploy/mainnet/bot action performed.
+
+---
+
+## [2026-12-07] Phase 16 — Ephemeral Private-DM Formatting & Buttons Fix (`PASS` bounded — offline/static/fake seams; live Telegram NOT VERIFIED)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Fix `sendEphemeral` in `src/bots/telegram.ts` so private-DM confirmation tickets (notably `/predict` buy confirm) render as normal HTML messages with clickable inline buttons, never pass `ephemeral_message_parameters`, and never trip/consult the group-only ephemeral breaker. Group fallback DMs must preserve HTML + buttons; group zero-leak semantics must remain intact.
+- **Scope:** ONLY `src/bots/telegram.ts` (`sendDm`, `sendEphemeral`) plus focused tests in `tests/`. Zero new commands/features/UX redesign/schema/package changes; no live bots/txs/pushes.
+- **Baseline:** HEAD `308381d`, clean worktree; `bun run typecheck` exit 0; full `bun test` = **1027 pass / 0 fail / 5789 expect / 45 files**.
+
+### 2. Root Cause & Implementation
+- **Root cause (PROVEN from code):** `sendEphemeral` always sent `ephemeral_message_parameters`. Telegram rejects that in private chats; the `catch` fallback called `showAlert` + `sendDm(ctx, text)`, and `sendDm` sent plain text with no `parse_mode`/`reply_markup` — so HTML tags showed raw and Confirm/Cancel buttons vanished.
+- **Fix:** New private branch placed **before** the breaker check: sends `ctx.api.sendMessage(chatId, text, { parse_mode:"HTML", ...(buttons.length>0 ? {reply_markup: toInlineKeyboard(buttons)} : {}) })`, safely answers the callback, returns `null`; no ephemeral params, no streak/breaker mutation. Catch and already-tripped-breaker branches now `sendDm(..., { parseMode:"HTML", buttons })`; breaker keeps `showAlert`. `sendDm` gained optional `{parseMode?, buttons?}` while its no-options path remains the exact original 2-arg call for ~30 plain call sites.
+- **Excluded:** `sendPredictEphemeral` and `issueConfirmQuoteForCommand` (already private-guarded; group-only ephemeral senders) untouched.
+- **Caller safety:** all 9 `sendEphemeral` sites null-safe; `deleteEphemeral` early-returns without a numeric `ephemeralMessageId`; `attachMeta` only on non-null.
+
+### 3. Files Changed
+- **Source:** `src/bots/telegram.ts` — `sendDm` (513–537), `sendEphemeral` (558–622); group ephemeral send block byte-identical.
+- **Tests:** `tests/jupPredict.bots.test.ts` (private harness rejects private ephemeral sends; private ticket asserts HTML + Confirm/Cancel + no ephemeral params + no breaker trip; two mandated `deleteEphemeralMessage true→false` flips); `tests/phase2.telegram.test.ts` (group fallback rich-DM assertions; new tripped-breaker regression test).
+- **Docs:** `docs/reports/phase_16_stage_a_report.md`, `_stage_b_report.md`, `_stage_c_report.md`, `phase_16_report.md`; this memory entry.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **1028 pass / 0 fail / 5809 expect() / 45 files** (baseline +1 = one new breaker test).
+- Focused 5-file (changed + phase11/14/15 regression) → **163 pass / 0 fail / 723 expect() / 5 files**.
+- Changed 2-file → **129 pass / 0 fail / 571 expect() / 2 files**.
+- `git diff --stat` → **3 files changed, +156 / −6**; `git diff --name-only` exactly the 3 authorized files; no package/schema/bun.lock/config/docs product changes.
+- Pre-fix relevance probe (build-worker): 2 suites against reverted HEAD → **7 fail / 122 pass**, including private flow + strengthened group fallback + breaker tests; fixed source restored and SHA-256 verified.
+- Stage C independent verification: PASS recommendation; group ephemeral block extracted as IDENTICAL vs HEAD; no skip/only/any/ts-ignore; no live/network/tx operations.
+
+### 5. Findings & Dispositions
+- **Private-DM bug (F16): CLOSED** — HTML + buttons preserved in private sends, zero ephemeral params, no breaker trip; group catch/breaker fallbacks deliver rich DMs with zero group leak.
+- **F16-C7 extra Co-Host "Use /join …" DM on `null`: DEFERRED** — pre-existing at HEAD (private catch also returned null), not a regression; out of scope.
+- **F16-C8 private tickets not tracked for delete/edit, tokens expire 60 s: DEFERRED (intended)** — consequence of returning null for normal messages.
+- **Live Telegram provider acceptance of private HTML + inline keyboard: BLOCKED/UNVERIFIED** — no live authorization; evidence tier is offline fakes + existing in-repo private HTML send patterns.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static/fake-seam evidence).** All executable gates green; independent review PASS; no material unresolved in-scope finding.
+- **Smallest next action:** with explicit authorization, run one live private-DM `/predict` buy-ticket canary to confirm Telegram accepts the HTML + Confirm/Cancel keyboard; no push/deploy/bot/tx performed. No in-scope code work remains.

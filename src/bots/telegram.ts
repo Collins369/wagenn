@@ -510,11 +510,30 @@ export function createTelegramBot(
     };
   }
 
-  async function sendDm(ctx: Context, text: string): Promise<void> {
+  async function sendDm(
+    ctx: Context,
+    text: string,
+    options?: { parseMode?: "HTML"; buttons?: CardButton[][] },
+  ): Promise<void> {
     const userId = ctx.from?.id;
     if (userId == null) return;
+    const parseMode = options?.parseMode;
+    const buttons = options?.buttons;
     try {
-      await ctx.api.sendMessage(userId, text);
+      if (
+        parseMode === undefined &&
+        (buttons === undefined || buttons.length === 0)
+      ) {
+        // Plain-text path: byte-identical to the original 2-arg call.
+        await ctx.api.sendMessage(userId, text);
+      } else {
+        await ctx.api.sendMessage(userId, text, {
+          ...(parseMode !== undefined ? { parse_mode: parseMode } : {}),
+          ...(buttons !== undefined && buttons.length > 0
+            ? { reply_markup: toInlineKeyboard(buttons) }
+            : {}),
+        });
+      }
     } catch {
       // DM delivery is best-effort; never fall back to the public chat.
     }
@@ -544,9 +563,27 @@ export function createTelegramBot(
     const callback = ctx.callbackQuery;
     const chatId = ctx.chat?.id;
     if (!callback || chatId == null) return null;
+    if (ctx.chat?.type === "private") {
+      // Private chats reject ephemeral_message_parameters. Send a normal
+      // HTML message with the inline keyboard instead, and never consult or
+      // mutate the group-only breaker/streak.
+      try {
+        await ctx.api.sendMessage(chatId, text, {
+          parse_mode: "HTML",
+          ...(buttons && buttons.length > 0
+            ? { reply_markup: toInlineKeyboard(buttons) }
+            : {}),
+        });
+      } catch {
+        // Best-effort; never fall back to the public chat.
+      }
+      await ctx.answerCallbackQuery().catch(() => {});
+      return null;
+    }
     if (ephemeralBreakerTripped) {
       // Process-wide breaker: never attempt ephemeral sends again this session.
       await showAlert(ctx, text);
+      await sendDm(ctx, text, { parseMode: "HTML", buttons });
       return null;
     }
     try {
@@ -579,7 +616,7 @@ export function createTelegramBot(
       }
       // ZERO-LEAK fallback: answerCallbackQuery(show_alert) or private DM only.
       await showAlert(ctx, text);
-      await sendDm(ctx, text);
+      await sendDm(ctx, text, { parseMode: "HTML", buttons });
       return null;
     }
   }

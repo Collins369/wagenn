@@ -1284,6 +1284,29 @@ describe("ephemeral zero-leak fallback", () => {
     );
     expect(publicSends).toEqual([]);
 
+    // The private fallback must keep the presentation (HTML + confirm buttons)
+    // so the user can still finish the wager from the DM.
+    const dmConfirm = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.chat_id === 700 &&
+        String(entry.payload.text ?? "").includes("Confirm wager"),
+    );
+    expect(dmConfirm).toBeDefined();
+    expect(dmConfirm!.payload.parse_mode).toBe("HTML");
+    const dmRows = (
+      dmConfirm!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard;
+    expect(dmRows[0]!.map((button) => button.text)).toEqual([
+      "✅ Confirm",
+      "❌ Cancel",
+    ]);
+    for (const button of dmRows[0]!) {
+      expect(button.callback_data).toBeTruthy();
+    }
+
     const alerts = harness.calls.filter(
       (entry) => entry.method === "answerCallbackQuery",
     );
@@ -1298,6 +1321,70 @@ describe("ephemeral zero-leak fallback", () => {
         expect(alert.payload.text ?? "").toBe("");
       }
     }
+  });
+
+  test("tripped breaker DMs the HTML confirm buttons and never leaks to the group", async () => {
+    const GROUP_ID = -1_000;
+    const harness = makeHarness({ db: {} });
+    harness.setEphemeralFailure(true);
+    await harness.bot.init();
+
+    // Two permanent ephemeral rejections trip the process-wide breaker.
+    for (let i = 0; i < 2; i += 1) {
+      await harness.bot.handleUpdate(
+        callbackUpdate("b:WGN-AB12:YES:2000000", GROUP_ID, 700, true),
+      );
+    }
+
+    // Inspect only the post-trip attempt.
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("b:WGN-AB12:YES:2000000", GROUP_ID, 700, true),
+    );
+
+    // Breaker short-circuit: no ephemeral send is even attempted. The fake
+    // records each call before throwing, so an attempt would be visible.
+    expect(
+      harness.calls.filter(
+        (entry) =>
+          entry.method === "sendMessage" &&
+          entry.payload.ephemeral_message_parameters != null,
+      ),
+    ).toEqual([]);
+
+    // Zero group leak.
+    expect(
+      harness.calls.filter(
+        (entry) =>
+          entry.method === "sendMessage" && entry.payload.chat_id === GROUP_ID,
+      ),
+    ).toEqual([]);
+
+    // Exactly one private DM, still carrying the HTML confirm keyboard.
+    const dms = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" && entry.payload.chat_id === 700,
+    );
+    expect(dms.length).toBe(1);
+    expect(dms[0]!.payload.parse_mode).toBe("HTML");
+    expect(String(dms[0]!.payload.text ?? "")).toContain("Confirm wager");
+    const rows = (
+      dms[0]!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      }
+    ).inline_keyboard;
+    expect(rows[0]!.map((button) => button.text)).toEqual([
+      "✅ Confirm",
+      "❌ Cancel",
+    ]);
+    for (const button of rows[0]!) {
+      expect(button.callback_data).toBeTruthy();
+    }
+
+    // The tap is still acknowledged.
+    expect(
+      harness.calls.some((entry) => entry.method === "answerCallbackQuery"),
+    ).toBe(true);
   });
 });
 
