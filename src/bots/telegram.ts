@@ -90,6 +90,30 @@ import {
   resolveSocialMarket as defaultResolveSocialMarket,
   type ResolveSocialMarketResult,
 } from "./authorityOps";
+import {
+  JupPredictError,
+  assertBuyGuards,
+  type JupPredictBotPort,
+  type JupPredictEvent,
+  type JupPredictMarket,
+  type JupPredictPosition,
+} from "../core/jupPredict";
+import {
+  PredictTokenStore,
+  encodePredictCallback,
+  parsePredictCallback,
+  type PredictTokenEntry,
+} from "./predictTokens";
+import {
+  renderEventList,
+  renderMarketCard,
+  renderMarketList,
+  renderPortfolioBlock,
+  renderTicket,
+  type PredictEventListItem,
+  type PredictMarketListItem,
+  type PredictPortfolioLineView,
+} from "./predictUi";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -224,6 +248,11 @@ export interface TelegramBotDeps {
     messageId: number;
     rendered: { text: string; buttons: CardButton[][] };
   }) => Promise<unknown>;
+  /**
+   * Injected Jupiter Prediction service (Phase 8). Receives no key material.
+   * Present only when `JUP_PREDICT_ENABLED=true`.
+   */
+  readonly prediction?: JupPredictBotPort;
 }
 
 export interface TelegramBotHandle {
@@ -319,6 +348,9 @@ export function createTelegramBot(
   const nonceStore = deps.nonceStore ?? new ConfirmNonceStore();
   const linkCodes = deps.linkCodes ?? new LinkCodeStore();
   const logger = deps.logger;
+  const predictEnabled =
+    config.JUP_PREDICT_ENABLED === true && deps.prediction !== undefined;
+  const predictTokens = new PredictTokenStore({ now });
 
   let ephemeralUnsupportedStreak = 0;
   let ephemeralBreakerTripped = false;
@@ -2243,6 +2275,577 @@ export function createTelegramBot(
     await markActivity(ctx, market.marketPda);
   }
 
+  // -------------------------------------------------------------------------
+  // Jupiter Prediction (Phase 8)
+  // -------------------------------------------------------------------------
+
+  function predictDisabledText(): string {
+    return "Jupiter Prediction is disabled (JUP_PREDICT_ENABLED=false).";
+  }
+
+  function issuePredictToken(
+    userId: string,
+    action: "event" | "market" | "ticket" | "buy" | "sell" | "claim" | "cancel" | "page",
+    payload: Record<string, unknown>,
+  ): string {
+    return encodePredictCallback(
+      predictTokens.issue({ platform: "TELEGRAM", userId, action, payload }),
+    );
+  }
+
+  async function sendPredictRendered(
+    ctx: Context,
+    rendered: { text: string; buttons: CardButton[][] },
+  ): Promise<void> {
+    await ctx.reply(rendered.text, {
+      parse_mode: "HTML",
+      ...(rendered.buttons.length > 0
+        ? { reply_markup: toInlineKeyboard(rendered.buttons) }
+        : {}),
+    });
+  }
+
+  function predictErrorCode(error: unknown): string {
+    return error instanceof JupPredictError ? error.code : "UNKNOWN";
+  }
+
+  async function replyPredictError(
+    ctx: Context,
+    error: unknown,
+  ): Promise<void> {
+    logger?.warn?.("telegram: prediction failed", {
+      code: predictErrorCode(error),
+    });
+    const message =
+      error instanceof JupPredictError
+        ? error.message
+        : "Prediction request failed. Please try again.";
+    if (ctx.callbackQuery) await showAlert(ctx, message);
+    else await ctx.reply(message);
+  }
+
+  function withPredictTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timeout")), ms);
+      (timer as { unref?: () => void }).unref?.();
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  function predictionPositionTitle(
+    position: JupPredictPosition,
+  ): string | undefined {
+    const meta = position.marketMetadata ?? position.eventMetadata;
+    if (meta && typeof meta === "object") {
+      const record = meta as Record<string, unknown>;
+      for (const key of ["title", "question", "marketTitle", "name"]) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim().length > 0) {
+          return value;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async function sendPredictEvents(
+    ctx: Context,
+    userId: string,
+    events: readonly JupPredictEvent[],
+    heading?: string,
+  ): Promise<void> {
+    const items: PredictEventListItem[] = events.map((event) => ({
+      eventId: event.eventId,
+      title: event.title,
+      category: event.category,
+      volumeUsdE6: event.volumeUsdE6,
+      marketCount: event.markets.length,
+      callback: issuePredictToken(userId, "event", {
+        eventId: event.eventId,
+        eventTitle: event.title,
+      }),
+    }));
+    const rendered = renderEventList(items, {
+      platform: "TELEGRAM",
+      ...(heading ? { heading } : {}),
+    });
+    await sendPredictRendered(ctx, rendered);
+  }
+
+  async function handlePredictCommand(
+    ctx: Context,
+    rawArgs?: string,
+  ): Promise<void> {
+    if (!predictEnabled || !deps.prediction) {
+      await ctx.reply(predictDisabledText());
+      return;
+    }
+    if (ctx.chat?.type !== "private") {
+      await sendDm(ctx, "Open /predict in a private chat with me.");
+      return;
+    }
+    const from = ctx.from;
+    if (!from) return;
+    const query = (
+      rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "")
+    ).trim();
+    try {
+      if (query.length > 0) {
+        const events = await deps.prediction.searchEvents({
+          query,
+          limit: 10,
+        });
+        await sendPredictEvents(
+          ctx,
+          String(from.id),
+          events,
+          `🔎 Results for “${query}”`,
+        );
+      } else {
+        const events = await deps.prediction.getTrendingEvents({ limit: 10 });
+        await sendPredictEvents(ctx, String(from.id), events);
+      }
+    } catch (error) {
+      await replyPredictError(ctx, error);
+    }
+  }
+
+  async function handlePredictEvent(
+    ctx: Context,
+    entry: PredictTokenEntry,
+    userId: string,
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    const eventId = String(entry.binding.payload.eventId ?? "");
+    if (!eventId) {
+      await showAlert(ctx, "This event is no longer available.");
+      return;
+    }
+    try {
+      const event = await deps.prediction.getEvent(eventId, {
+        includeMarkets: true,
+      });
+      const markets: PredictMarketListItem[] = event.markets.map((market) => ({
+        marketId: market.marketId,
+        title: market.title,
+        provider: market.provider,
+        status: market.status,
+        buyYesPriceUsdE6: market.pricing.buyYesPriceUsdE6,
+        callback: issuePredictToken(userId, "market", {
+          marketId: market.marketId,
+          provider: market.provider,
+          eventTitle: event.title,
+        }),
+      }));
+      await sendPredictRendered(
+        ctx,
+        renderMarketList(markets, {
+          platform: "TELEGRAM",
+          heading: event.title,
+        }),
+      );
+    } catch (error) {
+      await replyPredictError(ctx, error);
+    }
+  }
+
+  function marketPayload(
+    market: JupPredictMarket,
+    eventTitle: string | undefined,
+  ): Record<string, unknown> {
+    return {
+      marketId: market.marketId,
+      provider: market.provider,
+      status: market.status,
+      eventTitle: eventTitle ?? "",
+      marketTitle: market.title,
+    };
+  }
+
+  async function handlePredictMarket(
+    ctx: Context,
+    payload: Record<string, unknown>,
+    userId: string,
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    const marketId = String(payload.marketId ?? "");
+    if (!marketId) {
+      await showAlert(ctx, "This market is no longer available.");
+      return;
+    }
+    try {
+      const market = await deps.prediction.getMarket(marketId);
+      const eventTitle =
+        typeof payload.eventTitle === "string" && payload.eventTitle.length > 0
+          ? payload.eventTitle
+          : undefined;
+      const callbacks: {
+        buyYes5?: string;
+        buyYes10?: string;
+        buyNo5?: string;
+        buyNo10?: string;
+      } = {};
+      if (market.provider !== "kalshi" && market.status === "open") {
+        callbacks.buyYes5 = issuePredictToken(userId, "ticket", {
+          ...marketPayload(market, eventTitle),
+          isYes: true,
+          amountUsdcE6: "5000000",
+        });
+        callbacks.buyYes10 = issuePredictToken(userId, "ticket", {
+          ...marketPayload(market, eventTitle),
+          isYes: true,
+          amountUsdcE6: "10000000",
+        });
+        callbacks.buyNo5 = issuePredictToken(userId, "ticket", {
+          ...marketPayload(market, eventTitle),
+          isYes: false,
+          amountUsdcE6: "5000000",
+        });
+        callbacks.buyNo10 = issuePredictToken(userId, "ticket", {
+          ...marketPayload(market, eventTitle),
+          isYes: false,
+          amountUsdcE6: "10000000",
+        });
+      }
+      const view = {
+        marketId: market.marketId,
+        eventTitle,
+        title: market.title,
+        provider: market.provider,
+        status: market.status,
+        buyYesPriceUsdE6: market.pricing.buyYesPriceUsdE6,
+        buyNoPriceUsdE6: market.pricing.buyNoPriceUsdE6,
+        ...(market.closeTimeSecs != null
+          ? { closeTimeSecs: market.closeTimeSecs }
+          : {}),
+      };
+      await sendPredictRendered(
+        ctx,
+        renderMarketCard(view, callbacks, { platform: "TELEGRAM" }),
+      );
+    } catch (error) {
+      await replyPredictError(ctx, error);
+    }
+  }
+
+  async function handlePredictTicket(
+    ctx: Context,
+    entry: PredictTokenEntry,
+    userId: string,
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    const payload = entry.binding.payload;
+    const marketId = String(payload.marketId ?? "");
+    const provider = String(payload.provider ?? "polymarket");
+    const isYes = payload.isYes === true;
+    const amountUsdcE6 = BigInt(String(payload.amountUsdcE6 ?? "0"));
+    const eventTitle =
+      typeof payload.eventTitle === "string" && payload.eventTitle.length > 0
+        ? payload.eventTitle
+        : undefined;
+
+    const user = await loadUser(BigInt(userId));
+    if (!user?.walletPubkey) {
+      await showAlert(ctx, "Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+
+    let market: JupPredictMarket;
+    try {
+      market = await deps.prediction.getMarket(marketId);
+    } catch (error) {
+      await replyPredictError(ctx, error);
+      return;
+    }
+
+    try {
+      assertBuyGuards({
+        status: market.status,
+        provider: market.provider || provider,
+        depositUsdcE6: amountUsdcE6,
+        maxTxUsdcE6: user.maxTxUsdcE6,
+        devSafetyCaps: config.devSafetyCaps,
+        liveTradingEnabled: config.liveTradingEnabled,
+      });
+    } catch (error) {
+      await showAlert(ctx, (error as Error).message);
+      return;
+    }
+
+    const price = isYes
+      ? market.pricing.buyYesPriceUsdE6
+      : market.pricing.buyNoPriceUsdE6;
+    const estimatedContractsMicro =
+      price != null && price > 0n
+        ? (amountUsdcE6 * 1_000_000n) / price
+        : null;
+
+    const buyToken = predictTokens.issue({
+      platform: "TELEGRAM",
+      userId,
+      action: "buy",
+      payload: {
+        ...marketPayload(market, eventTitle),
+        isYes,
+        amountUsdcE6: amountUsdcE6.toString(),
+      },
+    });
+    const cancelToken = predictTokens.issue({
+      platform: "TELEGRAM",
+      userId,
+      action: "cancel",
+      payload: { buyToken },
+    });
+
+    const rendered = renderTicket(
+      {
+        eventTitle,
+        marketTitle: market.title,
+        provider: market.provider,
+        side: isYes ? "YES" : "NO",
+        amountUsdcE6,
+        priceUsdE6: price,
+        estimatedContractsMicro,
+        feeUsdcE6: null,
+      },
+      {
+        confirm: encodePredictCallback(buyToken),
+        cancel: encodePredictCallback(cancelToken),
+      },
+      { platform: "TELEGRAM" },
+    );
+
+    const sent = await sendEphemeral(ctx, rendered.text, rendered.buttons);
+    if (sent?.ephemeralMessageId != null && ctx.from && ctx.chat?.id != null) {
+      const meta = {
+        ephemeralMessageId: sent.ephemeralMessageId,
+        receiverUserId: ctx.from.id,
+        chatId: ctx.chat.id,
+      };
+      predictTokens.attachMeta(buyToken, meta);
+      predictTokens.attachMeta(cancelToken, meta);
+    }
+  }
+
+  async function handlePredictBuy(
+    ctx: Context,
+    entry: PredictTokenEntry,
+    userId: string,
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    await deleteEphemeral(ctx, entry.meta);
+    const payload = entry.binding.payload;
+    const marketId = String(payload.marketId ?? "");
+    const provider = String(payload.provider ?? "polymarket");
+    const isYes = payload.isYes === true;
+    const amountUsdcE6 = BigInt(String(payload.amountUsdcE6 ?? "0"));
+
+    const user = await loadUser(BigInt(userId));
+    if (!user?.walletPubkey) {
+      await showAlert(ctx, "Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+
+    try {
+      const market = await deps.prediction.getMarket(marketId);
+      const build = await deps.prediction.prepareBuyOrder({
+        ownerPubkey: user.walletPubkey,
+        market: { marketId: market.marketId, status: market.status },
+        provider: market.provider || provider,
+        isYes,
+        depositUsdcE6: amountUsdcE6,
+        userMaxTxUsdcE6: user.maxTxUsdcE6,
+      });
+      const result = await deps.prediction.submitOrder(build, user.id);
+
+      let orderStatus: string | null = null;
+      if (build.orderPubkey) {
+        try {
+          orderStatus = (
+            await deps.prediction.getOrderStatus(build.orderPubkey)
+          ).status;
+        } catch {
+          orderStatus = null;
+        }
+      }
+
+      const lines = [
+        "✅ Prediction order submitted",
+        "",
+        market.title,
+        `${isYes ? "🟢 YES" : "🔴 NO"} · ${formatUsdc(amountUsdcE6)}`,
+      ];
+      if (orderStatus) lines.push(`Order: ${orderStatus}`);
+      lines.push(`Tx: https://solscan.io/tx/${result.signature}`);
+      await ctx.reply(lines.join("\n"));
+    } catch (error) {
+      await replyPredictError(ctx, error);
+    }
+  }
+
+  async function handlePredictPositionAction(
+    ctx: Context,
+    entry: PredictTokenEntry,
+    userId: string,
+    kind: "sell" | "claim",
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    const payload = entry.binding.payload;
+    if (String(payload.provider ?? "") === "kalshi") {
+      await showAlert(ctx, "Kalshi sell/claim is not available yet.");
+      return;
+    }
+    const positionPubkey = String(payload.positionPubkey ?? "");
+    if (!positionPubkey) {
+      await showAlert(ctx, "This position is no longer available.");
+      return;
+    }
+    const user = await loadUser(BigInt(userId));
+    if (!user?.walletPubkey) {
+      await showAlert(ctx, "Open /wallet in DM to create or import a wallet first.");
+      return;
+    }
+    try {
+      const build =
+        kind === "sell"
+          ? await deps.prediction.buildClosePosition({
+              position: { positionPubkey },
+              ownerPubkey: user.walletPubkey,
+            })
+          : await deps.prediction.buildClaimPosition({
+              position: { positionPubkey },
+              ownerPubkey: user.walletPubkey,
+            });
+      const result = await deps.prediction.submitOrder(build, user.id);
+      await ctx.reply(
+        `✅ Prediction ${kind === "sell" ? "sell" : "claim"} submitted\nTx: https://solscan.io/tx/${result.signature}`,
+      );
+    } catch (error) {
+      await replyPredictError(ctx, error);
+    }
+  }
+
+  async function handlePredictCallback(
+    ctx: Context,
+    raw: string,
+  ): Promise<void> {
+    const from = ctx.from;
+    if (!from) {
+      await answerQuiet(ctx);
+      return;
+    }
+    if (ctx.chat?.type !== "private") {
+      await answerQuiet(ctx);
+      await sendDm(ctx, "Open /predict in a private chat with me.");
+      return;
+    }
+    const userId = String(from.id);
+    const parsed = parsePredictCallback(raw);
+    if (!parsed) {
+      await answerQuiet(ctx);
+      await showAlert(ctx, "This action is no longer available.");
+      return;
+    }
+    const probe = predictTokens.peek(parsed.token, {
+      platform: "TELEGRAM",
+      userId,
+    });
+    if (!probe) {
+      await answerQuiet(ctx);
+      await showAlert(ctx, "This quote expired. Open /predict again.");
+      return;
+    }
+    const action = probe.binding.action;
+
+    if (action === "event" || action === "market" || action === "page") {
+      await answerQuiet(ctx);
+      const entry = predictTokens.peek(parsed.token, {
+        platform: "TELEGRAM",
+        userId,
+        action,
+      });
+      if (!entry) return;
+      if (action === "event") {
+        await handlePredictEvent(ctx, entry, userId);
+      } else if (action === "market") {
+        await handlePredictMarket(ctx, entry.binding.payload, userId);
+      } else {
+        await handlePredictCommand(ctx, "");
+      }
+      return;
+    }
+
+    if (action === "ticket") {
+      await answerQuiet(ctx);
+      const entry = predictTokens.consume(parsed.token, {
+        platform: "TELEGRAM",
+        userId,
+        action: "ticket",
+      });
+      if (!entry) {
+        await showAlert(ctx, "This selection expired. Open /predict again.");
+        return;
+      }
+      await handlePredictTicket(ctx, entry, userId);
+      return;
+    }
+
+    if (action === "buy") {
+      await ctx
+        .answerCallbackQuery({ text: "Submitting…" })
+        .catch(() => undefined);
+      const entry = predictTokens.consume(parsed.token, {
+        platform: "TELEGRAM",
+        userId,
+        action: "buy",
+      });
+      if (!entry) {
+        await showAlert(ctx, "This quote expired. Request a fresh quote.");
+        return;
+      }
+      await handlePredictBuy(ctx, entry, userId);
+      return;
+    }
+
+    if (action === "cancel") {
+      await answerQuiet(ctx);
+      const entry = predictTokens.consume(parsed.token, {
+        platform: "TELEGRAM",
+        userId,
+        action: "cancel",
+      });
+      if (!entry) return;
+      const buyToken = entry.binding.payload.buyToken;
+      if (typeof buyToken === "string") predictTokens.release(buyToken);
+      await deleteEphemeral(ctx, entry.meta);
+      return;
+    }
+
+    if (action === "sell" || action === "claim") {
+      await answerQuiet(ctx);
+      const entry = predictTokens.consume(parsed.token, {
+        platform: "TELEGRAM",
+        userId,
+        action,
+      });
+      if (!entry) {
+        await showAlert(ctx, "This position action expired.");
+        return;
+      }
+      await handlePredictPositionAction(ctx, entry, userId, action);
+      return;
+    }
+  }
+
   async function handleCallback(ctx: Context): Promise<void> {
     const raw = ctx.callbackQuery?.data;
     // Wallet lifecycle callbacks use the dedicated `x:` namespace (never
@@ -2300,6 +2903,12 @@ export function createTelegramBot(
         return;
       }
       await handleWalletLifecycleCallback(ctx, raw);
+      return;
+    }
+    // Jupiter Prediction callbacks (`j:<token>`) are routed before the card
+    // codec so they can never be misinterpreted as PREDICT card actions.
+    if (typeof raw === "string" && raw.startsWith("j:")) {
+      await handlePredictCallback(ctx, raw);
       return;
     }
     const decoded = decodeCallbackData(raw);
@@ -2559,13 +3168,57 @@ export function createTelegramBot(
   }
 
   async function loadPortfolioSummary(
-    user: { id: string; walletPubkey?: string | null },
+    user: { id: string; walletPubkey?: string | null; tgId?: bigint | null },
   ): Promise<{ text: string; buttons: CardButton[][] }> {
     const data = await loadPortfolioData(user);
-    return {
-      text: formatPortfolioText(data.input),
-      buttons: data.buttons,
-    };
+    let text = formatPortfolioText(data.input);
+    const buttons: CardButton[][] = [...data.buttons];
+
+    // Phase 8: append Prediction lines/buttons only when enabled and only on
+    // success. A provider timeout/error appends NOTHING (byte-identical output).
+    if (predictEnabled && deps.prediction && user.walletPubkey) {
+      const predictUserId = String(user.tgId ?? "");
+      try {
+        const positions = await withPredictTimeout(
+          deps.prediction.getPositions(user.walletPubkey),
+          4_000,
+        );
+        const lines: PredictPortfolioLineView[] = positions.map((position) => {
+          const base = {
+            provider: position.provider,
+            side: position.isYes ? ("YES" as const) : ("NO" as const),
+            marketTitle: predictionPositionTitle(position),
+            contractsMicro: position.contractsMicro,
+            valueUsdE6: position.valueUsdE6,
+            status: position.status,
+            claimable: position.claimable,
+            claimed: position.claimed,
+          };
+          if (position.provider === "kalshi") return base;
+          const sellCallback = issuePredictToken(predictUserId, "sell", {
+            positionPubkey: position.positionPubkey,
+            provider: position.provider,
+          });
+          const claimCallback =
+            position.claimable && !position.claimed
+              ? issuePredictToken(predictUserId, "claim", {
+                  positionPubkey: position.positionPubkey,
+                  provider: position.provider,
+                })
+              : undefined;
+          return { ...base, sellCallback, claimCallback };
+        });
+        const rendered = renderPortfolioBlock(lines, { platform: "TELEGRAM" });
+        text = `${text}\n${rendered.text}`;
+        buttons.push(...rendered.buttons);
+      } catch (error) {
+        logger?.warn?.("telegram: prediction portfolio unavailable", {
+          code: predictErrorCode(error),
+        });
+      }
+    }
+
+    return { text, buttons };
   }
 
   // ---- command handlers ---------------------------------------------------
@@ -3408,6 +4061,9 @@ export function createTelegramBot(
       "/wallet — create/import/manage your wallet\n" +
       "/portfolio — view positions &amp; balances\n" +
       "/cap &lt;usd&gt; — set your per-transaction cap\n" +
+      (predictEnabled
+        ? "/predict [query] — browse Jupiter prediction markets\n"
+        : "") +
       "/create &lt;spec&gt; — create a market (operators)\n" +
       "/resolve &lt;code&gt; &lt;YES|NO&gt; — resolve a SOCIAL market (operators)\n" +
       "/link — link your Discord account\n" +
@@ -3732,6 +4388,11 @@ export function createTelegramBot(
       case "portfolio":
         await handlePortfolioCommand(ctx);
         return true;
+      case "predict":
+        // Always consumed here so flag-off `/predict` never falls through to
+        // the DM key-import parser.
+        await handlePredictCommand(ctx, args);
+        return true;
       case "cap":
         await handleCapCommand(ctx, args);
         return true;
@@ -3763,6 +4424,9 @@ export function createTelegramBot(
   bot.command("start", handleStartCommand);
   bot.command("wallet", handleWalletCommand);
   bot.command("portfolio", handlePortfolioCommand);
+  if (predictEnabled) {
+    bot.command("predict", (ctx) => handlePredictCommand(ctx));
+  }
   bot.command("cap", (ctx) => handleCapCommand(ctx));
   bot.command("create", (ctx) => handleCreateCommand(ctx));
   bot.command("wager", (ctx) => handleWagerCommand(ctx));
@@ -3821,6 +4485,15 @@ export function createTelegramBot(
           description: "View positions & balances",
           is_ephemeral: true,
         },
+        ...(predictEnabled
+          ? [
+              {
+                command: "predict",
+                description: "Browse Jupiter prediction markets",
+                is_ephemeral: true,
+              },
+            ]
+          : []),
         {
           command: "cap",
           description: "Set your per-transaction USDC cap",

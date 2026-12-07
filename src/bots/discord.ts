@@ -70,6 +70,7 @@ import {
   decodeCallbackData,
   encodeCallbackData,
   formatPortfolioText,
+  formatUsdc,
   renderDiscordMarketCard,
   resolveUsernameHandle,
   type CallbackPayload,
@@ -93,6 +94,29 @@ import {
   DiscordEditSkippedError,
   type DiscordCardApi,
 } from "../workers/cardBroadcaster";
+import {
+  JupPredictError,
+  assertBuyGuards,
+  type JupPredictBotPort,
+  type JupPredictEvent,
+  type JupPredictPosition,
+} from "../core/jupPredict";
+import {
+  PredictTokenStore,
+  encodePredictCallback,
+  parsePredictCallback,
+  type PredictTokenEntry,
+} from "./predictTokens";
+import {
+  renderEventList,
+  renderMarketCard,
+  renderMarketList,
+  renderPortfolioBlock,
+  renderTicket,
+  type PredictEventListItem,
+  type PredictMarketListItem,
+  type PredictPortfolioLineView,
+} from "./predictUi";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -252,6 +276,11 @@ export interface DiscordBotDeps {
     marketPda: string,
   ) => Promise<PoolState | null>;
   readonly liveTradingEnabled?: boolean;
+  /**
+   * Injected Jupiter Prediction service (Phase 8). Receives no key material.
+   * Present only when `JUP_PREDICT_ENABLED=true`.
+   */
+  readonly prediction?: JupPredictBotPort;
 }
 
 export interface DiscordHandlers {
@@ -314,8 +343,10 @@ export interface DiscordSlashCommand {
   options?: Array<Record<string, unknown>>;
 }
 
-/** Build the eight slash command definitions (parity with Telegram). */
-export function buildDiscordSlashCommands(): DiscordSlashCommand[] {
+/** Build the slash command definitions (parity with Telegram). */
+export function buildDiscordSlashCommands(
+  options: { includePredict?: boolean } = {},
+): DiscordSlashCommand[] {
   const wager = new SlashCommandBuilder()
     .setName("wager")
     .setDescription("Place a wager (min $10)")
@@ -412,7 +443,47 @@ export function buildDiscordSlashCommands(): DiscordSlashCommand[] {
         .setDescription("Link code from the Wagenn Telegram bot (/link)")
         .setRequired(false),
     );
-  return [wager, join, wallet, portfolio, cap, create, resolve, help, link].map(
+  const commands: Array<{ toJSON: () => unknown }> = [
+    wager,
+    join,
+    wallet,
+    portfolio,
+    cap,
+    create,
+    resolve,
+    help,
+    link,
+  ];
+  if (options.includePredict) {
+    commands.push(
+      new SlashCommandBuilder()
+        .setName("predict")
+        .setDescription("Browse Jupiter prediction markets")
+        .addStringOption((option) =>
+          option
+            .setName("query")
+            .setDescription("Search prediction markets")
+            .setRequired(false),
+        )
+        .addStringOption((option) =>
+          option
+            .setName("market")
+            .setDescription("Open a market by ID")
+            .setRequired(false),
+        )
+        .addStringOption((option) =>
+          option
+            .setName("provider")
+            .setDescription("Filter by provider")
+            .setRequired(false)
+            .addChoices(
+              { name: "Polymarket", value: "polymarket" },
+              { name: "Kalshi", value: "kalshi" },
+            ),
+        ),
+    );
+  }
+  return commands.map(
     (builder) => builder.toJSON() as unknown as DiscordSlashCommand,
   );
 }
@@ -423,8 +494,12 @@ export async function registerDiscordCommands(params: {
   appId: string;
   guildId?: string;
   commands?: DiscordSlashCommand[];
+  /** When true, include `/predict` (Phase 8). */
+  includePredict?: boolean;
 }): Promise<void> {
-  const body = params.commands ?? buildDiscordSlashCommands();
+  const body =
+    params.commands ??
+    buildDiscordSlashCommands({ includePredict: params.includePredict });
   const rest = new REST({ version: "10" }).setToken(params.token);
   if (params.guildId) {
     await rest.put(
@@ -680,6 +755,9 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
   const nonceStore = deps.nonceStore ?? new ConfirmNonceStore();
   const linkCodes = deps.linkCodes ?? new LinkCodeStore();
   const logger = deps.logger;
+  const predictEnabled =
+    deps.config.JUP_PREDICT_ENABLED === true && deps.prediction !== undefined;
+  const predictTokens = new PredictTokenStore({ now });
   const client =
     deps.client ??
     new Client({ intents: [GatewayIntentBits.Guilds] });
@@ -889,10 +967,638 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
     await deferEphemeral(interaction);
     const user = await loadUser(interaction.user.id);
     const input = await loadPortfolio(user);
+    let text = formatPortfolioText(input, { markup: "markdown" });
+    const components: unknown[] = [];
+
+    // Phase 8: append Prediction lines/buttons only on success. A provider
+    // timeout/error appends NOTHING (byte-identical output).
+    if (predictEnabled && deps.prediction && user?.walletPubkey) {
+      try {
+        const positions = await withPredictTimeout(
+          deps.prediction.getPositions(user.walletPubkey),
+          4_000,
+        );
+        const lines: PredictPortfolioLineView[] = positions.map((position) => {
+          const base = {
+            provider: position.provider,
+            side: position.isYes ? ("YES" as const) : ("NO" as const),
+            marketTitle: predictionPositionTitle(position),
+            contractsMicro: position.contractsMicro,
+            valueUsdE6: position.valueUsdE6,
+            status: position.status,
+            claimable: position.claimable,
+            claimed: position.claimed,
+          };
+          if (position.provider === "kalshi") return base;
+          const sellCallback = issuePredictToken(interaction.user.id, "sell", {
+            positionPubkey: position.positionPubkey,
+            provider: position.provider,
+          });
+          const claimCallback =
+            position.claimable && !position.claimed
+              ? issuePredictToken(interaction.user.id, "claim", {
+                  positionPubkey: position.positionPubkey,
+                  provider: position.provider,
+                })
+              : undefined;
+          return { ...base, sellCallback, claimCallback };
+        });
+        const rendered = renderPortfolioBlock(lines, { platform: "DISCORD" });
+        text = `${text}\n${rendered.text}`;
+        if (rendered.buttons.length > 0) {
+          components.push(...toDiscordComponents(rendered.buttons));
+        }
+      } catch (error) {
+        logger?.warn?.("discord: prediction portfolio unavailable", {
+          code: predictErrorCode(error),
+        });
+      }
+    }
+
     await replyEphemeral(
       interaction,
-      formatPortfolioText(input, { markup: "markdown" }),
+      text,
+      components.length > 0 ? components : undefined,
     );
+  }
+
+  // ---- /predict (Phase 8) -------------------------------------------------
+
+  function predictDisabledText(): string {
+    return "Jupiter Prediction is disabled (JUP_PREDICT_ENABLED=false).";
+  }
+
+  function issuePredictToken(
+    userId: string,
+    action: "event" | "market" | "ticket" | "buy" | "sell" | "claim" | "cancel" | "page",
+    payload: Record<string, unknown>,
+  ): string {
+    return encodePredictCallback(
+      predictTokens.issue({ platform: "DISCORD", userId, action, payload }),
+    );
+  }
+
+  function predictErrorCode(error: unknown): string {
+    return error instanceof JupPredictError ? error.code : "UNKNOWN";
+  }
+
+  function withPredictTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timeout")), ms);
+      (timer as { unref?: () => void }).unref?.();
+      promise.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
+  }
+
+  function predictionPositionTitle(
+    position: JupPredictPosition,
+  ): string | undefined {
+    const meta = position.marketMetadata ?? position.eventMetadata;
+    if (meta && typeof meta === "object") {
+      const record = meta as Record<string, unknown>;
+      for (const key of ["title", "question", "marketTitle", "name"]) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim().length > 0) {
+          return value;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async function sendPredictRendered(
+    interaction: DiscordInteractionLike,
+    rendered: { text: string; buttons: CardButton[][] },
+  ): Promise<void> {
+    await replyEphemeral(
+      interaction,
+      rendered.text,
+      rendered.buttons.length > 0
+        ? toDiscordComponents(rendered.buttons)
+        : undefined,
+    );
+  }
+
+  async function replyPredictError(
+    interaction: DiscordInteractionLike,
+    error: unknown,
+  ): Promise<void> {
+    logger?.warn?.("discord: prediction failed", {
+      code: predictErrorCode(error),
+    });
+    const message =
+      error instanceof JupPredictError
+        ? error.message
+        : "Prediction request failed. Please try again.";
+    await replyEphemeral(interaction, message);
+  }
+
+  async function sendPredictReceipt(
+    interaction: DiscordInteractionLike,
+    content: string,
+  ): Promise<void> {
+    if (typeof interaction.followUp === "function") {
+      await interaction.followUp({
+        content,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+  }
+
+  async function sendPredictEvents(
+    interaction: DiscordInteractionLike,
+    userId: string,
+    events: readonly JupPredictEvent[],
+    heading?: string,
+  ): Promise<void> {
+    const items: PredictEventListItem[] = events.map((event) => ({
+      eventId: event.eventId,
+      title: event.title,
+      category: event.category,
+      volumeUsdE6: event.volumeUsdE6,
+      marketCount: event.markets.length,
+      callback: issuePredictToken(userId, "event", {
+        eventId: event.eventId,
+        eventTitle: event.title,
+      }),
+    }));
+    await sendPredictRendered(
+      interaction,
+      renderEventList(items, {
+        platform: "DISCORD",
+        ...(heading ? { heading } : {}),
+      }),
+    );
+  }
+
+  async function sendPredictMarketCard(
+    interaction: DiscordInteractionLike,
+    userId: string,
+    marketId: string,
+    eventTitle: string | undefined,
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    const market = await deps.prediction.getMarket(marketId);
+    const callbacks: {
+      buyYes5?: string;
+      buyYes10?: string;
+      buyNo5?: string;
+      buyNo10?: string;
+    } = {};
+    if (market.provider !== "kalshi" && market.status === "open") {
+      const payload = {
+        marketId: market.marketId,
+        provider: market.provider,
+        status: market.status,
+        eventTitle: eventTitle ?? "",
+        marketTitle: market.title,
+      };
+      callbacks.buyYes5 = issuePredictToken(userId, "ticket", {
+        ...payload,
+        isYes: true,
+        amountUsdcE6: "5000000",
+      });
+      callbacks.buyYes10 = issuePredictToken(userId, "ticket", {
+        ...payload,
+        isYes: true,
+        amountUsdcE6: "10000000",
+      });
+      callbacks.buyNo5 = issuePredictToken(userId, "ticket", {
+        ...payload,
+        isYes: false,
+        amountUsdcE6: "5000000",
+      });
+      callbacks.buyNo10 = issuePredictToken(userId, "ticket", {
+        ...payload,
+        isYes: false,
+        amountUsdcE6: "10000000",
+      });
+    }
+    await sendPredictRendered(
+      interaction,
+      renderMarketCard(
+        {
+          marketId: market.marketId,
+          eventTitle,
+          title: market.title,
+          provider: market.provider,
+          status: market.status,
+          buyYesPriceUsdE6: market.pricing.buyYesPriceUsdE6,
+          buyNoPriceUsdE6: market.pricing.buyNoPriceUsdE6,
+          ...(market.closeTimeSecs != null
+            ? { closeTimeSecs: market.closeTimeSecs }
+            : {}),
+        },
+        callbacks,
+        { platform: "DISCORD" },
+      ),
+    );
+  }
+
+  async function handlePredictCommand(
+    interaction: ChatInputLike,
+  ): Promise<void> {
+    await deferEphemeral(interaction);
+    if (!predictEnabled || !deps.prediction) {
+      await replyEphemeral(interaction, predictDisabledText());
+      return;
+    }
+    const userId = interaction.user.id;
+    const query = interaction.options.getString("query") ?? "";
+    const marketId = interaction.options.getString("market") ?? "";
+    const provider = interaction.options.getString("provider") ?? undefined;
+    try {
+      if (marketId.length > 0) {
+        await sendPredictMarketCard(interaction, userId, marketId, undefined);
+        return;
+      }
+      if (query.trim().length > 0) {
+        const events = await deps.prediction.searchEvents({
+          query: query.trim(),
+          ...(provider ? { provider } : {}),
+          limit: 10,
+        });
+        await sendPredictEvents(
+          interaction,
+          userId,
+          events,
+          `🔎 Results for “${query.trim()}”`,
+        );
+        return;
+      }
+      const events = await deps.prediction.getTrendingEvents({
+        ...(provider ? { provider } : {}),
+        limit: 10,
+      });
+      await sendPredictEvents(interaction, userId, events);
+    } catch (error) {
+      await replyPredictError(interaction, error);
+    }
+  }
+
+  async function handlePredictButton(
+    interaction: ButtonLike,
+  ): Promise<void> {
+    const parsed = parsePredictCallback(interaction.customId);
+    await deferEphemeral(interaction);
+    if (!parsed) {
+      await replyEphemeral(interaction, "This action is no longer available.");
+      return;
+    }
+    if (!predictEnabled || !deps.prediction) {
+      await replyEphemeral(interaction, predictDisabledText());
+      return;
+    }
+    const userId = interaction.user.id;
+    const probe = predictTokens.peek(parsed.token, {
+      platform: "DISCORD",
+      userId,
+    });
+    if (!probe) {
+      await replyEphemeral(interaction, "This quote expired. Open /predict again.");
+      return;
+    }
+    const action = probe.binding.action;
+
+    try {
+      if (action === "event") {
+        const entry = predictTokens.peek(parsed.token, {
+          platform: "DISCORD",
+          userId,
+          action,
+        });
+        if (!entry) return;
+        const eventId = String(entry.binding.payload.eventId ?? "");
+        if (!eventId) {
+          await replyEphemeral(interaction, "This event is no longer available.");
+          return;
+        }
+        const event = await deps.prediction.getEvent(eventId, {
+          includeMarkets: true,
+        });
+        const markets: PredictMarketListItem[] = event.markets.map((market) => ({
+          marketId: market.marketId,
+          title: market.title,
+          provider: market.provider,
+          status: market.status,
+          buyYesPriceUsdE6: market.pricing.buyYesPriceUsdE6,
+          callback: issuePredictToken(userId, "market", {
+            marketId: market.marketId,
+            provider: market.provider,
+            eventTitle: event.title,
+          }),
+        }));
+        await sendPredictRendered(
+          interaction,
+          renderMarketList(markets, {
+            platform: "DISCORD",
+            heading: event.title,
+          }),
+        );
+        return;
+      }
+
+      if (action === "market" || action === "page") {
+        const entry = predictTokens.peek(parsed.token, {
+          platform: "DISCORD",
+          userId,
+          action,
+        });
+        if (!entry) return;
+        await sendPredictMarketCard(
+          interaction,
+          userId,
+          String(entry.binding.payload.marketId ?? ""),
+          typeof entry.binding.payload.eventTitle === "string"
+            ? entry.binding.payload.eventTitle
+            : undefined,
+        );
+        return;
+      }
+
+      if (action === "ticket") {
+        const entry = predictTokens.consume(parsed.token, {
+          platform: "DISCORD",
+          userId,
+          action: "ticket",
+        });
+        if (!entry) {
+          await replyEphemeral(
+            interaction,
+            "This selection expired. Open /predict again.",
+          );
+          return;
+        }
+        await handlePredictTicket(interaction, entry, userId);
+        return;
+      }
+
+      if (action === "buy") {
+        const entry = predictTokens.consume(parsed.token, {
+          platform: "DISCORD",
+          userId,
+          action: "buy",
+        });
+        if (!entry) {
+          await replyEphemeral(interaction, "This quote expired.");
+          return;
+        }
+        if (interaction.deleteReply) {
+          await interaction.deleteReply().catch(() => undefined);
+        }
+        await handlePredictBuy(interaction, entry, userId);
+        return;
+      }
+
+      if (action === "cancel") {
+        const entry = predictTokens.consume(parsed.token, {
+          platform: "DISCORD",
+          userId,
+          action: "cancel",
+        });
+        if (interaction.deleteReply) {
+          await interaction.deleteReply().catch(() => undefined);
+        }
+        if (entry) {
+          const buyToken = entry.binding.payload.buyToken;
+          if (typeof buyToken === "string") predictTokens.release(buyToken);
+        }
+        await sendPredictReceipt(interaction, "❌ Prediction cancelled.");
+        return;
+      }
+
+      if (action === "sell" || action === "claim") {
+        const entry = predictTokens.consume(parsed.token, {
+          platform: "DISCORD",
+          userId,
+          action,
+        });
+        if (!entry) {
+          await replyEphemeral(interaction, "This position action expired.");
+          return;
+        }
+        await handlePredictPositionAction(interaction, entry, userId, action);
+        return;
+      }
+    } catch (error) {
+      await replyPredictError(interaction, error);
+    }
+  }
+
+  async function handlePredictTicket(
+    interaction: DiscordInteractionLike,
+    entry: PredictTokenEntry,
+    userId: string,
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    const payload = entry.binding.payload;
+    const marketId = String(payload.marketId ?? "");
+    const provider = String(payload.provider ?? "polymarket");
+    const isYes = payload.isYes === true;
+    const amountUsdcE6 = BigInt(String(payload.amountUsdcE6 ?? "0"));
+    const eventTitle =
+      typeof payload.eventTitle === "string" && payload.eventTitle.length > 0
+        ? payload.eventTitle
+        : undefined;
+
+    const user = await loadUser(userId);
+    if (!user?.walletPubkey) {
+      await replyEphemeral(
+        interaction,
+        "Create or import a wallet with /wallet first.",
+      );
+      return;
+    }
+
+    const market = await deps.prediction.getMarket(marketId);
+    try {
+      assertBuyGuards({
+        status: market.status,
+        provider: market.provider || provider,
+        depositUsdcE6: amountUsdcE6,
+        maxTxUsdcE6: user.maxTxUsdcE6,
+        devSafetyCaps: deps.config.devSafetyCaps,
+        liveTradingEnabled: deps.config.liveTradingEnabled,
+      });
+    } catch (error) {
+      await replyEphemeral(interaction, (error as Error).message);
+      return;
+    }
+
+    const price = isYes
+      ? market.pricing.buyYesPriceUsdE6
+      : market.pricing.buyNoPriceUsdE6;
+    const estimatedContractsMicro =
+      price != null && price > 0n
+        ? (amountUsdcE6 * 1_000_000n) / price
+        : null;
+
+    const buyToken = predictTokens.issue({
+      platform: "DISCORD",
+      userId,
+      action: "buy",
+      payload: {
+        marketId: market.marketId,
+        provider: market.provider,
+        status: market.status,
+        eventTitle: eventTitle ?? "",
+        marketTitle: market.title,
+        isYes,
+        amountUsdcE6: amountUsdcE6.toString(),
+      },
+    });
+    const cancelToken = predictTokens.issue({
+      platform: "DISCORD",
+      userId,
+      action: "cancel",
+      payload: { buyToken },
+    });
+
+    await sendPredictRendered(
+      interaction,
+      renderTicket(
+        {
+          eventTitle,
+          marketTitle: market.title,
+          provider: market.provider,
+          side: isYes ? "YES" : "NO",
+          amountUsdcE6,
+          priceUsdE6: price,
+          estimatedContractsMicro,
+          feeUsdcE6: null,
+        },
+        {
+          confirm: encodePredictCallback(buyToken),
+          cancel: encodePredictCallback(cancelToken),
+        },
+        { platform: "DISCORD" },
+      ),
+    );
+  }
+
+  async function handlePredictBuy(
+    interaction: DiscordInteractionLike,
+    entry: PredictTokenEntry,
+    userId: string,
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    const payload = entry.binding.payload;
+    const marketId = String(payload.marketId ?? "");
+    const isYes = payload.isYes === true;
+    const amountUsdcE6 = BigInt(String(payload.amountUsdcE6 ?? "0"));
+
+    const user = await loadUser(userId);
+    if (!user?.walletPubkey) {
+      await sendPredictReceipt(
+        interaction,
+        "Create or import a wallet with /wallet first.",
+      );
+      return;
+    }
+
+    try {
+      const market = await deps.prediction.getMarket(marketId);
+      const build = await deps.prediction.prepareBuyOrder({
+        ownerPubkey: user.walletPubkey,
+        market: { marketId: market.marketId, status: market.status },
+        provider: market.provider,
+        isYes,
+        depositUsdcE6: amountUsdcE6,
+        userMaxTxUsdcE6: user.maxTxUsdcE6,
+      });
+      const result = await deps.prediction.submitOrder(build, user.id);
+
+      let orderStatus: string | null = null;
+      if (build.orderPubkey) {
+        try {
+          orderStatus = (
+            await deps.prediction.getOrderStatus(build.orderPubkey)
+          ).status;
+        } catch {
+          orderStatus = null;
+        }
+      }
+
+      const lines = [
+        "✅ Prediction order submitted",
+        "",
+        market.title,
+        `${isYes ? "🟢 YES" : "🔴 NO"} · ${formatUsdc(amountUsdcE6)}`,
+      ];
+      if (orderStatus) lines.push(`Order: ${orderStatus}`);
+      lines.push(`Tx: https://solscan.io/tx/${result.signature}`);
+      await sendPredictReceipt(interaction, lines.join("\n"));
+    } catch (error) {
+      logger?.warn?.("discord: prediction buy failed", {
+        code: predictErrorCode(error),
+      });
+      await sendPredictReceipt(
+        interaction,
+        error instanceof JupPredictError
+          ? error.message
+          : "Prediction request failed. Please try again.",
+      );
+    }
+  }
+
+  async function handlePredictPositionAction(
+    interaction: DiscordInteractionLike,
+    entry: PredictTokenEntry,
+    userId: string,
+    kind: "sell" | "claim",
+  ): Promise<void> {
+    if (!deps.prediction) return;
+    const payload = entry.binding.payload;
+    if (String(payload.provider ?? "") === "kalshi") {
+      await replyEphemeral(
+        interaction,
+        "Kalshi sell/claim is not available yet.",
+      );
+      return;
+    }
+    const positionPubkey = String(payload.positionPubkey ?? "");
+    if (!positionPubkey) {
+      await replyEphemeral(interaction, "This position is no longer available.");
+      return;
+    }
+    const user = await loadUser(userId);
+    if (!user?.walletPubkey) {
+      await replyEphemeral(
+        interaction,
+        "Create or import a wallet with /wallet first.",
+      );
+      return;
+    }
+    try {
+      const build =
+        kind === "sell"
+          ? await deps.prediction.buildClosePosition({
+              position: { positionPubkey },
+              ownerPubkey: user.walletPubkey,
+            })
+          : await deps.prediction.buildClaimPosition({
+              position: { positionPubkey },
+              ownerPubkey: user.walletPubkey,
+            });
+      const result = await deps.prediction.submitOrder(build, user.id);
+      await replyEphemeral(
+        interaction,
+        `✅ Prediction ${kind === "sell" ? "sell" : "claim"} submitted\nTx: https://solscan.io/tx/${result.signature}`,
+      );
+    } catch (error) {
+      await replyPredictError(interaction, error);
+    }
   }
 
   // ---- /create (operator-only) -------------------------------------------
@@ -1120,6 +1826,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
       "/join <code> — post a market card here\n" +
       "/wallet — create/import/manage your wallet\n" +
       "/portfolio — view positions & balances\n" +
+      (predictEnabled ? "/predict — browse Jupiter prediction markets\n" : "") +
       "/cap <usd> — set your per-transaction cap\n" +
       "/create <spec> — create a market (operators)\n" +
       "/resolve <code> <YES|NO> — resolve a SOCIAL market (operators)\n" +
@@ -2631,6 +3338,9 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         case "portfolio":
           await handlePortfolio(interaction);
           return;
+        case "predict":
+          await handlePredictCommand(interaction);
+          return;
         case "wager":
           await handleWagerCommand(interaction);
           return;
@@ -2696,6 +3406,10 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
         } else {
           await interaction.editReply(collapse);
         }
+        return;
+      }
+      if (customId.startsWith("j:")) {
+        await handlePredictButton(interaction);
         return;
       }
       const decoded = decodeCallbackData(customId);

@@ -34,6 +34,7 @@ import {
   recoverPendingSolWagers,
 } from "./core/pmamm";
 import { fetchJupiterBuild } from "./core/jupiter";
+import { createJupPredictService } from "./core/jupPredict";
 import {
   getPoolCacheStatus,
   ingestMarketAccount,
@@ -591,6 +592,21 @@ export async function start(): Promise<StartedServer> {
   let cardEditAdapter: CardEditAdapter | undefined;
   // One shared link-code store across BOTH bots.
   const linkCodes = new LinkCodeStore();
+  // One injected Prediction service shared by both bots (no key material is
+  // exposed to the bots; they only receive this port).
+  const prediction = config.JUP_PREDICT_ENABLED
+    ? createJupPredictService({
+        config,
+        connection,
+        db,
+        logger: consoleLogger,
+      })
+    : undefined;
+  if (prediction) {
+    console.log(
+      `[${SERVICE_NAME}] Jupiter Prediction enabled (user-paid SOL fees)`,
+    );
+  }
   const telegram = config.TG_BOT_TOKEN
     ? createTelegramBot(config, {
         db,
@@ -599,6 +615,7 @@ export async function start(): Promise<StartedServer> {
         linkCodes,
         connection,
         pmammClient: client,
+        prediction,
         refreshCardNow: async ({ marketPda, chatId, messageId, rendered }) => {
           if (!cardEditAdapter) throw new Error("card adapter not ready");
           await cardEditAdapter.editCard(
@@ -1032,6 +1049,7 @@ export async function start(): Promise<StartedServer> {
           );
         },
         liveTradingEnabled: config.liveTradingEnabled,
+        prediction,
       })
     : null;
 
@@ -1104,6 +1122,7 @@ export async function start(): Promise<StartedServer> {
         token: config.DISCORD_BOT_TOKEN,
         appId: config.DISCORD_APP_ID,
         guildId: config.DISCORD_GUILD_ID,
+        includePredict: config.JUP_PREDICT_ENABLED,
       }).catch((error) => {
         console.warn(
           `[${SERVICE_NAME}] discord command registration failed (${safeMessage(error)})`,
@@ -1142,6 +1161,7 @@ export async function start(): Promise<StartedServer> {
       authorityOpsEnabled: config.authorityOpsEnabled,
       discordReady: discord?.client.isReady() ?? false,
       pythResolverEnabled: config.PYTH_RESOLVER_ENABLED,
+      jupPredictEnabled: config.JUP_PREDICT_ENABLED,
     }),
   });
 

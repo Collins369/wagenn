@@ -536,3 +536,51 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PARTIAL`** — local gates and XRP/DOGE live PASS; LTC live is externally BLOCKED. No known code defect in the tested scope.
 - **Smallest next action:** provision an LTC-entitled `PYTH_API_KEY` (or explicitly accept LTC unavailable), re-run the live LTC resolve; then commit/push only on explicit authorization. No mainnet spend, deploy, or push performed.
+
+---
+
+## [2026-12-07] Phase 8 — Jupiter Prediction Market Integration (`PARTIAL` — local/read-only gates PASS; Kalshi buys externally disabled; live mutations not executed)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Add `JUP_PREDICT_ENABLED` (default `false`) to expose Jupiter Prediction (`https://api.jup.ag/prediction/v1`) discovery, quote, buy, sell, and claim inside Telegram/Discord via `/predict` and extended `/portfolio`, reusing existing Solana USDC DM wallets and `JUPITER_API_KEY`. Zero DB schema changes, zero new dependencies, no Relayer gas sponsorship, no mainnet spend.
+- **Baseline (corrected):** `main` @ `e1e6f99` — Phase 7 was committed (unpushed) after the previous task; zero tracked modifications; seven pre-existing untracked reports preserved. Phase 7 code/tests untouched.
+- **Constraints honored:** no changes to `src/db/schema.ts`, `package.json`, `bun.lock`, `src/core/pmamm.ts`, `src/workers/pythResolver.ts`, `src/workers/cardBroadcaster.ts`, `.env`, or Railway; no bot start; no live transaction; no push.
+
+### 2. Decisions & Implementation
+- `src/config.ts` + `.env.example`: `JUP_PREDICT_ENABLED=false` default; optional `JUPITER_PREDICT_BASE_URL` default `https://api.jup.ag/prediction/v1`; reuse `JUPITER_API_KEY`.
+- New `src/core/jupPredict.ts`: native fetch (~6 s timeout), bigint micro-USD parsing, typed errors, discovery (`trading-status`, trending, search, market/event detail), order build (`POST /orders`), `/execute` vs RPC submission, order status, positions, close (`DELETE`), claim (`POST`, RPC path). Payer proof: user DM wallet must be fee payer/sole required signer; simulation fail-closed; stale-build rejection; ≤1232 bytes; no order auto-retry.
+- New `src/bots/predictTokens.ts`: 8-char token, `j:` callback = **10 bytes** (Telegram ≤64; Discord ≤100), TTL/per-user/action binding, single-use mutations.
+- New `src/bots/predictUi.ts`: compact prediction event/market/ticket/confirm/portfolio renderers using existing formatting conventions.
+- Telegram: `/predict` (trending/search), flag-gated registration/help, `j:` callback intercept before codec, ephemeral quote/delete-before-execute, `/portfolio` append-only non-blocking block.
+- Discord: `buildDiscordSlashCommands({includePredict})` preserves 9-command default; adds `/predict` only when enabled; `j:` button route; `MessageFlags.Ephemeral` + `deleteReply()`; `/portfolio` non-blocking block.
+- `src/index.ts` + `src/web/server.ts`: inject the prediction service, register Discord commands conditionally, expose health flag; bots remain key-free.
+- **D1:** no dev-cap bypass. `DEV_SAFETY_CAPS` ($2 max) vs Jupiter $5 minimum returns a clear `CAP_EXCEEDED`/guard error with zero network calls; discovery/quote still work.
+- **D2:** `JUP_PREDICT_ENABLED` gates the feature; buy/sell/claim additionally require `LIVE_TRADING_ENABLED`; no signing/submission when false.
+- **D3:** Kalshi discovery/quote supported; Kalshi buys are rejected by Jupiter (`kalshi_buys_disabled`) and are hidden/disabled with a clear message; Kalshi sell/claim conservative/disabled.
+
+### 3. Actual Files Changed
+- **Modified tracked:** `.env.example`, `src/config.ts`, `src/bots/telegram.ts`, `src/bots/discord.ts`, `src/index.ts`, `src/web/server.ts` — 6 files, +1469/−10.
+- **New source:** `src/core/jupPredict.ts`, `src/bots/predictTokens.ts`, `src/bots/predictUi.ts`.
+- **New tests:** `tests/jupPredict.test.ts` (47), `tests/jupPredict.tokens.test.ts` (11), `tests/jupPredict.bots.test.ts` (16).
+- **Docs:** `docs/reports/phase_8_stage_a_report.md`, `phase_8_stage_b_report.md`, `phase_8_stage_c_report.md`, `phase_8_report.md`.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **783 pass / 0 fail / 4595 expect / 25 files / 2.20 s**.
+- Focused new tests → **74 pass / 0 fail / 220 expect / 3 files**.
+- Live read-only Jupiter GETs (all HTTP 200; key never printed): trading status active; trending top 3 human titles/IDs/prices; search `bitcoin` client-sliced to 3 human titles/IDs/prices; market detail `POLY-1339768` open, YES 41.3¢/NO 59.1¢.
+- Prohibited paths status/diff **empty**; no new deps; HEAD `e1e6f99`; no Phase 8 commit/push; no mainnet/bots/Railway.
+- Stage C gate: **PASS** (bounded); F1 (event title `metadata.title`) CLOSED.
+
+### 5. Findings & Dispositions
+- **F1 (MEDIUM; live event titles rendered as IDs):** **CLOSED** — `mapEvent` prefers `metadata.title`; fixtures mirror live shape; regression tests and live smoke confirm human titles.
+- **Kalshi buys:** **BLOCKED external** — Jupiter returns `kalshi_buys_disabled`; discovery/quote works, buys hidden/disabled, sell/claim conservative.
+- **D1 dev-cap vs $5:** **CLOSED as designed** — guard error, no cap bypass.
+- **D2 live-trading flag:** **CLOSED** — buy/sell/claim require `LIVE_TRADING_ENABLED`.
+- **Live buy/sell/claim execution:** **NOT EXERCISED** — no mainnet spend authorized; paths are unit-tested with fakes.
+- **Geo-block/rate-limit:** mapped (`unsupported_region`, 429); not live-induced.
+- **Jupiter positions/orders persistence:** none by design; live API is source of truth (zero schema changes).
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PARTIAL`** — implementation/local gates/live read-only smoke PASS; Kalshi buys externally blocked; live mutation canary not run ($0 guardrail).
+- **Smallest next action:** if later authorized, run a single $5 USDC Polymarket canary with `JUP_PREDICT_ENABLED=true`, `LIVE_TRADING_ENABLED=true`, and `DEV_SAFETY_CAPS=false` through the real bot path, verify buy→order status→sell/claim, then restore flags. Kalshi buys remain provider-blocked. No push/deploy/mainnet spend performed.

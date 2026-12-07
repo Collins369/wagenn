@@ -175,6 +175,8 @@ export interface HealthSnapshot {
   readonly discordReady?: boolean;
   /** True when the Pyth auto-resolver worker is enabled. */
   readonly pythResolverEnabled?: boolean;
+  /** True when Jupiter Prediction (Phase 8) is enabled. */
+  readonly jupPredictEnabled?: boolean;
 }
 
 export interface WebAppDeps {
@@ -351,6 +353,7 @@ function defaultHealth(deps: WebAppDeps): HealthSnapshot {
     authorityOpsEnabled: deps.config.authorityOpsEnabled,
     discordReady: false,
     pythResolverEnabled: deps.config.PYTH_RESOLVER_ENABLED,
+    jupPredictEnabled: deps.config.JUP_PREDICT_ENABLED,
   };
 }
 

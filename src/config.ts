@@ -31,6 +31,10 @@ export const MAINNET_SOL_MINT =
 /** Jupiter 0-bps Swap API (V2 build endpoint base). */
 export const JUPITER_SWAP_V2_BASE_URL = "https://api.jup.ag/swap/v2";
 
+/** Default Jupiter Prediction (Phase 8) API base URL. */
+export const JUPITER_PREDICT_BASE_URL_DEFAULT =
+  "https://api.jup.ag/prediction/v1";
+
 /** Default Pyth Hermes v2 endpoint. */
 export const PYTH_HERMES_URL_DEFAULT = "https://hermes.pyth.network";
 
@@ -260,6 +264,17 @@ export const EnvSchema = z
     ORBITFLARE_API_KEY: optionalStr(z.string().min(1)),
     JUPITER_API_KEY: optionalStr(z.string().min(1)),
 
+    // Phase 8 optional (Jupiter Prediction markets) -------------------------
+    /**
+     * Master gate for Jupiter Prediction discovery / quote / trade. Off by
+     * default; buy/sell/claim additionally require `LIVE_TRADING_ENABLED`.
+     */
+    JUP_PREDICT_ENABLED: booleanEnv(false),
+    /** Prediction API base URL (https only; never carries key material). */
+    JUPITER_PREDICT_BASE_URL: optionalHttpsUrl(
+      "JUPITER_PREDICT_BASE_URL",
+    ).transform((value) => value ?? JUPITER_PREDICT_BASE_URL_DEFAULT),
+
     // Phase 1 optional (live trading / wallet custody) ----------------------
     WAGENN_MASTER_KEK_HEX: optionalStr(hexKey64),
     RELAYER_PRIVATE_KEY: optionalStr(z.string().min(1)),
@@ -412,6 +427,26 @@ export const EnvSchema = z
       });
     }
 
+    // Jupiter Prediction needs its API key plus the wallet KEK used to decrypt
+    // the user's DM wallet for signing. Validation errors carry paths only.
+    if (env.JUP_PREDICT_ENABLED) {
+      if (!env.JUPITER_API_KEY) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["JUPITER_API_KEY"],
+          message: "JUPITER_API_KEY is required when JUP_PREDICT_ENABLED=true",
+        });
+      }
+      if (!env.WAGENN_MASTER_KEK_HEX) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["WAGENN_MASTER_KEK_HEX"],
+          message:
+            "WAGENN_MASTER_KEK_HEX is required when JUP_PREDICT_ENABLED=true (user wallet signing)",
+        });
+      }
+    }
+
     // Telegram webhook configuration is required only in webhook mode. Polling
     // mode deliberately needs neither a public HTTPS URL nor a webhook secret.
     if (env.TG_BOT_TOKEN && env.TG_MODE === "webhook") {
@@ -469,6 +504,10 @@ export interface AppConfig extends Env {
   readonly feeRouterPrivateKey?: string;
   readonly privateTestMarketPda?: string;
   readonly jupiterApiKey?: string;
+  /** Jupiter Prediction feature gate (Phase 8). */
+  readonly jupPredictEnabled: boolean;
+  /** Validated Jupiter Prediction base URL (https only). */
+  readonly jupiterPredictBaseUrl: string;
   /** Telegram delivery mode (`webhook` requires secret + public URL). */
   readonly tgMode: Env["TG_MODE"];
   /** Optional operator alert chat id for the relayer low-balance loop. */
@@ -529,6 +568,8 @@ export function loadConfig(source: EnvSource = process.env): AppConfig {
     feeRouterPrivateKey: env.FEE_ROUTER_PRIVATE_KEY,
     privateTestMarketPda: env.PRIVATE_TEST_MARKET_PDA,
     jupiterApiKey: env.JUPITER_API_KEY,
+    jupPredictEnabled: env.JUP_PREDICT_ENABLED,
+    jupiterPredictBaseUrl: env.JUPITER_PREDICT_BASE_URL,
     tgMode: env.TG_MODE,
     adminTgChatId: env.ADMIN_TG_CHAT_ID,
     adminTgUserIds: (env.ADMIN_TG_USER_IDS ?? "")
