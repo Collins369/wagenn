@@ -2888,6 +2888,7 @@ export function createTelegramBot(
   async function replyPredictError(
     ctx: Context,
     error: unknown,
+    options: { alreadyAnswered?: boolean } = {},
   ): Promise<void> {
     logger?.warn?.("telegram: prediction failed", {
       code: predictErrorCode(error),
@@ -2896,6 +2897,12 @@ export function createTelegramBot(
       error instanceof JupPredictError
         ? error.message
         : "Prediction request failed. Please try again.";
+    if (options.alreadyAnswered === true) {
+      // The callback query is already answered; a second answerCallbackQuery is
+      // rejected by Telegram. Deliver the error privately instead.
+      await sendDm(ctx, message);
+      return;
+    }
     if (ctx.callbackQuery) await showAlert(ctx, message);
     else await ctx.reply(message);
   }
@@ -3388,6 +3395,9 @@ export function createTelegramBot(
     );
 
     const sent = await sendEphemeral(ctx, rendered.text, rendered.buttons);
+    if (sent != null && ctx.chat?.type !== "private") {
+      await answerQuiet(ctx);
+    }
     if (sent?.ephemeralMessageId != null && ctx.from && ctx.chat?.id != null) {
       const meta = {
         ephemeralMessageId: sent.ephemeralMessageId,
@@ -3429,6 +3439,10 @@ export function createTelegramBot(
       return;
     }
 
+    // Preflight passed: acknowledge once before the slow Jupiter calls so a
+    // rejection above remains the first and only answerCallbackQuery.
+    await ctx.answerCallbackQuery({ text: "Submitting…" }).catch(() => undefined);
+
     try {
       const market = await deps.prediction.getMarket(marketId);
       const build = await deps.prediction.prepareBuyOrder({
@@ -3462,7 +3476,7 @@ export function createTelegramBot(
       lines.push(`Tx: https://solscan.io/tx/${result.signature}`);
       await ctx.reply(lines.join("\n"));
     } catch (error) {
-      await replyPredictError(ctx, error);
+      await replyPredictError(ctx, error, { alreadyAnswered: true });
     }
   }
 
@@ -3502,6 +3516,9 @@ export function createTelegramBot(
       await showAlert(ctx, solPreflight.message);
       return;
     }
+    await ctx.answerCallbackQuery({
+      text: kind === "sell" ? "Selling…" : "Claiming…",
+    }).catch(() => undefined);
     try {
       const build =
         kind === "sell"
@@ -3518,7 +3535,7 @@ export function createTelegramBot(
         `✅ Prediction ${kind === "sell" ? "sell" : "claim"} submitted\nTx: https://solscan.io/tx/${result.signature}`,
       );
     } catch (error) {
-      await replyPredictError(ctx, error);
+      await replyPredictError(ctx, error, { alreadyAnswered: true });
     }
   }
 
@@ -3591,7 +3608,6 @@ export function createTelegramBot(
     const userId = String(from.id);
     const parsed = parsePredictCallback(raw);
     if (!parsed) {
-      await answerQuiet(ctx);
       await showAlert(ctx, "This action is no longer available.");
       return;
     }
@@ -3600,7 +3616,6 @@ export function createTelegramBot(
       userId,
     });
     if (!probe) {
-      await answerQuiet(ctx);
       await showAlert(ctx, "This quote expired. Open /predict again.");
       return;
     }
@@ -3649,7 +3664,6 @@ export function createTelegramBot(
     }
 
     if (action === "ticket") {
-      await answerQuiet(ctx);
       const entry = predictTokens.consume(parsed.token, {
         platform: "TELEGRAM",
         userId,
@@ -3664,9 +3678,6 @@ export function createTelegramBot(
     }
 
     if (action === "buy") {
-      await ctx
-        .answerCallbackQuery({ text: "Submitting…" })
-        .catch(() => undefined);
       const entry = predictTokens.consume(parsed.token, {
         platform: "TELEGRAM",
         userId,
@@ -3695,7 +3706,6 @@ export function createTelegramBot(
     }
 
     if (action === "sell" || action === "claim") {
-      await answerQuiet(ctx);
       const entry = predictTokens.consume(parsed.token, {
         platform: "TELEGRAM",
         userId,

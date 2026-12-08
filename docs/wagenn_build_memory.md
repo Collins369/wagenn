@@ -930,3 +930,46 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 - Commit `bfd3912` on `main` (`fix: render private Telegram tickets with HTML and buttons`) staged exactly the 3 code/test files + 4 Phase 16 reports + this memory entry: 8 files, +706 / −6.
 - Push result: `308381d..bfd3912 main -> main` to `origin` (`git@github.com:Collins369/wagenn.git`), exit 0; worktree clean and `main...origin/main` synced.
 - This supersedes the "no push performed" wording above for this authorization only. No deploy, bot start, Railway change, transaction, or live operation occurred.
+
+---
+
+## [2026-12-08] Phase 17 — Telegram `/predict` Single-Ack Fix (`PASS` bounded — offline/unit/fake seams; live Telegram NOT VERIFIED)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Fix double-`answerCallbackQuery` in Telegram `/predict` handling so 0-SOL/preflight alerts, expired-token alerts, guard failures, and post-ack Jupiter/RPC errors are not downgraded/lost by an earlier acknowledgement.
+- **Scope:** ONLY `src/bots/telegram.ts` + `tests/jupPredict.bots.test.ts`. Zero new commands/features/schema/package changes; **no commit/push/deploy** (explicit guardrail) and no live bots/txs.
+- **Baseline:** clean `main` at `828bfcf`; `bun run typecheck` exit 0; full `bun test` = **1028 pass / 0 fail / 5809 expect / 45 files**.
+
+### 2. Root Cause & Implementation
+- **Root cause (PROVEN):** branches acknowledged the callback before validation (`answerQuiet` or `"Submitting…"`), then rejection paths called `showAlert` — a second `answerCallbackQuery` rejected by Telegram; `showAlert`'s catch downgraded it to a plain DM. Router's early token-probe (`probe == null`) was the real TTL-expiry path for every action.
+- **Fix:**
+  - Removed premature acks for malformed `j:` (`!parsed`), expired token (`!probe`), `ticket`, `buy`, `sell/claim`.
+  - Buy acks `"Submitting…"` only after `solPreflight.ok`, before slow `getMarket`/`prepareBuyOrder`/`submitOrder`; sell/claim acks `"Selling…"`/`"Claiming…"` likewise.
+  - `replyPredictError` gained optional `{alreadyAnswered?: boolean}`; when true it `sendDm`s the error and never calls `showAlert`. Post-ack buy/position catches pass it.
+  - `handlePredictTicket`: private `sendEphemeral` owns the single ack; defensive group ack only when `sent != null && chat.type !== "private"`.
+  - Group policy, private browse, `cancel`, and helper semantics unchanged.
+- **Deferred same-class paths:** browse (`event`/`market`) error paths, non-`j:` undecodable callbacks, wager confirm flow. `!deps.prediction` 0-ack edge is statically unreachable.
+
+### 3. Files Changed
+- **Source:** `src/bots/telegram.ts` (+18/−10 net; `replyPredictError`, `handlePredictTicket`, `handlePredictBuy`, `handlePredictPositionAction`, `handlePredictCallback`).
+- **Tests:** `tests/jupPredict.bots.test.ts` (+332/−5): value import `JupPredictError`; injectable prepare/submit/close/claim errors; harness mutable clock + `setNow`; `telegramToTicketButton`/`answerCallsSince`; 11 new exact-count tests in `describe("Telegram /predict single-ack contract")`.
+- **Docs:** Phase 17 stage A/B/C + consolidated reports; this memory entry.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **1039 pass / 0 fail / 5870 expect() / 45 files** (baseline +11 tests exactly).
+- Focused 3-file (`jupPredict.bots`, `jupPredict.tokens`, `phase11.predictEphemeral`) → **72 pass / 0 fail / 305 expect()**.
+- `git diff --stat` → **2 files changed, +350 / −10**; no package/schema/lock/config/docs-in-tree changes.
+- Pre-fix relevance probe (build-worker): restoring HEAD `telegram.ts` → all **11 new tests fail** (`Expected 1 / Received 2`); fixed source restored and re-verified.
+- Stage C independent verification: PASS recommendation; per-path ack table exactly 1 for all in-scope reachable paths; no skips/`any`/`ts-ignore`; offline only.
+
+### 5. Findings & Dispositions
+- **Double-ack bug (F17): CLOSED** — single ack for malformed/expired/ticket/buy/sell/claim; post-ack errors DM'd.
+- **F17-C4 (`!deps.prediction` 0-ack): DEFERRED** — statically unreachable under `predictEnabled`/token-issuance wiring.
+- **F17-C5 (group ticket-success guard untested): DEFERRED** — group trade actions diverted; logic statically sound.
+- **F17-C6 (browse/non-`j:`/wager same-class): DEFERRED** — out of scope, unchanged.
+- **Live Telegram semantics: BLOCKED/UNVERIFIED** — no live authorization; fake API does not enforce one-answer.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/unit/fake-seam evidence).** All executable gates green; independent review PASS; no blocking in-scope finding.
+- **Smallest next action:** optional authorized live private-DM `/predict` canary to observe one alert + DM error path; no in-scope code work remains. No commit/push/deploy/bot/tx performed.

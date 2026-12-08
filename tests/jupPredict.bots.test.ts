@@ -23,6 +23,7 @@ import {
   PREDICT_MIN_SOL_MESSAGE,
   PREDICT_SOL_READ_FAILED_MESSAGE,
 } from "../src/core/predictSolPreflight";
+import { JupPredictError } from "../src/core/jupPredict";
 import type {
   JupPredictBotPort,
   JupPredictClaimBuild,
@@ -143,6 +144,10 @@ interface PredictCalls {
 function makePrediction(options: {
   positions?: readonly JupPredictPosition[];
   positionsError?: unknown;
+  prepareError?: unknown;
+  submitError?: unknown;
+  closeError?: unknown;
+  claimError?: unknown;
 } = {}): { service: JupPredictBotPort; calls: PredictCalls } {
   const calls: PredictCalls = {
     trending: 0,
@@ -177,10 +182,12 @@ function makePrediction(options: {
     },
     prepareBuyOrder: async () => {
       calls.prepare += 1;
+      if (options.prepareError) throw options.prepareError;
       return ORDER_BUILD;
     },
     submitOrder: async () => {
       calls.submit += 1;
+      if (options.submitError) throw options.submitError;
       return { signature: "Sig111", via: "rpc" };
     },
     getOrderStatus: async () => {
@@ -194,10 +201,12 @@ function makePrediction(options: {
     },
     buildClosePosition: async () => {
       calls.close += 1;
+      if (options.closeError) throw options.closeError;
       return ORDER_BUILD;
     },
     buildClaimPosition: async () => {
       calls.claim += 1;
+      if (options.claimError) throw options.claimError;
       return {
         ...ORDER_BUILD,
         kind: "claim",
@@ -264,6 +273,7 @@ interface TelegramHarness {
   warnings: string[];
   registerCommands: () => Promise<void>;
   start: () => Promise<void>;
+  setNow: (value: number) => void;
 }
 function cannedResult(method: string, payload: Record<string, unknown>): unknown {
   switch (method) {
@@ -315,6 +325,7 @@ const DM_USER_ID = 700;
 function makeTelegram(options: MakeTelegramOptions): TelegramHarness {
   const calls: ApiCall[] = [];
   const warnings: string[] = [];
+  let clock = 1_900_000_000_000;
   const config = options.on ? configOn() : configOff();
   const logger = {
     trace: () => {},
@@ -330,7 +341,7 @@ function makeTelegram(options: MakeTelegramOptions): TelegramHarness {
   };
   const deps: TelegramBotDeps = {
     mode: "polling",
-    now: () => 1_900_000_000_000,
+    now: () => clock,
     logger,
     db: (options.db ?? fakeDb()) as TelegramBotDeps["db"],
     ...(options.prediction ? { prediction: options.prediction } : {}),
@@ -398,6 +409,9 @@ function makeTelegram(options: MakeTelegramOptions): TelegramHarness {
     warnings,
     registerCommands: created.registerCommands,
     start: created.start,
+    setNow: (value: number) => {
+      clock = value;
+    },
   };
 }
 
@@ -508,6 +522,36 @@ async function telegramToConfirm(harness: TelegramHarness): Promise<string> {
     callbackUpdate(buttonWithText(lastSend(harness), "YES $5")!.callback_data),
   );
   return buttonWithText(lastSend(harness), "Confirm")!.callback_data;
+}
+
+/**
+ * Drive Telegram `/predict` to the market card and return the "YES $5" ticket
+ * button's callback data WITHOUT tapping it.
+ */
+async function telegramToTicketButton(harness: TelegramHarness): Promise<string> {
+  await harness.bot.init();
+  await harness.bot.handleUpdate(privateMessageUpdate("/predict"));
+  await harness.bot.handleUpdate(
+    callbackUpdate(callbackButtons(lastSend(harness))[0]!.callback_data),
+  );
+  await harness.bot.handleUpdate(
+    callbackUpdate(callbackButtons(lastSend(harness))[0]!.callback_data),
+  );
+  return buttonWithText(lastSend(harness), "YES $5")!.callback_data;
+}
+
+/** `answerCallbackQuery` calls recorded after `startIndex`, as text/showAlert. */
+function answerCallsSince(
+  harness: TelegramHarness,
+  startIndex: number,
+): Array<{ text: string; showAlert: boolean }> {
+  return harness.calls
+    .slice(startIndex)
+    .filter((call) => call.method === "answerCallbackQuery")
+    .map((call) => ({
+      text: String(call.payload.text ?? ""),
+      showAlert: call.payload.show_alert === true,
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,6 +1149,292 @@ describe("Telegram /portfolio prediction block", () => {
     expect(calls.prepare).toBe(0);
     expect(calls.submit).toBe(0);
     expect(alertTexts(harness)).toContain(PREDICT_SOL_READ_FAILED_MESSAGE);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Telegram single-ack contract (callback query answered exactly once)
+// ---------------------------------------------------------------------------
+
+describe("Telegram /predict single-ack contract", () => {
+  test("0-SOL buy: exactly one gas alert, no Jupiter mutations, no new market fetch", async () => {
+    const { service, calls } = makePrediction();
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    const confirm = await telegramToConfirm(harness);
+    const marketsBefore = calls.markets;
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(confirm));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({
+      text: PREDICT_MIN_SOL_MESSAGE,
+      showAlert: true,
+    });
+    expect(answers.some((a) => a.text === "Submitting…")).toBe(false);
+    expect(calls.prepare).toBe(0);
+    expect(calls.submit).toBe(0);
+    expect(calls.markets).toBe(marketsBefore);
+  });
+
+  test("funded buy: prepare error keeps one Submitting… ack and DMs the error", async () => {
+    const { service, calls } = makePrediction({
+      prepareError: new JupPredictError(
+        "EXECUTE_FAILED",
+        "Jupiter prepare failed",
+      ),
+    });
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(5_000_000),
+    });
+    const confirm = await telegramToConfirm(harness);
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(confirm));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({ text: "Submitting…", showAlert: false });
+    expect(calls.prepare).toBe(1);
+    expect(calls.submit).toBe(0);
+    const dms = sendsTo(harness, DM_USER_ID);
+    expect(dms.length).toBe(1);
+    expect(String(dms[0]?.payload.text ?? "")).toContain(
+      "Jupiter prepare failed",
+    );
+    expect(answers.some((a) => a.text === "Jupiter prepare failed")).toBe(false);
+  });
+
+  test("funded buy: submit error keeps one Submitting… ack and DMs the error", async () => {
+    const { service, calls } = makePrediction({
+      submitError: new JupPredictError("EXECUTE_FAILED", "Jupiter submit failed"),
+    });
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(5_000_000),
+    });
+    const confirm = await telegramToConfirm(harness);
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(confirm));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({ text: "Submitting…", showAlert: false });
+    expect(calls.submit).toBe(1);
+    const dms = sendsTo(harness, DM_USER_ID);
+    expect(dms.length).toBe(1);
+    expect(String(dms[0]?.payload.text ?? "")).toContain(
+      "Jupiter submit failed",
+    );
+  });
+
+  test("0-SOL claim: exactly one gas alert, no claim/close/submit", async () => {
+    const { service, calls } = makePrediction({
+      positions: [position({ claimable: true, claimed: false })],
+    });
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+    const claim = callbackButtons(lastSend(harness)).find((b) =>
+      b.text.includes("Claim"),
+    )!;
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(claim.callback_data));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({
+      text: PREDICT_MIN_SOL_MESSAGE,
+      showAlert: true,
+    });
+    expect(answers.some((a) => a.text === "Claiming…")).toBe(false);
+    expect(calls.claim).toBe(0);
+    expect(calls.close).toBe(0);
+    expect(calls.submit).toBe(0);
+  });
+
+  test("0-SOL sell: exactly one gas alert, no close/claim/submit", async () => {
+    const { service, calls } = makePrediction({
+      positions: [position({ claimable: true, claimed: false })],
+    });
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(0),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+    const sell = callbackButtons(lastSend(harness)).find((b) =>
+      b.text.includes("Sell"),
+    )!;
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(sell.callback_data));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({
+      text: PREDICT_MIN_SOL_MESSAGE,
+      showAlert: true,
+    });
+    expect(answers.some((a) => a.text === "Selling…")).toBe(false);
+    expect(calls.close).toBe(0);
+    expect(calls.claim).toBe(0);
+    expect(calls.submit).toBe(0);
+  });
+
+  test("funded claim: build error keeps one Claiming… ack and DMs the error", async () => {
+    const { service, calls } = makePrediction({
+      positions: [position({ claimable: true, claimed: false })],
+      claimError: new JupPredictError("EXECUTE_FAILED", "Claim build failed"),
+    });
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(5_000_000),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+    const claim = callbackButtons(lastSend(harness)).find((b) =>
+      b.text.includes("Claim"),
+    )!;
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(claim.callback_data));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({ text: "Claiming…", showAlert: false });
+    expect(calls.claim).toBe(1);
+    expect(calls.submit).toBe(0);
+    const dms = sendsTo(harness, DM_USER_ID);
+    expect(dms.length).toBe(1);
+    expect(String(dms[0]?.payload.text ?? "")).toContain("Claim build failed");
+    expect(answers.some((a) => a.text === "Claim build failed")).toBe(false);
+  });
+
+  test("funded sell: build error keeps one Selling… ack and DMs the error", async () => {
+    const { service, calls } = makePrediction({
+      positions: [position({ claimable: true, claimed: false })],
+      closeError: new JupPredictError("EXECUTE_FAILED", "Sell build failed"),
+    });
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      connection: fakeSolConnection(5_000_000),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+    const sell = callbackButtons(lastSend(harness)).find((b) =>
+      b.text.includes("Sell"),
+    )!;
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(sell.callback_data));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({ text: "Selling…", showAlert: false });
+    expect(calls.close).toBe(1);
+    expect(calls.submit).toBe(0);
+    const dms = sendsTo(harness, DM_USER_ID);
+    expect(dms.length).toBe(1);
+    expect(String(dms[0]?.payload.text ?? "")).toContain("Sell build failed");
+    expect(answers.some((a) => a.text === "Sell build failed")).toBe(false);
+  });
+
+  test("expired buy token: exactly one expiry alert, no Jupiter mutations", async () => {
+    const { service, calls } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+    const confirm = await telegramToConfirm(harness);
+    harness.setNow(1_900_000_000_000 + 60_001);
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(confirm));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({
+      text: "This quote expired. Open /predict again.",
+      showAlert: true,
+    });
+    expect(calls.prepare).toBe(0);
+    expect(calls.submit).toBe(0);
+  });
+
+  test("expired ticket token: exactly one expiry alert, no market fetch, no ticket", async () => {
+    const { service, calls } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+    const yes5 = await telegramToTicketButton(harness);
+    // Count only getMarket calls made by the fired callback (browsing already
+    // fetched the market while reaching the card).
+    calls.markets = 0;
+    harness.setNow(1_900_000_000_000 + 120_001);
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(yes5));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({
+      text: "This quote expired. Open /predict again.",
+      showAlert: true,
+    });
+    expect(calls.markets).toBe(0);
+    expect(
+      sendsTo(harness, DM_USER_ID).some((s) =>
+        String(s.payload.text ?? "").includes("Confirm prediction buy"),
+      ),
+    ).toBe(false);
+  });
+
+  test("ticket cap guard: exactly one cap alert and no ticket", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({
+      on: true,
+      prediction: service,
+      db: fakeDb({ ...USER_ROW, maxTxUsdcE6: 1_000_000n }),
+    });
+    const yes5 = await telegramToTicketButton(harness);
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(yes5));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]?.showAlert).toBe(true);
+    expect(answers[0]?.text).toContain("per-transaction cap");
+    expect(
+      sendsTo(harness, DM_USER_ID).some((s) =>
+        String(s.payload.text ?? "").includes("Confirm prediction buy"),
+      ),
+    ).toBe(false);
+  });
+
+  test("ticket success: exactly one quiet ack and a Confirm/Cancel ticket", async () => {
+    const { service } = makePrediction();
+    const harness = makeTelegram({ on: true, prediction: service });
+    const yes5 = await telegramToTicketButton(harness);
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(callbackUpdate(yes5));
+
+    const answers = answerCallsSince(harness, 0);
+    expect(answers.length).toBe(1);
+    expect(answers[0]).toEqual({ text: "", showAlert: false });
+    const ticket = lastSend(harness);
+    expect(String(ticket?.payload.text ?? "")).toContain(
+      "Confirm prediction buy",
+    );
+    expect(callbackButtons(ticket).some((b) => b.text.includes("Confirm"))).toBe(
+      true,
+    );
+    expect(callbackButtons(ticket).some((b) => b.text.includes("Cancel"))).toBe(
+      true,
+    );
   });
 });
 
