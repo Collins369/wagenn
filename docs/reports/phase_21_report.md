@@ -141,7 +141,7 @@ No `SKILL_DRIFT` was reported. No worker claimed a skill without reporting a suc
 
 ## 7. Residual Notes / Next Gate Prerequisites
 
-1. **No commit/push/deploy performed.** The diff awaits explicit user sign-off; pushing `main` triggers Railway auto-deploy.
+1. **Commit/push executed after explicit user authorization.** Commit `92948d1` was rebased over remote README-only commit `2854224` and pushed to `origin/main`; post-rebase typecheck, full suite (1,091 pass / 0 fail), and protected gate were re-verified. The push triggers Railway auto-deploy; deployment status is **NOT OBSERVED**. No live spend/tx.
 2. **Live Telegram evidence is absent.** Real Bot API ephemeral rendering, emoji/`<blockquote>` rendering, and tap-through require user authorization and a real chat. The unit harness uses a fake grammY API and cannot prove live rendering.
 3. **Pre-existing docs whitespace caveat (F-UX2-6).** Repo-wide `git diff --check` remains non-zero only because of the user-owned `docs/TASK_UX.md` spec lines; source/test diff check is clean. Stripping those spaces would rewrite the user's spec, so it was deferred.
 4. **Pre-existing Cash Out double-answer (F-UX2-7).** Preserved as-is for no-regression; a future cleanup can move the toast to the router-owned answer.

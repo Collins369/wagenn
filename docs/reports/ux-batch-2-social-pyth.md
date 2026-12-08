@@ -122,7 +122,7 @@ No unresolved Critical/High/Medium in-scope source defect remains.
 
 ## 7. Operational Status & Next Action
 
-- **No `git commit`, `git push`, or deploy was performed.** Pushing `main` triggers Railway auto-deploy, so the diff awaits explicit user sign-off.
+- **Commit/push executed after explicit user authorization.** Commit `92948d1` was rebased over remote README-only commit `2854224` and pushed to `origin/main`; post-rebase typecheck, full suite, and protected gate were re-verified. The push triggers Railway auto-deploy; deployment status is **NOT OBSERVED**.
 - **Live Telegram evidence is absent.** The fake grammY harness proves handler/copy/callback behavior but not real Bot API rendering, ephemeral delivery, or tap-through.
-- **Smallest next action:** review the source/test diff and the two reports; if satisfactory, explicitly authorize commit/push. Optionally run an authorized private-DM tap-through after deploy.
+- **Smallest next action:** after the Railway deploy completes, run an authorized private-DM live tap-through if desired; no in-scope code work remains.
 - **Durable memory:** `docs/wagenn_build_memory.md` updated; **Phase 21 / Batch 2 status: `PASS` (bounded)**.
