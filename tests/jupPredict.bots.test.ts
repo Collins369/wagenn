@@ -2108,13 +2108,7 @@ describe("static audits", () => {
   //   - autoClaim.ts       : Phase 13 authorized edit,
   //   - cardBroadcaster.ts : Phase 14 authorized edit,
   //   - jupPredict.ts      : Phase 18 signer-guard edit.
-  const UNCOMMITTED_AUTHORIZED = new Set([
-    "src/core/canonical.ts",
-    "src/core/pmamm.ts",
-    "src/core/autoClaim.ts",
-    "src/workers/cardBroadcaster.ts",
-    "src/core/jupPredict.ts",
-  ]);
+  const UNCOMMITTED_AUTHORIZED = new Set<string>();
   const DIFF_VS_HEAD_TARGETS = Object.keys(PROTECTED_FILE_HASHES).filter(
     (file) => !UNCOMMITTED_AUTHORIZED.has(file),
   );
