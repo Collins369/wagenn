@@ -14,7 +14,7 @@ Chat-native Solana prediction markets for Telegram and Discord. Create custom Py
 * **Telegram Bot:** `https://t.me/wagenn_bot`
 * **Discord Bot (Add to Server):** `https://discord.com/oauth2/authorize?client_id=1578884506407149580`
 * **Discord Demo Server:** `https://discord.gg/AKZ4XwHzW`
-* **Overview (X Article):** `[Add X article link once published]`
+* **Overview (X Article):** `https://x.com/AxexLabs/status/2130398169565434103`
 
 ---
 
