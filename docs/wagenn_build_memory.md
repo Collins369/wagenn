@@ -973,3 +973,41 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to offline/unit/fake-seam evidence).** All executable gates green; independent review PASS; no blocking in-scope finding.
 - **Smallest next action:** optional authorized live private-DM `/predict` canary to observe one alert + DM error path; no in-scope code work remains. No commit/push/deploy/bot/tx performed.
+
+---
+
+## [2026-12-08] Phase 18 — Pre-Signed External Signer Guard (`PASS` bounded — offline/unit/fake seams; live provider NOT VERIFIED)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Update `signAndSubmitJupTx` in `src/core/jupPredict.ts` so Jupiter Polymarket 2-signer builds (slot 0 = user DM wallet fee payer, slot 1 = external signer already pre-signed) are accepted, while any unsigned external signer is still refused with `UNSIGNED_EXTERNAL_SIGNER`.
+- **Scope:** ONLY `src/core/jupPredict.ts` + focused tests (`tests/jupPredict.test.ts`, and the necessary protected-hash re-pin in `tests/jupPredict.bots.test.ts`). Zero new commands/features/schema/package/config changes; no commit/push/deploy/live ops.
+- **Baseline:** clean `main` at `15ab1c7`; `bun run typecheck` exit 0; full `bun test` = **1039 pass / 0 fail / 5870 expect / 45 files**; `sha256(src/core/jupPredict.ts)` = `d4501297…3fe77` matched its protected pin.
+
+### 2. Root Cause & Implementation
+- **Root cause (PROVEN):** guard required `numRequiredSignatures === 1` and every required key to equal the user wallet, categorically rejecting valid pre-signed external signers.
+- **Fix:** `required < 1` fail-closed; per required slot, wallet continues, external requires non-null 64-byte non-all-zero `tx.signatures[index]` and is added to `preSignedExternals`; `build.requiredSigners` allows only user or collected pre-signed externals; `tx.sign([wallet])` retained (web3.js 1.98.4 mutates only matched slot); `assertValidTransactionSignatures` still cryptographically verifies every required slot before `/execute`/broadcast. Fee-payer/owner/live-trading/deserialize/txMeta checks unchanged; stale "only/sole signer" comments corrected.
+- **No redundant runtime byte-compare** added: test asserts submitted `signatures[1]` byte-identical and `assertValidTransactionSignatures` passes.
+
+### 3. Files Changed
+- **Source:** `src/core/jupPredict.ts` — guard (~1092–1140) + doc comments (~13–17, ~995, ~1021–1029).
+- **Tests:** `tests/jupPredict.test.ts` — `assertValidTransactionSignatures` import, `makeConnection` simulation counter, `makeTwoSignerTx`, 4 new tests (pre-signed accept/preserve; unsigned reject; foreign payer; ghost requiredSigner). `tests/jupPredict.bots.test.ts` — authorized sha256 re-pin to `b22c51a821a38b32be7eecd74431acf57fd8a232573561816ccfca9812d66491`, `jupPredict.ts` added to `UNCOMMITTED_AUTHORIZED` with Phase 18 comment; 9-entry assertion unchanged.
+- **Docs:** Phase 18 stage A/B/C + consolidated reports; this memory entry.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0, no diagnostics.
+- Full `bun test` → **1043 pass / 0 fail / 5883 expect() / 45 files** (baseline +4 tests exactly).
+- Focused 3-file (`jupPredict`, `jupPredict.bots`, `phase11.predictEphemeral`) → **113 pass / 0 fail / 405 expect()**.
+- Guard assertions: happy path asserts submitted `signatures[1]` byte-identical, `signatures[0]` non-zero, `assertValidTransactionSignatures` passes, `sent.length===1`; unsigned external asserts `sent.length===0` and `simCalls===0`.
+- `git diff --stat` → **3 files changed, +182 / −20**; no package/schema/lock/config changes.
+- Stage C independent verification: PASS recommendation; security boundary and protected-hash audit confirmed; no skips/`any`/`ts-ignore`.
+
+### 5. Findings & Dispositions
+- **Pre-signed external guard bug: CLOSED** — accepted + preserved; unsigned external, foreign payer, ghost requiredSigner all rejected.
+- **F18-C7 invalid-nonzero external signature coverage: DEFERRED (Low)** — verifier separately tested and runs pre-broadcast.
+- **F18-C8 temporary hash-gate relaxation: DEFERRED** — remove `jupPredict.ts` from `UNCOMMITTED_AUTHORIZED` after a Phase 18 commit to restore double-gating.
+- **Live provider/chain behavior: BLOCKED/UNVERIFIED** — no live authorization.
+- Provider-build trust boundary unchanged (pre-existing).
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static/unit evidence).** All executable gates green; independent review PASS; no blocking in-scope finding.
+- **Smallest next action:** after an authorized Phase 18 commit, remove `src/core/jupPredict.ts` from `UNCOMMITTED_AUTHORIZED` to restore the diff gate; optionally add a non-zero-but-invalid signature fail-closed test. No in-scope code work remains. No commit/push/deploy/bot/tx performed.

@@ -29,6 +29,7 @@ import {
 } from "../src/core/jupPredict";
 import type { Database } from "../src/db";
 import { encryptSecretKey, parseKekHex } from "../src/wallet/crypto";
+import { assertValidTransactionSignatures } from "../src/wallet/manager";
 
 const ROOT = "/home/xion/wagenn";
 const SENTINEL_KEY = "SENTINEL_JUP_PREDICT_KEY_9f3a";
@@ -708,6 +709,29 @@ function makeTx(feePayer: PublicKey): VersionedTransaction {
   return new VersionedTransaction(message);
 }
 
+function makeTwoSignerTx(
+  payer: PublicKey,
+  external: PublicKey,
+): VersionedTransaction {
+  const message = new TransactionMessage({
+    payerKey: payer,
+    recentBlockhash: "11111111111111111111111111111111",
+    instructions: [
+      SystemProgram.transfer({
+        fromPubkey: payer,
+        toPubkey: Keypair.generate().publicKey,
+        lamports: 1,
+      }),
+      SystemProgram.transfer({
+        fromPubkey: external,
+        toPubkey: Keypair.generate().publicKey,
+        lamports: 1,
+      }),
+    ],
+  }).compileToV0Message();
+  return new VersionedTransaction(message); // both required signature slots zero
+}
+
 function buildFor(
   tx: VersionedTransaction,
   ownerPubkey: string,
@@ -733,11 +757,15 @@ function makeConnection(options: {
   simErr?: unknown;
 } = {}) {
   const sent: Uint8Array[] = [];
+  let simCalls = 0;
   const connection = {
     getBlockHeight: async () => options.blockHeight ?? 100,
-    simulateTransaction: async () => ({
-      value: { err: options.simErr ?? null, logs: [], unitsConsumed: 0 },
-    }),
+    simulateTransaction: async () => {
+      simCalls += 1;
+      return {
+        value: { err: options.simErr ?? null, logs: [], unitsConsumed: 0 },
+      };
+    },
     sendRawTransaction: async (raw: Uint8Array) => {
       sent.push(raw);
       return "sig-rpc";
@@ -746,7 +774,13 @@ function makeConnection(options: {
       value: [{ err: null, confirmationStatus: "confirmed", slot: 1 }],
     }),
   } as unknown as Connection;
-  return { connection, sent };
+  return {
+    connection,
+    sent,
+    get simCalls() {
+      return simCalls;
+    },
+  };
 }
 
 describe("signAndSubmitJupTx", () => {
@@ -882,6 +916,101 @@ describe("signAndSubmitJupTx", () => {
     await expect(
       signAndSubmitJupTx({ connection, db, config, userId: USER_ID, build }),
     ).rejects.toMatchObject({ code: "STALE_BUILD" });
+  });
+
+  test("accepts a pre-signed external signer and preserves its slot", async () => {
+    const config = makeConfig();
+    const { db, keypair } = makeUserDb();
+    const externalKeypair = Keypair.generate();
+    const externalPubkey = externalKeypair.publicKey.toBase58();
+    const tx = makeTwoSignerTx(keypair.publicKey, externalKeypair.publicKey);
+    tx.sign([externalKeypair]); // pre-sign slot 1 only
+    const extSig = Buffer.from(tx.signatures[1]!);
+    const build = buildFor(tx, keypair.publicKey.toBase58(), {
+      requiredSigners: [keypair.publicKey.toBase58(), externalPubkey],
+    });
+    const { connection, sent } = makeConnection();
+    const result = await signAndSubmitJupTx({
+      connection,
+      db,
+      config,
+      userId: USER_ID,
+      build,
+    });
+    expect(result.via).toBe("rpc");
+    expect(sent.length).toBe(1);
+    const submitted = VersionedTransaction.deserialize(sent[0]!);
+    expect(Buffer.from(submitted.signatures[1]!).equals(extSig)).toBe(true);
+    expect(submitted.signatures[0]!.some((byte) => byte !== 0)).toBe(true);
+    expect(() => assertValidTransactionSignatures(submitted)).not.toThrow();
+  });
+
+  test("rejects an all-zero unsigned external signer", async () => {
+    const config = makeConfig();
+    const { db, keypair } = makeUserDb();
+    const externalKeypair = Keypair.generate();
+    const tx = makeTwoSignerTx(keypair.publicKey, externalKeypair.publicKey);
+    const build = buildFor(tx, keypair.publicKey.toBase58(), {
+      requiredSigners: [
+        keypair.publicKey.toBase58(),
+        externalKeypair.publicKey.toBase58(),
+      ],
+    });
+    const conn = makeConnection();
+    await expect(
+      signAndSubmitJupTx({
+        connection: conn.connection,
+        db,
+        config,
+        userId: USER_ID,
+        build,
+      }),
+    ).rejects.toMatchObject({ code: "UNSIGNED_EXTERNAL_SIGNER" });
+    expect(conn.sent.length).toBe(0);
+    expect(conn.simCalls).toBe(0);
+  });
+
+  test("rejects a foreign fee payer even with a pre-signed external", async () => {
+    const config = makeConfig();
+    const { db, keypair } = makeUserDb();
+    const attacker = Keypair.generate();
+    const externalKeypair = Keypair.generate();
+    const tx = makeTwoSignerTx(attacker.publicKey, externalKeypair.publicKey);
+    tx.sign([externalKeypair]);
+    const build = buildFor(tx, keypair.publicKey.toBase58());
+    const { connection, sent } = makeConnection();
+    await expect(
+      signAndSubmitJupTx({ connection, db, config, userId: USER_ID, build }),
+    ).rejects.toMatchObject({ code: "PAYER_MISMATCH" });
+    expect(sent.length).toBe(0);
+  });
+
+  test("rejects an unlisted/unsigned entry in build.requiredSigners", async () => {
+    const config = makeConfig();
+    const { db, keypair } = makeUserDb();
+    const externalKeypair = Keypair.generate();
+    const tx = makeTwoSignerTx(keypair.publicKey, externalKeypair.publicKey);
+    tx.sign([externalKeypair]);
+    const ghost = Keypair.generate().publicKey.toBase58();
+    const build = buildFor(tx, keypair.publicKey.toBase58(), {
+      requiredSigners: [
+        keypair.publicKey.toBase58(),
+        externalKeypair.publicKey.toBase58(),
+        ghost,
+      ],
+    });
+    const conn = makeConnection();
+    await expect(
+      signAndSubmitJupTx({
+        connection: conn.connection,
+        db,
+        config,
+        userId: USER_ID,
+        build,
+      }),
+    ).rejects.toMatchObject({ code: "UNSIGNED_EXTERNAL_SIGNER" });
+    expect(conn.sent.length).toBe(0);
+    expect(conn.simCalls).toBe(0);
   });
 });
 

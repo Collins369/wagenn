@@ -11,9 +11,10 @@
  *     `/execute` vs RPC submission, positions, close, claim.
  *
  * Signing isolation: `signAndSubmitJupTx` proves the user's DM wallet is the
- * fee payer and the only required signer, reuses `withUserWalletKeypair` for
- * AES-256-GCM decryption + buffer scrubbing, and never touches the relayer or
- * `sendGuardedTransaction`.
+ * fee payer, requires any additional required signer slot to be ALREADY
+ * pre-signed by the build provider (an unsigned external signer fails closed),
+ * reuses `withUserWalletKeypair` for AES-256-GCM decryption + buffer scrubbing,
+ * and never touches the relayer or `sendGuardedTransaction`.
  */
 import { Connection, VersionedTransaction } from "@solana/web3.js";
 import bs58 from "bs58";
@@ -992,7 +993,7 @@ export function createJupPredictClient(
 }
 
 // ---------------------------------------------------------------------------
-// Sign + submit (user-paid fee, user-only signer)
+// Sign + submit (user-paid fee; any extra required signer must be pre-signed)
 // ---------------------------------------------------------------------------
 
 export interface JupPredictSubmitResult {
@@ -1021,7 +1022,8 @@ function signatureFromTransaction(tx: VersionedTransaction): string {
  * Prove payer/signer isolation, decrypt the user's wallet, simulate, and submit.
  *
  * - The transaction's fee payer (`staticAccountKeys[0]`) MUST be the user's DM
- *   wallet and the ONLY required signer.
+ *   wallet. Any additional required signer slot MUST already be pre-signed by
+ *   the build provider; an unsigned external signer fails closed.
  * - Uses `withUserWalletKeypair` (AES-256-GCM, buffers scrubbed in `finally`).
  * - Never uses the relayer / `sendGuardedTransaction`.
  * - Uses `/execute` only when the build carries an execution context; otherwise
@@ -1090,31 +1092,50 @@ export async function signAndSubmitJupTx(
     }
 
     const required = message.header.numRequiredSignatures;
-    if (required !== 1) {
+    if (required < 1) {
       throw new JupPredictError(
         "UNSIGNED_EXTERNAL_SIGNER",
-        "Transaction requires external signers; refusing to sign.",
+        "Transaction has no required signers; refusing to sign.",
       );
     }
+
+    // Every required signer slot must be either the user's wallet (signed below)
+    // or an ALREADY pre-signed external signer. An unsigned external signer needs
+    // a key we do not hold, so fail closed. Cryptographic proof for all slots is
+    // later enforced by assertValidTransactionSignatures before any broadcast.
+    const preSignedExternals = new Set<string>();
     for (let index = 0; index < required; index += 1) {
       const key = message.staticAccountKeys[index];
-      if (!key || !key.equals(wallet.publicKey)) {
+      if (!key) {
         throw new JupPredictError(
           "UNSIGNED_EXTERNAL_SIGNER",
-          "Transaction requires a signer other than your wallet; refusing to sign.",
+          "Transaction requires an unsigned external signer; refusing to sign.",
         );
       }
-    }
-    for (const signer of build.requiredSigners) {
-      if (signer !== userPubkey) {
+      if (key.equals(wallet.publicKey)) continue;
+
+      const sig = tx.signatures[index];
+      const preSigned =
+        sig != null && sig.length === 64 && sig.some((byte) => byte !== 0);
+      if (!preSigned) {
         throw new JupPredictError(
           "UNSIGNED_EXTERNAL_SIGNER",
-          "Jupiter requested an external signer; refusing to sign.",
+          "Transaction requires an unsigned external signer; refusing to sign.",
         );
       }
+      preSignedExternals.add(key.toBase58());
     }
 
-    tx.sign([wallet]);
+    for (const signer of build.requiredSigners) {
+      if (signer === userPubkey) continue;
+      if (preSignedExternals.has(signer)) continue;
+      throw new JupPredictError(
+        "UNSIGNED_EXTERNAL_SIGNER",
+        "Jupiter requested an unsigned external signer; refusing to sign.",
+      );
+    }
+
+    tx.sign([wallet]); // preserves pre-signed external slots byte-for-byte
 
     const blockHeight = await connection.getBlockHeight("confirmed");
     if (blockHeight > txMeta.lastValidBlockHeight) {

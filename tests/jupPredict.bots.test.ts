@@ -1936,6 +1936,16 @@ describe("static audits", () => {
   // handling) and `src/core/autoClaim.ts` (imports the shared
   // `safeErrorMessage`). Their hashes are updated above; both remain in
   // `UNCOMMITTED_AUTHORIZED`, so the five prohibited files stay double-gated.
+  //
+  // Phase 18 authorizes the signer-guard change in `src/core/jupPredict.ts`
+  // (previously a prohibited file): `signAndSubmitJupTx` now accepts an
+  // already pre-signed external required signer while still failing closed on
+  // any unsigned external slot. Its hash is re-pinned to the post-Phase-18
+  // baseline and it is excluded from the uncommitted "diff vs HEAD" gate while
+  // the edit sits in the working tree; exact bytes remain enforced by the
+  // sha256 test above. Remove `src/core/jupPredict.ts` from
+  // `UNCOMMITTED_AUTHORIZED` after the Phase 18 commit to restore
+  // double-gating.
   const PROTECTED_FILE_HASHES: Record<string, string> = {
     "src/db/schema.ts":
       "908ff7a497e98a77a837405dd1ae8388ab2328e937940306b146a9738fe5c11b",
@@ -1954,7 +1964,7 @@ describe("static audits", () => {
     "src/core/canonical.ts":
       "b348f8b4de85840e130497119056ebf9a0c5c6170b38e04bd724b248ad804cf0",
     "src/core/jupPredict.ts":
-      "d45012971240e024737602ea26211490da03614e52524fa90e72bd8c09b3fe77",
+      "b22c51a821a38b32be7eecd74431acf57fd8a232573561816ccfca9812d66491",
   };
 
   // Files intentionally modified in the uncommitted working tree by their
@@ -1963,12 +1973,14 @@ describe("static audits", () => {
   //   - canonical.ts       : Phase 12 comment-only edit,
   //   - pmamm.ts           : Phase 13 + Phase 14 authorized edits,
   //   - autoClaim.ts       : Phase 13 authorized edit,
-  //   - cardBroadcaster.ts : Phase 14 authorized edit.
+  //   - cardBroadcaster.ts : Phase 14 authorized edit,
+  //   - jupPredict.ts      : Phase 18 signer-guard edit.
   const UNCOMMITTED_AUTHORIZED = new Set([
     "src/core/canonical.ts",
     "src/core/pmamm.ts",
     "src/core/autoClaim.ts",
     "src/workers/cardBroadcaster.ts",
+    "src/core/jupPredict.ts",
   ]);
   const DIFF_VS_HEAD_TARGETS = Object.keys(PROTECTED_FILE_HASHES).filter(
     (file) => !UNCOMMITTED_AUTHORIZED.has(file),
