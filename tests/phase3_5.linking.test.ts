@@ -678,38 +678,50 @@ describe("TG /link — UX + fail-closed", () => {
 });
 
 // ---------------------------------------------------------------------------
-// TG wallet-card subtitle
+// TG wallet address card — unconditional Discord cross-link blockquote
 // ---------------------------------------------------------------------------
 
-describe("TG wallet card subtitle after the address", () => {
-  test("unlinked wallet shows the /link nudge directly after the address", async () => {
+describe("TG wallet address card", () => {
+  // Batch 1 §4.3 (intentional behavior change): BOTH linked and unlinked users
+  // now receive the SAME unconditional /link blockquote directly after the full
+  // address. The old linked-only "You can add funds..." funding subtitle was
+  // retired, so these tests assert the shared copy rather than a conditional one.
+  const UNCONDITIONAL_SUFFIX =
+    "</code>\n\n<blockquote>Link your discord with /link for a cross-platform experience</blockquote>";
+
+  test("unlinked wallet shows the unconditional /link blockquote", async () => {
     const clock = { value: 1_900_000_000_000 };
     const { db } = makeStatefulDb([tgRow({ discordId: null })]);
     const tg = makeTg(clock, { db });
     await tg.bot.init();
     await tg.bot.handleUpdate(privateMsg("/wallet"));
 
-    const card = tgMessages(tg.calls, "Wallet Card").at(-1)!;
+    const card = tgMessages(tg.calls, "Wallet address").at(-1)!;
     expect(card).toBeDefined();
-    expect(String(card.payload.text)).toContain(
-      "</code>\n<i>Link your Discord with /link for a cross-platform experience.</i>",
-    );
+    const text = String(card.payload.text);
+    // Full untruncated address, no ellipsis.
+    expect(text).toContain(`Wallet address\n<code>${W1}</code>`);
+    expect(text).not.toContain("…");
+    expect(text).toContain(UNCONDITIONAL_SUFFIX);
   });
 
-  test("linked wallet shows the funding subtitle directly after the address", async () => {
+  test("linked wallet shows the same unconditional /link blockquote", async () => {
     const clock = { value: 1_900_000_000_000 };
     const { db } = makeStatefulDb([tgRow({ discordId: 111n })]);
     const tg = makeTg(clock, { db });
     await tg.bot.init();
     await tg.bot.handleUpdate(privateMsg("/wallet"));
 
-    const card = tgMessages(tg.calls, "Wallet Card").at(-1)!;
-    expect(String(card.payload.text)).toContain(
-      "</code>\n<i>You can add funds to your wallet address.</i>",
-    );
+    const card = tgMessages(tg.calls, "Wallet address").at(-1)!;
+    expect(card).toBeDefined();
+    const text = String(card.payload.text);
+    expect(text).toContain(`Wallet address\n<code>${W1}</code>`);
+    expect(text).toContain(UNCONDITIONAL_SUFFIX);
+    // The retired linked-only funding subtitle must not resurface.
+    expect(text).not.toContain("You can add funds to your wallet address.");
   });
 
-  test("post-generate wallet card carries the unlinked nudge", async () => {
+  test("post-generate wallet card carries the unconditional /link blockquote", async () => {
     const clock = { value: 1_900_000_000_000 };
     const { db } = makeStatefulDb([]);
     const tg = makeTg(clock, {
@@ -720,14 +732,12 @@ describe("TG wallet card subtitle after the address", () => {
     await tg.bot.handleUpdate(privateMsg("/start"));
     await tg.bot.handleUpdate(privateMsg("⚡ Generate New"));
 
-    const card = tgMessages(tg.calls, "Wallet Card").at(-1)!;
+    const card = tgMessages(tg.calls, "Wallet address").at(-1)!;
     expect(card).toBeDefined();
-    expect(String(card.payload.text)).toContain(
-      "</code>\n<i>Link your Discord with /link for a cross-platform experience.</i>",
-    );
+    expect(String(card.payload.text)).toContain(UNCONDITIONAL_SUFFIX);
   });
 
-  test("post-import wallet card carries the unlinked nudge", async () => {
+  test("post-import wallet card carries the unconditional /link blockquote", async () => {
     const clock = { value: 1_900_000_000_000 };
     const { db } = makeStatefulDb([]);
     const tg = makeTg(clock, {
@@ -739,11 +749,9 @@ describe("TG wallet card subtitle after the address", () => {
     await tg.bot.handleUpdate(privateMsg("🔑 Import Key"));
     await tg.bot.handleUpdate(privateMsg("[1,2,3]"));
 
-    const card = tgMessages(tg.calls, "Wallet Card").at(-1)!;
+    const card = tgMessages(tg.calls, "Wallet address").at(-1)!;
     expect(card).toBeDefined();
-    expect(String(card.payload.text)).toContain(
-      "</code>\n<i>Link your Discord with /link for a cross-platform experience.</i>",
-    );
+    expect(String(card.payload.text)).toContain(UNCONDITIONAL_SUFFIX);
   });
 });
 

@@ -1243,9 +1243,12 @@ describe("key export", () => {
     const warning = harness.calls.find(
       (entry) =>
         entry.method === "sendMessage" &&
-        String(entry.payload.text ?? "").includes("Export Warning"),
+        String(entry.payload.text ?? "").includes("⚠️ Caution"),
     );
     expect(warning).toBeDefined();
+    expect(String(warning!.payload.text)).toContain(
+      "<blockquote>The key is shown once and auto-deleted after 30 seconds. Export your keys in private.</blockquote>",
+    );
 
     // Step 2: tapping Reveal sends the spoilered key + arms the 30s delete.
     await harness.bot.handleUpdate(callbackUpdate("x:exp", 700, 700, false));
@@ -2215,7 +2218,7 @@ describe("P2.5 — IMPORT_PROMPT state", () => {
 });
 
 describe("P2.5 — WALLET_HOME state", () => {
-  test("/wallet bound sends persistent 5-button tray then a separate copy_text Wallet Card", async () => {
+  test("/wallet bound sends persistent 5-button tray then a separate copy_text Wallet Address card", async () => {
     const { db } = makeWalletDb(walletUserRow());
     const harness = makeHarness({ db });
     await harness.bot.init();
@@ -2224,9 +2227,15 @@ describe("P2.5 — WALLET_HOME state", () => {
     const banner = harness.calls.find(
       (entry) =>
         entry.method === "sendMessage" &&
-        String(entry.payload.text ?? "").includes("✅ Wallet ready."),
+        String(entry.payload.text ?? "").includes("✅ Your wallet is ready."),
     );
     expect(banner).toBeDefined();
+    // Batch 1 §4.2: duplicate beta disclaimer removed from the ready card.
+    expect(String(banner!.payload.text)).toBe(
+      "✅ Your wallet is ready.\nExport your keys anytime to manage your assets in your Solflare or crypto wallet",
+    );
+    expect(String(banner!.payload.text)).not.toContain("unaudited");
+    expect(String(banner!.payload.text)).not.toContain("Beta");
     const markup = replyKeyboardOf(banner!)!;
     expect(markup.is_persistent).toBe(true);
     expect(markup.resize_keyboard).toBe(true);
@@ -2249,9 +2258,16 @@ describe("P2.5 — WALLET_HOME state", () => {
     const card = harness.calls.find(
       (entry) =>
         entry.method === "sendMessage" &&
-        String(entry.payload.text ?? "").includes("Wallet Card"),
+        String(entry.payload.text ?? "").includes("Wallet address"),
     );
     expect(card).toBeDefined();
+    // Batch 1 §4.3: full untruncated address + unconditional /link blockquote.
+    expect(String(card!.payload.text)).toBe(
+      `Wallet address\n<code>${WALLET_PUBKEY}</code>\n\n<blockquote>Link your discord with /link for a cross-platform experience</blockquote>`,
+    );
+    expect(String(card!.payload.text)).not.toContain("…");
+    expect(String(card!.payload.text)).not.toContain("🏦");
+    expect(card!.payload.parse_mode).toBe("HTML");
     const inline = (
       card!.payload.reply_markup as {
         inline_keyboard: Array<
@@ -2263,6 +2279,8 @@ describe("P2.5 — WALLET_HOME state", () => {
       button.text.includes("Copy Address"),
     );
     expect(copyButton).toBeDefined();
+    // Batch 1 §4.3: emoji-free label so only Telegram's native copy icon renders.
+    expect(copyButton!.text).toBe("Copy Address");
     expect(copyButton!.copy_text?.text).toBe(WALLET_PUBKEY);
     expect(copyButton!.callback_data).toBeUndefined();
   });
@@ -2292,7 +2310,7 @@ describe("P2.5 — WALLET_HOME state", () => {
 });
 
 describe("P2.5 — EXPORT_CONFIRM state", () => {
-  test("warning → reveal (spoiler, stripped buttons, 30s delete, Delete Now)", async () => {
+  test("warning → reveal (spoiler, stripped buttons, 30s delete, Dismiss)", async () => {
     const logs: string[] = [];
     const logger = {
       trace: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
@@ -2313,9 +2331,14 @@ describe("P2.5 — EXPORT_CONFIRM state", () => {
     const warning = harness.calls.find(
       (entry) =>
         entry.method === "sendMessage" &&
-        String(entry.payload.text ?? "").includes("Export Warning"),
+        String(entry.payload.text ?? "").includes("⚠️ Caution"),
     );
     expect(warning).toBeDefined();
+    // Batch 1 §4.6: exact Caution copy with native <blockquote>.
+    expect(String(warning!.payload.text)).toBe(
+      "⚠️ Caution\nAnyone with your keys can control your assets.\n\n<blockquote>The key is shown once and auto-deleted after 30 seconds. Export your keys in private.</blockquote>",
+    );
+    expect(warning!.payload.parse_mode).toBe("HTML");
     const warningButtons = (
       warning!.payload.reply_markup as {
         inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
@@ -2346,6 +2369,10 @@ describe("P2.5 — EXPORT_CONFIRM state", () => {
       "<tg-spoiler>SYNTHETICKEY123</tg-spoiler>",
     );
     expect(String(spoiler!.payload.text)).not.toContain("<code>");
+    // Batch 1 §4.6b: body is unchanged (not wrapped in <code>).
+    expect(String(spoiler!.payload.text)).toContain(
+      "<i>Auto-deletes in 30 seconds. Never share this key.</i>",
+    );
     const spoilerButtons = (
       spoiler!.payload.reply_markup as {
         inline_keyboard: Array<
@@ -2358,16 +2385,19 @@ describe("P2.5 — EXPORT_CONFIRM state", () => {
         >;
       }
     ).inline_keyboard.flat();
+    // Batch 1 §4.6b: emoji-free labels; native copy icon only.
     expect(spoilerButtons[0]).toMatchObject({
-      text: "📋 Copy Private Key",
+      text: "Copy Key",
       style: "primary",
       copy_text: { text: "SYNTHETICKEY123" },
     });
+    expect(spoilerButtons[0]!.text).not.toContain("📋");
     expect(spoilerButtons[1]).toMatchObject({
-      text: "🗑 Delete Now",
+      text: "Dismiss",
       style: "danger",
       callback_data: "x:delnow",
     });
+    expect(spoilerButtons[1]!.text).not.toContain("🗑");
     expect(harness.schedule.some((entry) => entry.delayMs === 30_000)).toBe(
       true,
     );
@@ -2386,7 +2416,7 @@ describe("P2.5 — EXPORT_CONFIRM state", () => {
 });
 
 describe("P2.5 — DELETE_CONFIRM state", () => {
-  test("shows live balances, confirms delete, and returns to NO_WALLET", async () => {
+  test("shows delete confirmation (no live balance), confirms delete, and returns to NO_WALLET", async () => {
     const logs: string[] = [];
     const logger = {
       trace: (...a: unknown[]) => logs.push(a.map(String).join(" ")),
@@ -2421,12 +2451,16 @@ describe("P2.5 — DELETE_CONFIRM state", () => {
     const warning = harness.calls.find(
       (entry) =>
         entry.method === "sendMessage" &&
-        String(entry.payload.text ?? "").includes("Delete Wallet"),
+        String(entry.payload.text ?? "").includes("Are you sure you want to delete?"),
     );
     expect(warning).toBeDefined();
     const text = String(warning!.payload.text);
-    expect(text).toContain("USDC 2.5");
-    expect(text).toContain("SOL 0.03");
+    // Batch 1 §4.7: exact copy, no "Live balance:" line.
+    expect(text).toBe(
+      "Are you sure you want to delete?\nExport your keys first before deleting.\n\n<blockquote>If you delete your wallet without exporting your keys, your assets become inaccessible</blockquote>",
+    );
+    expect(text).not.toContain("Live balance:");
+    expect(warning!.payload.parse_mode).toBe("HTML");
     const buttons = (
       warning!.payload.reply_markup as {
         inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
@@ -2437,6 +2471,9 @@ describe("P2.5 — DELETE_CONFIRM state", () => {
       "⚠️ Confirm Delete",
       "← Cancel",
     ]);
+    // Batch 1 §4.7: Export First cross-links to the Caution card (x:expc).
+    const exportFirst = buttons.find((b) => b.text.includes("Export First"))!;
+    expect(exportFirst.callback_data).toBe("x:expc");
     const confirm = buttons.find((b) => b.text.includes("Confirm Delete"))!;
     expect(confirm.callback_data).toMatch(/^x:del:/);
     const nonce = confirm.callback_data.slice("x:del:".length);
@@ -2507,7 +2544,9 @@ describe("P2.5 — stale-state guards", () => {
     expect(exportCalls).toBe(0);
     expect(
       harness.calls.some((entry) =>
-        /Export Warning|Delete Wallet/.test(String(entry.payload.text ?? "")),
+        /⚠️ Caution|Are you sure you want to delete\?/.test(
+          String(entry.payload.text ?? ""),
+        ),
       ),
     ).toBe(false);
   });
@@ -2630,7 +2669,7 @@ describe("P2.5-B3 — export zero-leak", () => {
 // ---------------------------------------------------------------------------
 
 describe("P2.5-B3 — shared portfolio text", () => {
-  test("DM /portfolio uses formatPortfolioText", async () => {
+  test("DM /portfolio uses the Telegram compact Assets/Positions layout", async () => {
     const harness = makeHarness({
       db: makeTelegramDb([[walletUserRow()], []]).db,
       loadWalletBalances: async () => ({
@@ -2645,13 +2684,17 @@ describe("P2.5-B3 — shared portfolio text", () => {
     const message = harness.calls.find(
       (entry) =>
         entry.method === "sendMessage" &&
-        String(entry.payload.text ?? "").includes("💼 Assets:"),
+        String(entry.payload.text ?? "").includes("Positions"),
     );
     expect(message).toBeDefined();
     const text = String(message!.payload.text);
-    expect(text).toContain("💼 Assets: $2.50 USDC · 0.03 SOL (~$8.50 total)");
-    expect(text).toContain("<b>Open (0):</b> None");
-    expect(text).toContain("<b>Closed (0):</b> None");
+    // Batch 1 §4.4: compact zero-position layout (no $, no ~$total, no None).
+    expect(text).toBe(
+      "Assets\nSOL: 0.03SOL\nUSDC: 2.5USDC\n\nPositions\nOpen: 0\nClosed: 0\nPrediction: 0",
+    );
+    expect(text).not.toContain("$");
+    expect(text).not.toContain("None");
+    expect(text).not.toContain("~$");
     expect(text).not.toContain("Beta · PREDICT");
     expect(text).not.toContain("unaudited");
   });
@@ -3085,32 +3128,23 @@ describe("P2.5-B5 — relayer alert stays internal", () => {
 });
 
 describe("P2.5-B5 — no Beta/unaudited strings in bots or rendered cards", () => {
-  test("static: onboarding-only disclosure; all other bot sources are Beta/unaudited-free", async () => {
-    const DISCLOSURE =
-      "Beta · unaudited — micro-stakes ($10–$100) recommended.";
+  test("static: Telegram onboarding uses the beta blockquote; no unaudited anywhere", async () => {
+    const BETA_BLOCKQUOTE =
+      "<blockquote>Wagenn is in beta. Micro stakes ($10 - $100) are recommended</blockquote>";
     for (const file of listTs("src/bots")) {
       const source = await readRel(file);
       // The retired Phase 2.5 card string never returns anywhere.
       expect(source).not.toContain("Beta · PREDICT");
+      // Batch 1 §4.1/§4.2: the legacy "unaudited" disclosure is fully retired.
+      expect(source).not.toContain("unaudited");
       if (file.endsWith("/telegram.ts")) {
-        // The DM onboarding disclosure is the ONLY permitted "unaudited" text,
-        // and only on the NO_WALLET / WALLET_READY tray lines.
-        const unauditedLines = source
-          .split("\n")
-          .filter((line) => line.includes("unaudited"));
-        expect(unauditedLines.length).toBeGreaterThanOrEqual(1);
-        for (const line of unauditedLines) {
-          expect(line).toContain(DISCLOSURE);
-          expect(/No wallet yet|Wallet ready/.test(line)).toBe(true);
-        }
-      } else {
-        // cardRenderer.ts, discord.ts, etc. stay entirely disclosure-free.
-        expect(source).not.toContain("unaudited");
+        // The new native quote is present on the no-wallet /start tray.
+        expect(source).toContain(BETA_BLOCKQUOTE);
       }
     }
   });
 
-  test("rendered: onboarding shows the disclosure; public cards stay clean", async () => {
+  test("rendered: unbound /start shows the beta blockquote; public cards stay clean", async () => {
     const harness = makeHarness({
       db: makeWalletDb(walletUserRow()).db,
       loadMarketByCode: async () => marketLookup(),
@@ -3165,23 +3199,31 @@ describe("P2.5-B5 — no Beta/unaudited strings in bots or rendered cards", () =
     const sentTexts = harness.calls
       .filter((entry) => entry.method === "sendMessage")
       .map((entry) => String(entry.payload.text ?? ""));
-    const onboarding = sentTexts
-      .filter((text) => /No wallet yet|Wallet ready/.test(text))
-      .join("\n");
     const cards = sentTexts
       .filter((text) => text.includes("├ Pool:"))
       .join("\n");
 
-    // Onboarding carries the DM beta disclosure...
-    expect(onboarding.length).toBeGreaterThan(0);
-    expect(onboarding).toContain(
-      "Beta · unaudited — micro-stakes ($10–$100) recommended.",
-    );
-    expect(onboarding).not.toContain("Beta · PREDICT");
-    // ...but the rendered public market cards remain entirely clean.
+    // No rendered bot surface (DM or card) carries the retired disclosure.
+    expect(sentTexts.join("\n")).not.toContain("unaudited");
+    // ...and the rendered public market cards remain entirely clean.
     expect(cards.length).toBeGreaterThan(0);
     expect(cards).not.toContain("unaudited");
     expect(cards).not.toContain("Beta · PREDICT");
+
+    // Batch 1 §4.1: a brand-new (no-wallet) user's /start carries the beta
+    // note as a native Telegram quote.
+    const fresh = makeHarness({ db: makeWalletDb(null).db });
+    await fresh.bot.init();
+    await fresh.bot.handleUpdate(privateMessageUpdate("/start"));
+    const onboarding = fresh.calls
+      .filter((entry) => entry.method === "sendMessage")
+      .map((entry) => String(entry.payload.text ?? ""))
+      .find((text) => text.includes("Welcome to wagenn"));
+    expect(onboarding).toBeDefined();
+    expect(onboarding).toBe(
+      "Welcome to wagenn, home for social prediction markets.\n\nTo continue, create a wallet, or import an existing wallet.\n\n<blockquote>Wagenn is in beta. Micro stakes ($10 - $100) are recommended</blockquote>",
+    );
+    expect(onboarding).not.toContain("unaudited");
   });
 });
 
@@ -3465,5 +3507,300 @@ describe("TG ticket cancel — same-user, single ack, no nonce", () => {
       .map((c) => String((c.payload as { text?: unknown }).text))
       .join("|");
     expect(alert).toMatch(/another user/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Batch 1 — Telegram DM UX cleanup (exact-copy regressions §4.1–§4.7)
+// ---------------------------------------------------------------------------
+
+describe("Batch 1 — Telegram DM UX cleanup", () => {
+  test("§4.1 no-wallet /start uses the new HTML copy + beta blockquote", async () => {
+    const harness = makeHarness({ db: makeWalletDb(null).db });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/start"));
+
+    const tray = lastReplyTray(harness)!;
+    expect(tray).toBeDefined();
+    expect(String(tray.payload.text)).toBe(
+      "Welcome to wagenn, home for social prediction markets.\n\nTo continue, create a wallet, or import an existing wallet.\n\n<blockquote>Wagenn is in beta. Micro stakes ($10 - $100) are recommended</blockquote>",
+    );
+    expect(tray.payload.parse_mode).toBe("HTML");
+    // Generate/Import keyboard unchanged.
+    expect(trayLabels(tray)).toEqual(["⚡ Generate New", "🔑 Import Key"]);
+    expect(String(tray.payload.text)).not.toContain("No wallet yet");
+    expect(String(tray.payload.text)).not.toContain("unaudited");
+  });
+
+  test("§4.2/§4.3 ready banner + full-address card (no beta, emoji-free copy)", async () => {
+    const harness = makeHarness({ db: makeWalletDb(walletUserRow()).db });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/wallet"));
+
+    const banner = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").startsWith("✅ Your wallet is ready."),
+    );
+    expect(banner).toBeDefined();
+    expect(String(banner!.payload.text)).toBe(
+      "✅ Your wallet is ready.\nExport your keys anytime to manage your assets in your Solflare or crypto wallet",
+    );
+    expect(String(banner!.payload.text)).not.toMatch(/unaudited|Beta/);
+
+    const card = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").startsWith("Wallet address"),
+    );
+    expect(card).toBeDefined();
+    expect(String(card!.payload.text)).toBe(
+      `Wallet address\n<code>${WALLET_PUBKEY}</code>\n\n<blockquote>Link your discord with /link for a cross-platform experience</blockquote>`,
+    );
+    expect(String(card!.payload.text)).not.toContain("…");
+    const button = (
+      card!.payload.reply_markup as {
+        inline_keyboard: Array<
+          Array<{ text: string; copy_text?: { text: string }; callback_data?: string }>
+        >;
+      }
+    ).inline_keyboard.flat()[0]!;
+    expect(button.text).toBe("Copy Address");
+    expect(button.copy_text?.text).toBe(WALLET_PUBKEY);
+    expect(button.callback_data).toBeUndefined();
+  });
+
+  test("§4.4 DM /portfolio itemizes >0 positions under Open/Closed", async () => {
+    const tradeRows = [
+      { marketPda: "PDA_OPEN", action: "BUY_YES", shares: 1_000_000n },
+      { marketPda: "PDA_CLOSED", action: "BUY_NO", shares: 2_000_000n },
+    ];
+    const marketRows = [
+      {
+        marketPda: "PDA_OPEN",
+        shortCode: "WGN-OPEN1",
+        status: "LIVE",
+        winningSide: null,
+      },
+      {
+        marketPda: "PDA_CLOSED",
+        shortCode: "WGN-CLOS1",
+        status: "RESOLVED",
+        winningSide: "NO",
+      },
+    ];
+    const harness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], tradeRows, marketRows]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+
+    const message = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Positions"),
+    );
+    expect(message).toBeDefined();
+    const text = String(message!.payload.text);
+    // Counts reflect the underlying open/closed partitions; rows are itemized.
+    expect(text).toBe(
+      "Assets\nSOL: 0.03SOL\nUSDC: 2.5USDC\n\nPositions\nOpen: 1\n• WGN-OPEN1 YES 1 · LIVE\nClosed: 1\n• WGN-CLOS1 NO 2 · RESOLVED\nPrediction: 0",
+    );
+    expect(text).not.toContain("$");
+    expect(text).not.toContain("~$");
+    expect(text).not.toContain("None");
+  });
+
+  test("§4.4 Prediction count equals filtered prediction positions + block", async () => {
+    // 2 raw positions → 1 BisonFi position filtered out → Prediction: 1.
+    const positions = [
+      {
+        pubkey: "P1",
+        positionPubkey: "P1",
+        marketId: "POLY-1",
+        provider: "polymarket",
+        isYes: true,
+        contractsMicro: 12_000_000n,
+        totalCostUsdE6: 5_000_000n,
+        valueUsdE6: 6_000_000n,
+        avgPriceUsdE6: 410_000n,
+        sellPriceUsdE6: 600_000n,
+        pnlUsdE6: 1_000_000n,
+        claimed: false,
+        claimedUsdE6: null,
+        claimable: false,
+        payoutUsdE6: null,
+        marketMetadata: { title: "Will SOL close above $200?" },
+        raw: {},
+      },
+      {
+        pubkey: "P2",
+        positionPubkey: "P2",
+        marketId: "BISON-9",
+        provider: "bisonfi",
+        isYes: true,
+        contractsMicro: 1_000_000n,
+        totalCostUsdE6: 1_000_000n,
+        valueUsdE6: 1_000_000n,
+        avgPriceUsdE6: 1_000_000n,
+        sellPriceUsdE6: 1_000_000n,
+        pnlUsdE6: 0n,
+        claimed: false,
+        claimedUsdE6: null,
+        claimable: true,
+        payoutUsdE6: null,
+        marketMetadata: { title: "BISON TITLE" },
+        raw: {},
+      },
+    ];
+    const harness = makeHarness(
+      {
+        db: makeTelegramDb([[walletUserRow()], []]).db,
+        loadWalletBalances: async () => ({
+          usdcE6: 2_500_000n,
+          lamports: 30_000_000n,
+        }),
+        prediction: { getPositions: async () => positions },
+      },
+      {
+        JUP_PREDICT_ENABLED: "true",
+        // Dummy placeholders required by config validation (never used offline).
+        JUPITER_API_KEY: "test-jupiter-key-not-real",
+        WAGENN_MASTER_KEK_HEX: "a".repeat(64),
+      },
+    );
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+
+    const message = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Positions"),
+    );
+    expect(message).toBeDefined();
+    const text = String(message!.payload.text);
+    // The compact count and the shared 📈 Prediction (N) block agree, and the
+    // filtered BisonFi title never leaks.
+    expect(text).toContain("Prediction: 1");
+    expect(text).toContain("Prediction (1)");
+    expect(text).not.toContain("BISON TITLE");
+  });
+
+  test("§4.5 cap prompt is HTML-escaped on all three entry paths", async () => {
+    const EXPECTED =
+      "Set your position limit with /cap\n\nSend /cap &lt;USD&gt; to effect it\nExample: /cap 25";
+    const harness = makeHarness({ db: makeWalletDb(walletUserRow()).db });
+    await harness.bot.init();
+
+    // Path 1: reply-tray "⚙️ Cap".
+    await harness.bot.handleUpdate(privateMessageUpdate("⚙️ Cap"));
+    // Path 2: /cap with no args.
+    await harness.bot.handleUpdate(privateMessageUpdate("/cap"));
+    // Path 3: inline wallet-action CAP callback (w:CAP).
+    await harness.bot.handleUpdate(callbackUpdate("w:CAP", 700, 700, false));
+
+    const capMessages = harness.calls.filter(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes(
+          "Set your position limit with /cap",
+        ),
+    );
+    expect(capMessages.length).toBe(3);
+    for (const entry of capMessages) {
+      expect(String(entry.payload.text)).toBe(EXPECTED);
+      expect(entry.payload.parse_mode).toBe("HTML");
+      // No raw angle-bracket tag that Telegram would strip/reject.
+      expect(String(entry.payload.text)).not.toContain("<USD>");
+    }
+  });
+
+  test("§4.7 x:expc → Caution (no reveal) → x:exp spoiler → x:delnow delete", async () => {
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      loadKeyExport: async () => ({ text: "SYNTHETICKEY123" }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("🗑 Delete"));
+
+    const delCard = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes(
+          "Are you sure you want to delete?",
+        ),
+    );
+    expect(delCard).toBeDefined();
+    expect(String(delCard!.payload.text)).not.toContain("Live balance:");
+
+    // Tap Export First → strip the Delete card buttons + send Caution, no reveal.
+    const before = harness.calls.length;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:expc", 700, 700, false, 20),
+    );
+    const since = harness.calls.slice(before);
+    const strips = since.filter(
+      (c) => c.method === "editMessageReplyMarkup",
+    );
+    expect(strips.length).toBe(1);
+    expect(strips[0]!.payload.message_id).toBe(20);
+    expect(
+      (
+        strips[0]!.payload.reply_markup as { inline_keyboard: unknown[] }
+      ).inline_keyboard,
+    ).toEqual([]);
+    const cautions = since.filter(
+      (c) =>
+        c.method === "sendMessage" &&
+        String(c.payload.text ?? "").includes("⚠️ Caution"),
+    );
+    // Exactly one Caution card — no duplicate, no loop.
+    expect(cautions.length).toBe(1);
+    expect(String(cautions[0]!.payload.text)).toBe(
+      "⚠️ Caution\nAnyone with your keys can control your assets.\n\n<blockquote>The key is shown once and auto-deleted after 30 seconds. Export your keys in private.</blockquote>",
+    );
+    expect(
+      since.some((c) =>
+        String(c.payload.text ?? "").includes("<tg-spoiler>"),
+      ),
+    ).toBe(false);
+
+    // Reveal → spoiler key with emoji-free Copy Key / Dismiss + 30s schedule.
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:exp", 700, 700, false, 21),
+    );
+    const spoiler = harness.calls.find(
+      (c) =>
+        c.method === "sendMessage" &&
+        String(c.payload.text ?? "").includes("<tg-spoiler>"),
+    );
+    expect(spoiler).toBeDefined();
+    expect(String(spoiler!.payload.text)).toContain(
+      "<tg-spoiler>SYNTHETICKEY123</tg-spoiler>",
+    );
+    const labels = (
+      spoiler!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string }>>;
+      }
+    ).inline_keyboard
+      .flat()
+      .map((b) => b.text);
+    expect(labels).toEqual(["Copy Key", "Dismiss"]);
+    expect(harness.schedule.some((s) => s.delayMs === 30_000)).toBe(true);
+
+    // Dismiss → delete the spoiler message.
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:delnow", 700, 700, false, 1_000),
+    );
+    expect(
+      harness.calls.some(
+        (c) =>
+          c.method === "deleteMessage" && c.payload.message_id === 1_000,
+      ),
+    ).toBe(true);
   });
 });

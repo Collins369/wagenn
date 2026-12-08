@@ -418,7 +418,7 @@ describe("phase 13 — Telegram DM LP withdraw", () => {
       .find(
         (entry) =>
           entry.method === "sendMessage" &&
-          String(entry.payload.text ?? "").includes("💼 Assets"),
+          String(entry.payload.text ?? "").includes("Positions"),
       );
     const data = telegramCallbackData(portfolio);
     expect(data).toContain(`c:${SHORT_CODE}:LP`);
@@ -448,7 +448,7 @@ describe("phase 13 — Telegram DM LP withdraw", () => {
       .find(
         (entry) =>
           entry.method === "sendMessage" &&
-          String(entry.payload.text ?? "").includes("💼 Assets"),
+          String(entry.payload.text ?? "").includes("Positions"),
       );
     const data = telegramCallbackData(portfolio);
     expect(data).toContain(`c:${SHORT_CODE}:LP`);

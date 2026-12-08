@@ -412,7 +412,7 @@ describe("phase 9 — Telegram DM claim button", () => {
       .find(
         (entry) =>
           entry.method === "sendMessage" &&
-          String(entry.payload.text ?? "").includes("💼 Assets"),
+          String(entry.payload.text ?? "").includes("Positions"),
       );
     const data = telegramCallbackData(portfolio);
     expect(data).toContain(`c:${SHORT_CODE}:USDC`);

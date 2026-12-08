@@ -1049,3 +1049,51 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to offline/static/unit evidence).** All executable gates green; independent review PASS; no blocking in-scope finding.
 - **Smallest next action:** after an authorized Phase 19 commit, remove `jupPredict.ts` and `canonical.ts` from `UNCOMMITTED_AUTHORIZED`; optionally add a `.raw` diagnostic-only comment. No in-scope code work remains. No commit/push/deploy/bot/tx performed.
+
+---
+
+## [2026-12-08] UX Batch 1 — Telegram DM UX Cleanup (`PASS` bounded — offline/static/unit/fake-seam; live Telegram NOT VERIFIED)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Execute `docs/TASK_UX.md` Batch 1 — exact Telegram DM copy/control cleanup for `/start`, Wallet Ready/Address, `/portfolio`, `/cap`, Export Caution/spoiler, and Delete confirmation, including `Export First` cross-link parity.
+- **Scope:** Telegram DM only. Zero changes to Discord handlers/cards, group market cards, shared `cardRenderer`/`predictUi` builders, DB/Drizzle schema, relayer, pm-AMM, Jupiter `/predict`, and the 9 protected files. No commit/push/deploy/live ops.
+- **Baseline:** `HEAD b657e3f` ("test: restore double-gating for all protected files"); clean tracked worktree (3 pre-existing untracked docs); `bun run typecheck` exit 0; full suite **1,060 pass / 0 fail / 5,946 expect / 45 files**. Protected gate: 9 hashes matched; `UNCOMMITTED_AUTHORIZED` empty (the Phase 19 deferred post-commit cleanup is now confirmed **CLOSED** at this baseline).
+
+### 2. Decisions & Implementation
+- **4.1/4.2:** New no-wallet welcome with native `<blockquote>` beta note; new Wallet Ready banner; duplicate `Beta · unaudited` disclaimer removed. `sendReplyTray` gained optional HTML mode.
+- **4.3:** `sendWalletHome` now renders the full untruncated pubkey in `<code>`, an **unconditional** `<blockquote>` `/link` line, and an emoji-free `Copy Address` `copy_text` button. The obsolete linked-only "You can add funds…" subtitle and `shortenAddress` helper were removed. Intentional behavior change documented; phase3_5 coverage rewritten for linked + unlinked users.
+- **4.4:** Added Telegram-only `formatTelegramPortfolioText`/`formatTelegramPositionRow`: `Assets`/`Positions`, `SOL:{n}SOL`, `USDC:{n}USDC`, `Open/Closed/Prediction` counts, itemized rows when counts >0, compact when 0. Shared `formatPortfolioText` left byte-identical for Discord + group ephemeral. The shared `📈 Prediction (N):` block is appended only when N>0 to satisfy §4.4 and the protected literal `Prediction (N)` assertion.
+- **4.5:** One `CAP_USAGE_HTML` constant with escaped `&lt;USD&gt;` used at all three entry paths (reply-tray `⚙️ Cap`, `/cap` no-arg, inline wallet-action CAP), each with HTML parse mode.
+- **4.6:** Exact Caution copy + `<blockquote>`; spoiler body, `copy_text`, `x:delnow` callback, and 30s schedule unchanged; labels now `Copy Key` / `Dismiss`.
+- **4.7:** Exact Delete copy without `Live balance:`; balance fetch removed; Delete card's `Export First` now emits `x:expc`, which strips the Delete card and shows Caution (no reveal); `x:exp` remains the sole reveal trigger. No loop.
+- **Spec drift:** `/export` and `/delete` slash commands do not exist; only existing tray buttons/inline links were changed — no new commands. Group ephemeral portfolio intentionally remains legacy.
+- **Review catch:** First build pass accidentally removed the required `Copy Address` button; orchestrator caught it in the diff and build-worker restored it. Comment-only cleanup followed; final tree re-verified.
+
+### 3. Files Changed
+- **Source:** `src/bots/telegram.ts` (only source file).
+- **Tests:** `tests/phase2.telegram.test.ts` (7 legacy updates + 6 new Batch 1 regressions), `tests/phase3_5.linking.test.ts` (4 conditional-subtitle tests rewritten for unconditional blockquote), `tests/phase4.launch.test.ts` (static onboarding assertion), `tests/phase9.claimBots.test.ts` and `tests/phase13.lpWithdrawBots.test.ts` (DM portfolio locators).
+- **Docs:** `docs/TASK.md` §12, `docs/reports/ux-batch-1-tg-dm.md`, this memory entry.
+- **Final diff:** 6 tracked files, **+528 / −155** (excluding this memory entry and the pre-existing untracked docs).
+
+### 4. Exact Validation & Outcomes (Bun 1.4.5)
+- `bun run typecheck` → exit 0.
+- Full `bun test` (orchestrator final rerun) → **1,066 pass / 0 fail / 6,014 expect / 45 files** (baseline +6 tests exactly; no skips/removals).
+- `bun test tests/jupPredict.bots.test.ts` → **54 pass / 0 fail / 244 expect**; protected sub-tests `-t "prohibited files"` → 2 pass.
+- Test-worker focused affected suite → **169 pass / 0 fail / 757 expect**; shared/Discord focused (`phase3.discord`, `phase2.card`) → **103 pass / 0 fail**.
+- Stale grep in `src/bots/telegram.ts`: `No wallet yet`, `🏦 Wallet Card`, `📋 Copy Address`, `📋 Copy Private`, `🗑️ Delete Now`, `⚠️ Export Warning`, `Live balance:` → **all 0**. Positive: exact `Copy Address`/`Copy Key`/`Dismiss`; `CAP_USAGE_HTML` at all 3 sites.
+- Protected `sha256sum` → all 9 match pins; `git diff --name-only HEAD -- <9 files>` → empty; `UNCOMMITTED_AUTHORIZED = new Set<string>()`.
+- Shared/Discord diff (`cardRenderer.ts`, `predictUi.ts`, `discord.ts`, `phase2.card.test.ts`, `phase3.discord.test.ts`, `jupPredict.bots.test.ts`) → empty.
+- `git diff --check` → exit 0; no `.skip`/`.todo` introduced; `git status` → only the six authorized tracked files modified + pre-existing untracked docs.
+
+### 5. Findings & Dispositions
+- **F-UX1 Export First bypassed Caution: CLOSED** — new `x:expc` route strips Delete card → Caution → `x:exp` reveal; tested no-loop.
+- **F-UX2 Missing Copy Address button in first build pass: CLOSED** — orchestrator diff review caught it; button restored with exact emoji-free label; regression asserts label + full `copy_text`.
+- **F-UX3 Spec listed nonexistent `/export`/`/delete` commands: CLOSED (scope interpretation)** — existing tray/inline surfaces updated; no command expansion.
+- **F-UX4 15 legacy failures vs 11 predicted: CLOSED (INFO)** — all updated with stronger exact-copy assertions; no weakening.
+- **F-UX5 Duplicate `Prediction: N` + `📈 Prediction (N):` when N>0: CLOSED (constraint-compliant, cosmetic)** — required by §4.4 itemized-row clause + protected literal assertion; disclosed in report.
+- **F-UX6 Live Telegram rendering/tap-through: BLOCKED/UNVERIFIED** — no live authorization; false grammY API only.
+- **F-UX7 Group ephemeral legacy layout: OUT OF SCOPE** — explicit task boundary; unchanged and green.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static/unit/fake-seam evidence).** All executable gates green; no unresolved Critical/High/Medium in-scope defect; live Telegram explicitly NOT VERIFIED.
+- **Smallest next action:** user reviews the six-file diff and explicitly authorizes commit/push (pushing `main` triggers Railway auto-deploy); optionally run an authorized private-DM smoke after deploy. No commit/push/deploy/bot/tx performed.

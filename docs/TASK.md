@@ -637,3 +637,17 @@ Phase 0 cannot be marked `PASS` until **every check below** passes with real, ob
   - **Phase 3.5 delivered & user-confirmed:** 8-command parity, hybrid public 2×2 card + ephemeral stake tickets, production `$10/$25/$50/$100` ladder, resolved `Proof:` line, D1–D17 remediation, terminal Co-Host hygiene, Discord visual polish, TG 3-row stake ticket + working cancel, Discord in-place cancel, and the TG `⚡ CODE` header. User confirmed manual tap-through, commit, and push.
   - **Phase 4 populated (§10):** launch readiness with `DEV_SAFETY_CAPS=false` (`$25` default cap; Phase 3.5 ladder), Railway Hobby production deploy (managed Postgres, App Sleeping OFF, `$15` hard limit, HTTPS `/metrics`, zero VPS), and live mainnet traction (5–6 syndicated fast-resolving markets; ≥2 resolved+paid with Solscan proofs). Gate 4 checklist, delegation (`P4-A1`–`A4`, `P4-B1`–`B3`, `P4-T1`–`T3`), authorizations, funding prerequisites, and stop conditions are locked.
   - **Pending before deploy:** Railway authorization/project + production Variables, relayer funding (recommend ≥0.25 SOL; dev relayer ≈0.014 SOL), fee-router SOL for ~0.034 SOL/market creation, USDC for Co-Host/seeds, real TG/Discord syndication targets, and explicit live-spend authorization.
+
+---
+
+## 12. UX Batch 1 — Telegram DM UX Cleanup (`PASS` — Post-Phase 19, `$0` Spend)
+
+**Spec:** `docs/TASK_UX.md` · **Report:** `docs/reports/ux-batch-1-tg-dm.md` · **Date:** 2026-12-08
+
+- **Baseline:** `HEAD b657e3f`; clean tracked tree; `bun run typecheck` exit 0; full suite **1,060 pass / 0 fail / 5,946 expect / 45 files**.
+- **Delivered (Telegram DM only):** 4.1 `/start` no-wallet welcome + native beta `<blockquote>`; 4.2 Wallet Ready copy (duplicate beta disclaimer removed); 4.3 full untruncated address card + unconditional `/link` `<blockquote>` + emoji-free `Copy Address`; 4.4 Assets/Positions portfolio layout with SOL/USDC, Open/Closed/Prediction counts and itemized rows; 4.5 unified `/cap` prompt on all three entry paths with escaped `&lt;USD&gt;`; 4.6 Export Caution `<blockquote>` + emoji-free `Copy Key`/`Dismiss` (spoiler body unchanged); 4.7 Delete copy without `Live balance:` + `Export First` → Caution → Reveal parity via `x:expc`.
+- **Exact files changed:** `src/bots/telegram.ts` (only source) + `tests/phase2.telegram.test.ts`, `tests/phase3_5.linking.test.ts`, `tests/phase4.launch.test.ts`, `tests/phase9.claimBots.test.ts`, `tests/phase13.lpWithdrawBots.test.ts`. **+528 / −155**.
+- **Preserved boundaries:** zero diff on the 9 protected files; `UNCOMMITTED_AUTHORIZED` empty; zero changes to Discord handlers/cards, group market cards, `cardRenderer`/`predictUi` shared builders, DB/Drizzle schema, relayer, pm-AMM, or Jupiter `/predict` execution. No live spend.
+- **Verification:** `bun run typecheck` exit 0; full `bun test` **1,066 pass / 0 fail / 6,014 expect / 45 files**; protected gate **54 pass / 0 fail**; all 7 stale Telegram strings absent; `git diff --check` clean; no skipped tests; no shared/Discord diff.
+- **Residual:** live Telegram Bot API rendering/tap-through **NOT VERIFIED** (no live authorization); DM portfolio shows the summary `Prediction: N` plus the preserved `📈 Prediction (N):` itemized block when N>0 (protected-gate constraint). Discord/group legacy layouts remain out of scope.
+- **Operational status:** no `git commit`/`push`/deploy performed. Awaiting explicit user sign-off; pushing `main` triggers Railway auto-deploy.

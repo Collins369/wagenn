@@ -409,11 +409,13 @@ describe("P4-T1 disclosure", () => {
     expect(BETA_DISCLOSURE).not.toContain("$1–$25");
   });
 
-  test("DM onboarding carries the disclosure but cardRenderer stays clean (static)", async () => {
+  test("DM onboarding carries the beta blockquote but cardRenderer stays clean (static)", async () => {
     const tg = await read("src/bots/telegram.ts");
+    // Batch 1 §4.1: native Telegram quote; the old "unaudited" line is retired.
     expect(tg).toContain(
-      "Beta · unaudited — micro-stakes ($10–$100) recommended.",
+      "<blockquote>Wagenn is in beta. Micro stakes ($10 - $100) are recommended</blockquote>",
     );
+    expect(tg).not.toContain("unaudited");
     const card = await read("src/bots/cardRenderer.ts");
     expect(card).not.toContain("unaudited");
     expect(card).not.toContain("Beta · PREDICT");

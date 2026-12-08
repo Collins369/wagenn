@@ -1301,12 +1301,6 @@ export function createTelegramBot(
       .replace(/>/g, "&gt;");
   }
 
-  function shortenAddress(address: string): string {
-    return address.length > 12
-      ? `${address.slice(0, 6)}…${address.slice(-4)}`
-      : address;
-  }
-
   // ---- hybrid stake-ticket ephemeral state (Phase 3.5) --------------------
   interface TicketEphemeralEntry {
     readonly chatId: number | string;
@@ -1436,11 +1430,19 @@ export function createTelegramBot(
     ctx: Context,
     text: string,
     keyboard: ReplyKeyboardMarkup,
+    parseMode?: "HTML",
   ): Promise<void> {
     const chatId = ctx.chat?.id;
     if (chatId == null) return;
-    await ctx.api.sendMessage(chatId, text, { reply_markup: keyboard });
+    await ctx.api.sendMessage(chatId, text, {
+      reply_markup: keyboard,
+      ...(parseMode ? { parse_mode: parseMode } : {}),
+    });
   }
+
+  /** Shared `/cap` usage copy (angle brackets HTML-escaped so no tag leaks). */
+  const CAP_USAGE_HTML =
+    "Set your position limit with /cap\n\nSend /cap &lt;USD&gt; to effect it\nExample: /cap 25";
 
   /** State 1 — NO_WALLET (2-button persistent tray only). */
   async function sendNoWalletTray(ctx: Context): Promise<void> {
@@ -1452,8 +1454,9 @@ export function createTelegramBot(
     ]);
     await sendReplyTray(
       ctx,
-      "No wallet yet. Create a new wallet or import an existing key.\n\nBeta · unaudited — micro-stakes ($10–$100) recommended.",
+      "Welcome to wagenn, home for social prediction markets.\n\nTo continue, create a wallet, or import an existing wallet.\n\n<blockquote>Wagenn is in beta. Micro stakes ($10 - $100) are recommended</blockquote>",
       keyboard,
+      "HTML",
     );
   }
 
@@ -1473,7 +1476,7 @@ export function createTelegramBot(
     );
   }
 
-  /** State 3 — WALLET_HOME (persistent 3×2 tray + inline Wallet Card). */
+  /** State 3 — WALLET_HOME (persistent 3×2 tray + inline Wallet Address card). */
   async function sendWalletHome(
     ctx: Context,
     walletPubkey: string,
@@ -1493,30 +1496,19 @@ export function createTelegramBot(
     ]);
     await sendReplyTray(
       ctx,
-      "✅ Wallet ready. Export your key anytime to manage funds in Phantom/Solflare.\n\nBeta · unaudited — micro-stakes ($10–$100) recommended.",
+      "✅ Your wallet is ready.\nExport your keys anytime to manage your assets in your Solflare or crypto wallet",
       keyboard,
     );
 
-    // Conditional link nudge: derive linked state here (least invasive) so every
-    // WALLET_HOME / post-provision render stays in sync.
-    const fromId = ctx.from?.id;
-    const walletUser = fromId != null ? await loadUser(BigInt(fromId)) : null;
-    const subtitle =
-      walletUser?.discordId != null
-        ? "You can add funds to your wallet address."
-        : "Link your Discord with /link for a cross-platform experience.";
-
     await ctx.api.sendMessage(
       chatId,
-      `🏦 <b>Wallet Card</b>\n<code>${escapeTelegramHtml(
-        shortenAddress(walletPubkey),
-      )}</code>\n<i>${escapeTelegramHtml(subtitle)}</i>`,
+      `Wallet address\n<code>${escapeTelegramHtml(walletPubkey)}</code>\n\n<blockquote>Link your discord with /link for a cross-platform experience</blockquote>`,
       {
         parse_mode: "HTML",
         reply_markup: toInlineKeyboard([
           [
             {
-              text: "📋 Copy Address",
+              text: "Copy Address",
               style: "primary",
               copyText: { text: walletPubkey },
             },
@@ -1541,7 +1533,7 @@ export function createTelegramBot(
     }
     await ctx.api.sendMessage(
       ctx.chat.id,
-      `⚠️ <b>Export Warning</b>\nAnyone with this key controls your funds. The key is shown once (spoiler) and auto-deleted after 30 seconds. Export only in private.`,
+      "⚠️ Caution\nAnyone with your keys can control your assets.\n\n<blockquote>The key is shown once and auto-deleted after 30 seconds. Export your keys in private.</blockquote>",
       {
         parse_mode: "HTML",
         reply_markup: toInlineKeyboard([
@@ -1562,7 +1554,7 @@ export function createTelegramBot(
     );
   }
 
-  /** State 5 — DELETE_CONFIRM warning card (live balance + nonce). */
+  /** State 5 — DELETE_CONFIRM warning card (nonce only; no live balance). */
   async function sendDeleteWarning(ctx: Context): Promise<void> {
     if (ctx.chat?.type !== "private" || ctx.chat.id == null) {
       await sendDm(ctx, "Open a private chat with me to manage your wallet.");
@@ -1576,22 +1568,10 @@ export function createTelegramBot(
       return;
     }
 
-    let balanceText = "Balance unavailable";
-    if (deps.loadWalletBalances) {
-      try {
-        const balances = await deps.loadWalletBalances(wallet);
-        balanceText = `USDC ${formatMinorUnits("USDC", balances.usdcE6)} · SOL ${formatMinorUnits("SOL", balances.lamports)}`;
-      } catch {
-        // Keep the honest "unavailable" label.
-      }
-    }
-
     const nonce = issueDeleteNonce(from.id, wallet);
     await ctx.api.sendMessage(
       ctx.chat.id,
-      `🗑 <b>Delete Wallet</b>\nLive balance: ${escapeTelegramHtml(
-        balanceText,
-      )}\nExport your key first — deletion is irreversible and funds in this wallet become inaccessible.`,
+      "Are you sure you want to delete?\nExport your keys first before deleting.\n\n<blockquote>If you delete your wallet without exporting your keys, your assets become inaccessible</blockquote>",
       {
         parse_mode: "HTML",
         reply_markup: toInlineKeyboard([
@@ -1599,7 +1579,7 @@ export function createTelegramBot(
             {
               text: "🔑 Export First",
               style: "primary",
-              callbackData: "x:exp",
+              callbackData: "x:expc",
             },
             {
               text: "⚠️ Confirm Delete",
@@ -1647,7 +1627,7 @@ export function createTelegramBot(
 
   /**
    * Send the exported key as `<tg-spoiler>KEY</tg-spoiler>` ONLY (no `<code>`)
-   * with Copy/Delete buttons and a 30s auto-delete.
+   * with Copy Key / Dismiss buttons and a 30s auto-delete.
    */
   async function sendSpoileredExportMessage(
     ctx: Context,
@@ -1665,12 +1645,12 @@ export function createTelegramBot(
         reply_markup: toInlineKeyboard([
           [
             {
-              text: "📋 Copy Private Key",
+              text: "Copy Key",
               style: "primary",
               copyText: { text: key },
             },
             {
-              text: "🗑 Delete Now",
+              text: "Dismiss",
               style: "danger",
               callbackData: "x:delnow",
             },
@@ -1766,6 +1746,11 @@ export function createTelegramBot(
       return;
     }
 
+    if (action === "expc") {
+      await stripCardButtons(ctx);
+      await sendExportWarning(ctx);
+      return;
+    }
     if (action === "exp") {
       await revealExportKey(ctx);
       return;
@@ -1893,7 +1878,7 @@ export function createTelegramBot(
           await sendNoWalletTray(ctx);
           return true;
         }
-        await sendDm(ctx, "Send /cap <usd> (for example /cap 25).");
+        await sendDm(ctx, CAP_USAGE_HTML, { parseMode: "HTML" });
         return true;
       case "🔑 Export Key":
         if (!wallet) {
@@ -3997,7 +3982,7 @@ export function createTelegramBot(
         await handlePortfolioCommand(ctx);
         return;
       case "CAP":
-        await sendDm(ctx, "Use /cap <usd> (for example /cap 25).");
+        await sendDm(ctx, CAP_USAGE_HTML, { parseMode: "HTML" });
         return;
       case "WITHDRAW":
         await sendDm(
@@ -4212,15 +4197,48 @@ export function createTelegramBot(
     };
   }
 
+  function formatTelegramPositionRow(line: PortfolioPositionLine): string {
+    const side = line.side ? ` ${line.side}` : "";
+    const shares =
+      line.shares != null ? ` ${formatMinorUnits("USDC", line.shares)}` : "";
+    const status = line.status ? ` · ${line.status}` : "";
+    return `• ${escapeTelegramHtml(line.shortCode)}${side}${shares}${status}`;
+  }
+
+  function formatTelegramPortfolioText(
+    input: PortfolioTextInput,
+    predictionCount: number,
+  ): string {
+    const lines: string[] = ["Assets"];
+    if (!input.balances) {
+      lines.push("SOL: unavailable", "USDC: unavailable");
+    } else {
+      lines.push(
+        `SOL: ${formatMinorUnits("SOL", input.balances.lamports)}SOL`,
+        `USDC: ${formatMinorUnits("USDC", input.balances.usdcE6)}USDC`,
+      );
+    }
+    lines.push("", "Positions");
+    const open = input.openPositions ?? [];
+    const closed = input.closedPositions ?? [];
+    lines.push(`Open: ${open.length}`);
+    for (const p of open) lines.push(formatTelegramPositionRow(p));
+    lines.push(`Closed: ${closed.length}`);
+    for (const p of closed) lines.push(formatTelegramPositionRow(p));
+    lines.push(`Prediction: ${predictionCount}`);
+    return lines.join("\n");
+  }
+
   async function loadPortfolioSummary(
     user: { id: string; walletPubkey?: string | null; tgId?: bigint | null },
   ): Promise<{ text: string; buttons: CardButton[][] }> {
     const data = await loadPortfolioData(user);
-    let text = formatPortfolioText(data.input);
     const buttons: CardButton[][] = [...data.buttons];
 
-    // Phase 8: append Prediction lines/buttons only when enabled and only on
-    // success. A provider timeout/error appends NOTHING (byte-identical output).
+    // Phase 8: fetch prediction lines only when enabled and only on success. A
+    // provider timeout/error yields ZERO lines → no block appended (byte-
+    // identical to the pre-prediction compact output).
+    const predictionLines: PredictPortfolioLineView[] = [];
     if (predictEnabled && deps.prediction && user.walletPubkey) {
       const predictUserId = String(user.tgId ?? "");
       try {
@@ -4228,47 +4246,55 @@ export function createTelegramBot(
           deps.prediction.getPositions(user.walletPubkey),
           4_000,
         );
-        const lines: PredictPortfolioLineView[] = positions
-          .filter(
-            (position) =>
-              !isBisonfiProviderOrId({
-                provider: position.provider,
-                marketId: position.marketId,
-              }),
-          )
-          .map((position) => {
-          const base = {
-            provider: position.provider,
-            side: position.isYes ? ("YES" as const) : ("NO" as const),
-            marketTitle: predictionPositionTitle(position),
-            contractsMicro: position.contractsMicro,
-            valueUsdE6: position.valueUsdE6,
-            status: position.status,
-            claimable: position.claimable,
-            claimed: position.claimed,
-          };
-          if (position.provider === "kalshi") return base;
-          const sellCallback = issuePredictToken(predictUserId, "sell", {
-            positionPubkey: position.positionPubkey,
-            provider: position.provider,
-          });
-          const claimCallback =
-            position.claimable && !position.claimed
-              ? issuePredictToken(predictUserId, "claim", {
-                  positionPubkey: position.positionPubkey,
+        predictionLines.push(
+          ...positions
+            .filter(
+              (position) =>
+                !isBisonfiProviderOrId({
                   provider: position.provider,
-                })
-              : undefined;
-          return { ...base, sellCallback, claimCallback };
-        });
-        const rendered = renderPortfolioBlock(lines, { platform: "TELEGRAM" });
-        text = `${text}\n${rendered.text}`;
-        buttons.push(...rendered.buttons);
+                  marketId: position.marketId,
+                }),
+            )
+            .map((position) => {
+              const base = {
+                provider: position.provider,
+                side: position.isYes ? ("YES" as const) : ("NO" as const),
+                marketTitle: predictionPositionTitle(position),
+                contractsMicro: position.contractsMicro,
+                valueUsdE6: position.valueUsdE6,
+                status: position.status,
+                claimable: position.claimable,
+                claimed: position.claimed,
+              };
+              if (position.provider === "kalshi") return base;
+              const sellCallback = issuePredictToken(predictUserId, "sell", {
+                positionPubkey: position.positionPubkey,
+                provider: position.provider,
+              });
+              const claimCallback =
+                position.claimable && !position.claimed
+                  ? issuePredictToken(predictUserId, "claim", {
+                      positionPubkey: position.positionPubkey,
+                      provider: position.provider,
+                    })
+                  : undefined;
+              return { ...base, sellCallback, claimCallback };
+            }),
+        );
       } catch (error) {
         logger?.warn?.("telegram: prediction portfolio unavailable", {
           code: predictErrorCode(error),
         });
       }
+    }
+
+    let text = formatTelegramPortfolioText(data.input, predictionLines.length);
+    if (predictionLines.length > 0) {
+      const rendered = renderPortfolioBlock(predictionLines, {
+        platform: "TELEGRAM",
+      });
+      text = `${text}\n${rendered.text}`;
+      buttons.push(...rendered.buttons);
     }
 
     return { text, buttons };
@@ -5623,7 +5649,7 @@ export function createTelegramBot(
       rawArgs ?? (typeof ctx.match === "string" ? ctx.match : "");
     const parsed = parseUsdcAmount(raw);
     if (!parsed) {
-      await ctx.reply("Usage: /cap <usd> (for example /cap 25)");
+      await ctx.reply(CAP_USAGE_HTML, { parse_mode: "HTML" });
       return;
     }
     if (parsed < SAFETY_LIMITS.MIN_WAGER_USDC_E6) {
