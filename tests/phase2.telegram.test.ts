@@ -667,13 +667,13 @@ describe("setMyCommands registers the Phase 3.5 command set", () => {
     for (const name of ["claim", "withdraw", "export"]) {
       expect(byName.has(name)).toBe(false);
     }
-    // Phase 12: the wager command advertises the $3 production minimum.
+    // Phase 12: the wager command advertises the $10 production minimum.
     expect(String(byName.get("wager")!.description)).toBe(
-      "Place a wager (min $3)",
+      "Place a wager (min $10)",
     );
   });
 
-  test("/help advertises the $3 production minimum", async () => {
+  test("/help advertises the $10 production minimum", async () => {
     const harness = makeHarness({ db: {} });
     await harness.bot.init();
     await harness.bot.handleUpdate(privateMessageUpdate("/help"));
@@ -682,7 +682,7 @@ describe("setMyCommands registers the Phase 3.5 command set", () => {
       .filter((entry) => entry.method === "sendMessage")
       .map((entry) => String(entry.payload.text ?? ""))
       .join("\n");
-    expect(text).toContain("place a wager (min $3)");
+    expect(text).toContain("place a wager (min $10)");
   });
 });
 

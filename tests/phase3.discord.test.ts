@@ -419,9 +419,9 @@ describe("Discord slash commands", () => {
       expect(typeof command.description).toBe("string");
       expect(command.description.length).toBeGreaterThan(0);
     }
-    // Phase 12: the wager slash command advertises the $3 production minimum.
+    // Phase 12: the wager slash command advertises the $10 production minimum.
     expect(commands.find((c) => c.name === "wager")!.description).toBe(
-      "Place a wager (min $3)",
+      "Place a wager (min $10)",
     );
   });
 
@@ -445,7 +445,7 @@ describe("Discord slash commands", () => {
     expect(side?.choices?.map((c) => c.value).sort()).toEqual(["NO", "YES"]);
   });
 
-  test("/help advertises the $3 production minimum", async () => {
+  test("/help advertises the $10 production minimum", async () => {
     const bot = makeBot();
     const handle = createDiscordBot(withRecording(bot));
     const interaction = makeInteraction({
@@ -456,7 +456,7 @@ describe("Discord slash commands", () => {
     await handle.handlers.handleCommand(interaction as never);
 
     const content = String(interaction.replyCalls.at(-1)?.content ?? "");
-    expect(content).toContain("place a wager (min $3)");
+    expect(content).toContain("place a wager (min $10)");
   });
 });
 

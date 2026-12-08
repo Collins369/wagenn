@@ -1,8 +1,8 @@
 /**
- * Phase 12 — PREDICT production minimum wager $10 → $3.
+ * Phase 12 — PREDICT production minimum wager (`$10`, restored in Phase 19).
  *
  * Focused boundary evidence for the single-source-of-truth constants, the
- * production-only `$3.00` core floor in `assertWagerSpendCaps` (USDC + SOL
+ * production-only `$10.00` core floor in `assertWagerSpendCaps` (USDC + SOL
  * USD-equivalent), dev-cap coexistence, the user per-transaction ceiling, the
  * shared Telegram/Discord floor validator, and Jupiter `/predict` staying at
  * `$5.00`.
@@ -43,15 +43,16 @@ const prod = () => cfg({ DEV_SAFETY_CAPS: "false" });
 const dev = () => cfg({}); // DEV_SAFETY_CAPS defaults to true
 
 describe("Phase 12 single source of truth (config)", () => {
-  test("production minimum is $3.00 and the ladder is $3/$5/$10", () => {
-    expect(MIN_PRODUCTION_WAGER_USDC_E6).toBe(3_000_000n);
+  test("production minimum is $10.00 and the ladder is $10/$25/$50/$100", () => {
+    expect(MIN_PRODUCTION_WAGER_USDC_E6).toBe(10_000_000n);
     expect(PRODUCTION_USDC_PRESETS_E6).toEqual([
-      3_000_000n,
-      5_000_000n,
       10_000_000n,
+      25_000_000n,
+      50_000_000n,
+      100_000_000n,
     ]);
     expect(minWagerFloorUsdcE6(true)).toBe(SAFETY_LIMITS.MIN_WAGER_USDC_E6);
-    expect(minWagerFloorUsdcE6(false)).toBe(3_000_000n);
+    expect(minWagerFloorUsdcE6(false)).toBe(10_000_000n);
   });
 
   test("decoy limits are unchanged", () => {
@@ -64,7 +65,7 @@ describe("Phase 12 single source of truth (config)", () => {
 });
 
 describe("Phase 12 production core floor (DEV_SAFETY_CAPS=false)", () => {
-  test("USDC $2.999999 rejects, $3.00 and $5.00 accept, nothing is sent", () => {
+  test("USDC $9.999999/$4.99 reject, $10.00 and $25.00 accept, nothing is sent", () => {
     const config = prod();
     let sends = 0;
     const send = () => {
@@ -77,14 +78,26 @@ describe("Phase 12 production core floor (DEV_SAFETY_CAPS=false)", () => {
         config,
         userMaxTxUsdcE6: SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6,
         inputAsset: "USDC",
-        amountRaw: 2_999_999n,
-        usdcEquivalentE6: 2_999_999n,
+        amountRaw: 9_999_999n,
+        usdcEquivalentE6: 9_999_999n,
       });
       send();
     }).toThrow(/production minimum/);
     expect(sends).toBe(0);
 
-    for (const amount of [3_000_000n, 5_000_000n]) {
+    // A $4.99 wager is a valid PREDICT wager on the Wagenn side but below the
+    // restored $10 production floor, so it now rejects.
+    expect(() =>
+      assertWagerSpendCaps({
+        config,
+        userMaxTxUsdcE6: SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6,
+        inputAsset: "USDC",
+        amountRaw: 4_990_000n,
+        usdcEquivalentE6: 4_990_000n,
+      }),
+    ).toThrow(/production minimum/);
+
+    for (const amount of [10_000_000n, 25_000_000n]) {
       expect(() =>
         assertWagerSpendCaps({
           config,
@@ -95,19 +108,9 @@ describe("Phase 12 production core floor (DEV_SAFETY_CAPS=false)", () => {
         }),
       ).not.toThrow();
     }
-    // A $4.99 wager is a valid PREDICT wager (only Jupiter enforces $5).
-    expect(() =>
-      assertWagerSpendCaps({
-        config,
-        userMaxTxUsdcE6: SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6,
-        inputAsset: "USDC",
-        amountRaw: 4_990_000n,
-        usdcEquivalentE6: 4_990_000n,
-      }),
-    ).not.toThrow();
   });
 
-  test("SOL USD-equivalent below $3 rejects; exactly $3 and above accept", () => {
+  test("SOL USD-equivalent below $10 rejects; exactly $10 and above accept", () => {
     const config = prod();
     // 0.01 SOL absolute floor is satisfied; the USD-equivalent decides the rest.
     expect(() =>
@@ -115,8 +118,8 @@ describe("Phase 12 production core floor (DEV_SAFETY_CAPS=false)", () => {
         config,
         userMaxTxUsdcE6: SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6,
         inputAsset: "SOL",
-        amountRaw: 14_999_999n,
-        usdcEquivalentE6: 2_999_999n,
+        amountRaw: 49_999_999n,
+        usdcEquivalentE6: 9_999_999n,
       }),
     ).toThrow(/production minimum/);
 
@@ -125,8 +128,8 @@ describe("Phase 12 production core floor (DEV_SAFETY_CAPS=false)", () => {
         config,
         userMaxTxUsdcE6: SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6,
         inputAsset: "SOL",
-        amountRaw: 15_000_000n,
-        usdcEquivalentE6: 3_000_000n,
+        amountRaw: 50_000_000n,
+        usdcEquivalentE6: 10_000_000n,
       }),
     ).not.toThrow();
 
@@ -136,7 +139,7 @@ describe("Phase 12 production core floor (DEV_SAFETY_CAPS=false)", () => {
         userMaxTxUsdcE6: SAFETY_LIMITS.DEFAULT_MAX_TX_USDC_E6,
         inputAsset: "SOL",
         amountRaw: 25_000_000n,
-        usdcEquivalentE6: 5_000_000n,
+        usdcEquivalentE6: 25_000_000n,
       }),
     ).not.toThrow();
   });
@@ -188,50 +191,50 @@ describe("Phase 12 user per-transaction ceiling", () => {
     expect(() =>
       assertWagerSpendCaps({
         config,
-        userMaxTxUsdcE6: 4_000_000n,
+        userMaxTxUsdcE6: 12_000_000n,
         inputAsset: "USDC",
-        amountRaw: 5_000_000n,
-        usdcEquivalentE6: 5_000_000n,
+        amountRaw: 15_000_000n,
+        usdcEquivalentE6: 15_000_000n,
       }),
     ).toThrow(/per-transaction cap/);
 
     expect(() =>
       assertWagerSpendCaps({
         config,
-        userMaxTxUsdcE6: 4_000_000n,
+        userMaxTxUsdcE6: 12_000_000n,
         inputAsset: "USDC",
-        amountRaw: 3_500_000n,
-        usdcEquivalentE6: 3_500_000n,
+        amountRaw: 11_000_000n,
+        usdcEquivalentE6: 11_000_000n,
       }),
     ).not.toThrow();
   });
 });
 
 describe("Phase 12 shared Telegram/Discord floor validator", () => {
-  test("USDC $2.99/$3.00/$5.00 (production)", () => {
+  test("USDC $9.99/$9.999999/$10.00/$25.00 (production)", () => {
     const base = { asset: "USDC" as const, devSafetyCaps: false, solUsdE6: null };
-    expect(validateWagerFloor({ ...base, amountRaw: 2_990_000n })).toMatch(
-      /\$3/,
+    expect(validateWagerFloor({ ...base, amountRaw: 9_990_000n })).toMatch(
+      /at least \$10/,
     );
-    expect(validateWagerFloor({ ...base, amountRaw: 2_999_999n })).toMatch(
-      /at least \$3/,
+    expect(validateWagerFloor({ ...base, amountRaw: 9_999_999n })).toMatch(
+      /at least \$10/,
     );
-    expect(validateWagerFloor({ ...base, amountRaw: 3_000_000n })).toBeNull();
-    expect(validateWagerFloor({ ...base, amountRaw: 5_000_000n })).toBeNull();
+    expect(validateWagerFloor({ ...base, amountRaw: 10_000_000n })).toBeNull();
+    expect(validateWagerFloor({ ...base, amountRaw: 25_000_000n })).toBeNull();
   });
 
-  test("SOL below $3 / exactly $3 / above $3 (production, injected price)", () => {
-    const solUsdE6 = 200_000_000n; // $200/SOL → 15M lamports = $3.00
+  test("SOL below $10 / exactly $10 / above $10 (production, injected price)", () => {
+    const solUsdE6 = 200_000_000n; // $200/SOL → 50M lamports = $10.00
     const base = {
       asset: "SOL" as const,
       devSafetyCaps: false,
       solUsdE6,
     };
-    expect(validateWagerFloor({ ...base, amountRaw: 14_999_999n })).toMatch(
-      /at least \$3/,
+    expect(validateWagerFloor({ ...base, amountRaw: 49_999_999n })).toMatch(
+      /at least \$10/,
     );
-    expect(validateWagerFloor({ ...base, amountRaw: 15_000_000n })).toBeNull();
-    expect(validateWagerFloor({ ...base, amountRaw: 25_000_000n })).toBeNull();
+    expect(validateWagerFloor({ ...base, amountRaw: 50_000_000n })).toBeNull();
+    expect(validateWagerFloor({ ...base, amountRaw: 100_000_000n })).toBeNull();
   });
 
   test("dev caps: $3 hits the $2 cap; $1 passes; missing SOL price allows", () => {
@@ -263,8 +266,8 @@ describe("Phase 12 shared Telegram/Discord floor validator", () => {
 });
 
 describe("Phase 12 bot copy", () => {
-  test("Discord /wager slash description advertises (min $3)", () => {
+  test("Discord /wager slash description advertises (min $10)", () => {
     const wager = buildDiscordSlashCommands().find((c) => c.name === "wager");
-    expect(wager?.description).toBe("Place a wager (min $3)");
+    expect(wager?.description).toBe("Place a wager (min $10)");
   });
 });

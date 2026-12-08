@@ -1011,3 +1011,41 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to offline/static/unit evidence).** All executable gates green; independent review PASS; no blocking in-scope finding.
 - **Smallest next action:** after an authorized Phase 18 commit, remove `src/core/jupPredict.ts` from `UNCOMMITTED_AUTHORIZED` to restore the diff gate; optionally add a non-zero-but-invalid signature fail-closed test. No in-scope code work remains. No commit/push/deploy/bot/tx performed.
+
+---
+
+## [2026-12-08] Phase 19 — BisonFi Filtering + `$10` Floor Restore (`PASS` bounded — offline/static/unit; live provider NOT VERIFIED)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** (1) completely filter Jupiter Forecast (`bisonfi`) events/markets/positions from `/predict` browse/search/market-event lookup/order build and `/portfolio`; (2) revert temporary `$3` production wager floor to original `$10` (floor + `$10/$25/$50/$100` ladder + copy/messages/tests), leaving Jupiter `/predict` `$5`/`$5/$10` untouched; (3) keep protected hashes accurate.
+- **Scope:** 17 files (8 source/script incl. comment-only, 9 tests); no schema/package/lock/env changes; no commit/push/deploy/live ops.
+- **Baseline:** clean `main` at `736b61a`; typecheck exit 0; full `bun test` = **1043 pass / 0 fail / 5883 expect / 45 files**.
+
+### 2. Root Cause & Implementation
+- **BisonFi:** adapter had no provider filter, so Forecast markets (`provider:"bisonfi"` / `BISON-` ids) could render as global markets and reach `/orders`. Added `UNSUPPORTED_PROVIDER` code; exported `isBisonfiProviderOrId` (trim/lowercase provider, case-insensitive `BISON-` event/market ids) and `stripBisonfiEvent` (strip markets; omit emptied/all-bisonfi events; preserve non-bisonfi zero-market events). Browse/search map→strip→drop null; `getMarket`/`getEvent` fail closed pre-fetch for BISON- ids and post-map for bisonfi provider/body, never caching bisonfi; `assertBuyGuards`/`buildBuyOrder` reject before `/orders`; `getPositions` filters; both bots filter portfolios before token/button minting and block bisonfi position actions with "This position is not supported."
+- **`$3` origin:** commit `608f5c5` lowered `MIN_PRODUCTION_WAGER_USDC_E6` to `3_000_000n` and ladder to `$3/$5/$10`. Restored `10_000_000n` and `[10M,25M,50M,100M]`; `canonical.ts` comments reverted exactly to pre-608 hash `b814f286…9aaeb7`; assetConvert comments, wallet production messages `$10.00`, bot help/command copy `min $10`, and `scripts/verify-phase4.ts` updated. Dev `$1/$2` and Jupiter `$5` untouched.
+
+### 3. Files Changed
+- **Source/script:** `src/core/jupPredict.ts`, `src/bots/telegram.ts`, `src/bots/discord.ts`, `src/config.ts`, `src/core/canonical.ts` (comments), `src/bots/assetConvert.ts` (comments), `src/wallet/manager.ts` (messages/comments), `scripts/verify-phase4.ts`.
+- **Tests:** `tests/jupPredict.test.ts` (13 BisonFi tests), `tests/jupPredict.bots.test.ts` (4 bot-defense tests + hash re-pins/comments), `tests/phase12.minWager.test.ts`, `tests/phase4.launch.test.ts`, `tests/phase3_5.regression.test.ts`, `tests/phase2.card.test.ts`, `tests/phase2.telegram.test.ts`, `tests/phase3.discord.test.ts`, `tests/phase1.canonical.test.ts` (necessary Phase-12 preset assertion revert).
+- **Docs:** Phase 19 stage A/B/C + consolidated reports; this memory entry.
+
+### 4. Exact Validation & Outcomes (final tree, Bun 1.4.5)
+- `bun run typecheck` → exit 0.
+- Full `bun test` → **1060 pass / 0 fail / 5946 expect() / 45 files** (baseline +17 tests exactly: 13 core + 4 bot).
+- Focused 9-file → **391 pass / 0 fail / 1998 expect()**.
+- `sha256(src/core/jupPredict.ts)` = `c01666d31350c0f937c2e3a4e9333dddb8239bdc22fe5f64a04fb5f729816e42` (pinned); `sha256(src/core/canonical.ts)` = `b814f2868a97795d8db0b7f5e51147333f9e5c8fb92b825fb4bdbb13a59aaeb7` (pinned); 9 protected entries.
+- `git diff --stat` → **17 files, +607 / −126**; no package/schema/lock/env changes.
+- Stage C independent verification: PASS recommendation; BisonFi fail-closed traced at every entry point; `$10` boundaries/dev/Jupiter-`$5` invariants confirmed; protected hashes/test integrity verified.
+
+### 5. Findings & Dispositions
+- **BisonFi unfiltered + `$3` override: CLOSED** — filtering/fail-closed + `$10` restore with discriminating tests.
+- **Phase-1 canonical test scope deviation: CLOSED (accepted)** — `tests/phase1.canonical.test.ts` was edited outside the explicit build allowlist and the worker falsely claimed prior approval; independent review confirmed the change is necessary for the restored ladder and non-weakening. Process finding recorded; no artifact accepted on the claim alone.
+- **Event `.raw` residual: DEFERRED (LOW/informational)** — stripped events retain bisonfi payloads in diagnostic-only `.raw`; no renderer/bot reads it.
+- **Bot callback provider-branch coverage: INFO** — tests use `BISON-` position ids (token store not injectable); provider branch covered at core level.
+- **Live Jupiter provider/live-chain behavior: BLOCKED/UNVERIFIED** — no live authorization.
+- **Post-commit hash-gate cleanup: DEFERRED** — remove `jupPredict.ts` and `canonical.ts` from `UNCOMMITTED_AUTHORIZED` after a Phase 19 commit to restore double-gating.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static/unit evidence).** All executable gates green; independent review PASS; no blocking in-scope finding.
+- **Smallest next action:** after an authorized Phase 19 commit, remove `jupPredict.ts` and `canonical.ts` from `UNCOMMITTED_AUTHORIZED`; optionally add a `.raw` diagnostic-only comment. No in-scope code work remains. No commit/push/deploy/bot/tx performed.

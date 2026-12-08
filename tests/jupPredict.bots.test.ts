@@ -1873,6 +1873,135 @@ describe("Discord /portfolio prediction block", () => {
 });
 
 // ---------------------------------------------------------------------------
+// BisonFi bot defense (Phase 19)
+// ---------------------------------------------------------------------------
+
+describe("BisonFi bot defense", () => {
+  test("Telegram /portfolio omits BisonFi positions and renders no Sell/Claim", async () => {
+    const { service } = makePrediction({
+      positions: [
+        position({ pubkey: "P1", positionPubkey: "P1", claimed: true }),
+        position({
+          pubkey: "P2",
+          positionPubkey: "P2",
+          provider: "bisonfi",
+          claimable: true,
+          marketMetadata: { title: "BISON PROVIDER TITLE" },
+        }),
+        position({
+          pubkey: "P3",
+          positionPubkey: "P3",
+          marketId: "BISON-9",
+          claimable: true,
+          marketMetadata: { title: "BISON MARKET TITLE" },
+        }),
+      ],
+    });
+    const harness = makeTelegram({ on: true, prediction: service });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+
+    const reply = lastSend(harness);
+    const text = String(reply?.payload.text ?? "");
+    expect(text).toContain("Prediction (1)");
+    expect(text).not.toContain("BISON PROVIDER TITLE");
+    expect(text).not.toContain("BISON MARKET TITLE");
+    const buttons = callbackButtons(reply);
+    expect(buttons.filter((b) => b.callback_data.startsWith("j:"))).toHaveLength(0);
+    expect(buttons.some((b) => b.text.includes("Sell") || b.text.includes("Claim"))).toBe(
+      false,
+    );
+  });
+
+  test("Telegram claim callback with a BISON- position id shows the unsupported notice", async () => {
+    const { service, calls } = makePrediction({
+      positions: [
+        position({
+          pubkey: "P1",
+          positionPubkey: "BISON-7",
+          claimable: true,
+          claimed: false,
+        }),
+      ],
+    });
+    const harness = makeTelegram({ on: true, prediction: service });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio"));
+    const claim = callbackButtons(lastSend(harness)).find((b) =>
+      b.text.includes("Claim"),
+    )!;
+    expect(claim).toBeDefined();
+    await harness.bot.handleUpdate(callbackUpdate(claim.callback_data));
+
+    expect(alertTexts(harness)).toContain("This position is not supported.");
+    expect(calls.claim).toBe(0);
+    expect(calls.close).toBe(0);
+    expect(calls.submit).toBe(0);
+  });
+
+  test("Discord /portfolio omits BisonFi positions and renders no Sell/Claim", async () => {
+    const { service } = makePrediction({
+      positions: [
+        position({ pubkey: "P1", positionPubkey: "P1", claimed: true }),
+        position({
+          pubkey: "P2",
+          positionPubkey: "P2",
+          provider: "bisonfi",
+          claimable: true,
+          marketMetadata: { title: "BISON PROVIDER TITLE" },
+        }),
+        position({
+          pubkey: "P3",
+          positionPubkey: "P3",
+          marketId: "BISON-9",
+          claimable: true,
+          marketMetadata: { title: "BISON MARKET TITLE" },
+        }),
+      ],
+    });
+    const { handlers } = makeDiscord({ on: true, prediction: service });
+    const portfolio = makeInteraction({ commandName: "portfolio" });
+    await handlers.handleCommand(portfolio as never);
+
+    const text = lastDiscordText(portfolio);
+    expect(text).toContain("Prediction (1)");
+    expect(text).not.toContain("BISON PROVIDER TITLE");
+    expect(text).not.toContain("BISON MARKET TITLE");
+    expect(discordButtonIdByLabel(lastDiscordComponents(portfolio), "Claim")).toBeUndefined();
+    expect(discordButtonIdByLabel(lastDiscordComponents(portfolio), "Sell")).toBeUndefined();
+  });
+
+  test("Discord sell callback with a BISON- position id shows the unsupported notice", async () => {
+    const { service, calls } = makePrediction({
+      positions: [
+        position({
+          pubkey: "P1",
+          positionPubkey: "BISON-7",
+          claimable: true,
+          claimed: false,
+        }),
+      ],
+    });
+    const { handlers } = makeDiscord({ on: true, prediction: service });
+    const portfolio = makeInteraction({ commandName: "portfolio" });
+    await handlers.handleCommand(portfolio as never);
+
+    const sellId = discordButtonIdByLabel(
+      lastDiscordComponents(portfolio),
+      "Sell",
+    );
+    expect(sellId).toBeTruthy();
+    const sell = makeInteraction({ customId: sellId! });
+    await handlers.handleButton(sell as never);
+
+    expect(lastDiscordText(sell)).toContain("This position is not supported.");
+    expect(calls.close).toBe(0);
+    expect(calls.claim).toBe(0);
+    expect(calls.submit).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Static audits
 // ---------------------------------------------------------------------------
 
@@ -1905,9 +2034,9 @@ describe("static audits", () => {
   // of working-tree/HEAD state. `src/core/pythCreateSpec.ts` is explicitly
   // allowed to change in Phase 10 and is NOT protected here.
   //
-  // Phase 12 re-pins `src/core/canonical.ts`: the approved Phase 12 Stage A
-  // plan changes its quick-bet doc comments from `$10/$25/$50/$100` to
-  // `$3/$5/$10` (comment-only; no logic change).
+  // Phase 19 reverts the Phase 12 comment-only edit to `src/core/canonical.ts`:
+  // its quick-bet doc comments return to `$10/$25/$50/$100` (logic unchanged),
+  // and the hash below is re-pinned to the Phase 19 content.
   //
   // Phase 13 re-pins the two files the approved Phase 13 plan authorizes
   // changing: `src/core/pmamm.ts` (adds `markLpPositionsWithdrawnForUser` +
@@ -1940,11 +2069,15 @@ describe("static audits", () => {
   // Phase 18 authorizes the signer-guard change in `src/core/jupPredict.ts`
   // (previously a prohibited file): `signAndSubmitJupTx` now accepts an
   // already pre-signed external required signer while still failing closed on
-  // any unsigned external slot. Its hash is re-pinned to the post-Phase-18
-  // baseline and it is excluded from the uncommitted "diff vs HEAD" gate while
-  // the edit sits in the working tree; exact bytes remain enforced by the
-  // sha256 test above. Remove `src/core/jupPredict.ts` from
-  // `UNCOMMITTED_AUTHORIZED` after the Phase 18 commit to restore
+  // any unsigned external slot.
+  //
+  // Phase 19 re-edits both `src/core/jupPredict.ts` (BisonFi provider filter +
+  // hard guards) and `src/core/canonical.ts` (quick-bet comment revert). Their
+  // hashes above are re-pinned to the Phase 19 content and both stay in
+  // `UNCOMMITTED_AUTHORIZED` while these edits are uncommitted, so the pre-commit
+  // "diff vs HEAD" gate does not fail. Exact bytes remain hash-enforced by the
+  // sha256 test above. Remove `src/core/jupPredict.ts` and `src/core/canonical.ts`
+  // from `UNCOMMITTED_AUTHORIZED` after the Phase 19 commit to restore
   // double-gating.
   const PROTECTED_FILE_HASHES: Record<string, string> = {
     "src/db/schema.ts":
@@ -1962,9 +2095,9 @@ describe("static audits", () => {
     "src/core/autoClaim.ts":
       "ff70b54dee24b065158324170ee6eaf30a84647648b29d887b3f0f9c15be80c9",
     "src/core/canonical.ts":
-      "b348f8b4de85840e130497119056ebf9a0c5c6170b38e04bd724b248ad804cf0",
+      "b814f2868a97795d8db0b7f5e51147333f9e5c8fb92b825fb4bdbb13a59aaeb7",
     "src/core/jupPredict.ts":
-      "b22c51a821a38b32be7eecd74431acf57fd8a232573561816ccfca9812d66491",
+      "c01666d31350c0f937c2e3a4e9333dddb8239bdc22fe5f64a04fb5f729816e42",
   };
 
   // Files intentionally modified in the uncommitted working tree by their

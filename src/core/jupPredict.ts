@@ -72,6 +72,7 @@ export type JupPredictErrorCode =
   | "PAYER_MISMATCH"
   | "UNSIGNED_EXTERNAL_SIGNER"
   | "STALE_BUILD"
+  | "UNSUPPORTED_PROVIDER"
   | "EXECUTE_FAILED";
 
 /** Typed, secret-safe adapter error. Never carries the API key. */
@@ -95,6 +96,13 @@ export class JupPredictError extends Error {
 
 function badJson(message: string): JupPredictError {
   return new JupPredictError("BAD_JSON", message);
+}
+
+function unsupportedProvider(): JupPredictError {
+  return new JupPredictError(
+    "UNSUPPORTED_PROVIDER",
+    "This prediction market is not supported.",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -274,6 +282,52 @@ export function mapEvent(rawValue: unknown): JupPredictEvent {
     markets: mapMarketList(raw.markets ?? includeMarkets),
     raw: rawValue,
   };
+}
+
+/**
+ * True when either the provider name or any id carries the BisonFi marker.
+ * BisonFi markets are not tradable through the Jupiter Prediction adapter.
+ */
+export function isBisonfiProviderOrId(input: {
+  provider?: string | null;
+  eventId?: string | null;
+  marketId?: string | null;
+}): boolean {
+  const provider = input.provider?.trim().toLowerCase();
+  if (provider === "bisonfi") return true;
+  const eventId = input.eventId?.trim().toUpperCase();
+  if (eventId?.startsWith("BISON-")) return true;
+  const marketId = input.marketId?.trim().toUpperCase();
+  if (marketId?.startsWith("BISON-")) return true;
+  return false;
+}
+
+/**
+ * Strip BisonFi from a mapped event. Returns `null` when the event itself is
+ * BisonFi or when it originally listed markets but every one was BisonFi.
+ * Non-BisonFi events with no markets are preserved.
+ */
+export function stripBisonfiEvent(event: JupPredictEvent): JupPredictEvent | null {
+  if (
+    isBisonfiProviderOrId({
+      provider: event.provider,
+      eventId: event.eventId,
+    })
+  ) {
+    return null;
+  }
+  const originalCount = event.markets.length;
+  const markets = event.markets.filter(
+    (market) =>
+      !isBisonfiProviderOrId({
+        provider: market.provider,
+        marketId: market.marketId,
+        eventId: market.eventId,
+      }),
+  );
+  if (originalCount > 0 && markets.length === 0) return null;
+  if (markets.length === originalCount) return event;
+  return { ...event, markets };
 }
 
 function unwrapDataArray(body: unknown): unknown[] {
@@ -745,6 +799,9 @@ export function assertBuyGuards(params: BuyGuardParams): void {
       "Kalshi buys are disabled by Jupiter. Discovery and quotes still work.",
     );
   }
+  if (isBisonfiProviderOrId({ provider: params.provider })) {
+    throw unsupportedProvider();
+  }
   if (!params.liveTradingEnabled) {
     throw new JupPredictError(
       "LIVE_TRADING_DISABLED",
@@ -859,7 +916,9 @@ export function createJupPredictClient(
       });
       return unwrapDataArray(body)
         .slice(0, limit)
-        .map((item) => mapEvent(item));
+        .map((item) => mapEvent(item))
+        .map((event) => stripBisonfiEvent(event))
+        .filter((event): event is JupPredictEvent => event !== null);
     },
 
     async searchEvents(params) {
@@ -874,11 +933,16 @@ export function createJupPredictClient(
       });
       return unwrapDataArray(body)
         .slice(0, limit)
-        .map((item) => mapEvent(item));
+        .map((item) => mapEvent(item))
+        .map((event) => stripBisonfiEvent(event))
+        .filter((event): event is JupPredictEvent => event !== null);
     },
 
     async getMarket(marketId) {
       if (!marketId) throw new JupPredictError("MARKET_NOT_FOUND", "Market not found.");
+      if (isBisonfiProviderOrId({ marketId })) {
+        throw unsupportedProvider();
+      }
       const key = cacheKey("market", marketId);
       const cached = cacheGet<JupPredictMarket>(key, now());
       if (cached) return cached;
@@ -887,12 +951,24 @@ export function createJupPredictClient(
         `/markets/${encodeURIComponent(marketId)}`,
       );
       const market = mapMarket(body);
+      if (
+        isBisonfiProviderOrId({
+          provider: market.provider,
+          marketId: market.marketId,
+          eventId: market.eventId,
+        })
+      ) {
+        throw unsupportedProvider();
+      }
       cacheSet(key, market, now());
       return market;
     },
 
     async getEvent(eventId, params = {}) {
       if (!eventId) throw new JupPredictError("MARKET_NOT_FOUND", "Event not found.");
+      if (isBisonfiProviderOrId({ eventId })) {
+        throw unsupportedProvider();
+      }
       const includeMarkets = params.includeMarkets ?? true;
       const key = cacheKey("event", `${eventId}|${includeMarkets ? "m" : "n"}`);
       const cached = cacheGet<JupPredictEvent>(key, now());
@@ -902,12 +978,16 @@ export function createJupPredictClient(
         `/events/${encodeURIComponent(eventId)}`,
         { query: { includeMarkets } },
       );
-      const event = mapEvent(body);
+      const event = stripBisonfiEvent(mapEvent(body));
+      if (!event) throw unsupportedProvider();
       cacheSet(key, event, now());
       return event;
     },
 
     async buildBuyOrder(params) {
+      if (isBisonfiProviderOrId({ marketId: params.market.marketId })) {
+        throw unsupportedProvider();
+      }
       assertBuyGuards({
         status: params.market.status,
         provider: params.provider,
@@ -951,7 +1031,15 @@ export function createJupPredictClient(
       const body = await requestJson(context, "/positions", {
         query: { ownerPubkey },
       });
-      return unwrapDataArray(body).map((item) => mapPosition(item));
+      return unwrapDataArray(body)
+        .map((item) => mapPosition(item))
+        .filter(
+          (position) =>
+            !isBisonfiProviderOrId({
+              provider: position.provider,
+              marketId: position.marketId,
+            }),
+        );
     },
 
     async buildClosePosition(params) {

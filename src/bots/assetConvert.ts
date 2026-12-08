@@ -78,7 +78,7 @@ export interface SolPreset {
  *
  * - Dev (`devSafetyCaps=true`): the existing 0.01 / 0.02 / 0.03 SOL canary
  *   lamport presets (unchanged).
- * - Production: $3/$5/$10 USD-equivalents at the live `solUsdE6` rate.
+ * - Production: $10/$25/$50/$100 USD-equivalents at the live `solUsdE6` rate.
  *
  * The renderer is pure and never calls this; bots compute it with a live rate.
  */
@@ -136,7 +136,7 @@ export interface WagerFloorCheckInput {
  * cap is the caller's responsibility). Returns a user-facing message or null.
  *
  * - Dev (`devSafetyCaps`): $1.00 USDC / 0.01 SOL minimums, $2.00 / 0.03 SOL caps.
- * - Production: $3.00 USDC minimum; a SOL wager must be worth ≥ $3.00 at the
+ * - Production: $10.00 USDC minimum; a SOL wager must be worth ≥ $10.00 at the
  *   live `solUsdE6` rate. A missing SOL price cannot be validated and is allowed
  *   (matches the historical bot behavior).
  */

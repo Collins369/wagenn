@@ -315,8 +315,8 @@ describe("thin-market presets + status badges", () => {
 
   test("presets uncapped when DEV_SAFETY_CAPS is off", () => {
     const presets = getQuickBetPresets(1_000_000_000n, false);
-    expect(presets.map((p) => p.amountUsdcE6)).toContain(5_000_000n);
-    expect(presets.map((p) => p.amountUsdcE6)).toContain(10_000_000n);
+    expect(presets.map((p) => p.amountUsdcE6)).toContain(25_000_000n);
+    expect(presets.map((p) => p.amountUsdcE6)).toContain(50_000_000n);
   });
 
   test("status classifier follows lifecycle precedence", () => {

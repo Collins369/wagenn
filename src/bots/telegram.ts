@@ -107,6 +107,7 @@ import {
 import {
   JupPredictError,
   assertBuyGuards,
+  isBisonfiProviderOrId,
   type JupPredictBotPort,
   type JupPredictEvent,
   type JupPredictMarket,
@@ -3488,6 +3489,15 @@ export function createTelegramBot(
   ): Promise<void> {
     if (!deps.prediction) return;
     const payload = entry.binding.payload;
+    if (
+      isBisonfiProviderOrId({
+        provider: String(payload.provider ?? ""),
+        marketId: String(payload.positionPubkey ?? ""),
+      })
+    ) {
+      await showAlert(ctx, "This position is not supported.");
+      return;
+    }
     if (String(payload.provider ?? "") === "kalshi") {
       await showAlert(ctx, "Kalshi sell/claim is not available yet.");
       return;
@@ -4218,7 +4228,15 @@ export function createTelegramBot(
           deps.prediction.getPositions(user.walletPubkey),
           4_000,
         );
-        const lines: PredictPortfolioLineView[] = positions.map((position) => {
+        const lines: PredictPortfolioLineView[] = positions
+          .filter(
+            (position) =>
+              !isBisonfiProviderOrId({
+                provider: position.provider,
+                marketId: position.marketId,
+              }),
+          )
+          .map((position) => {
           const base = {
             provider: position.provider,
             side: position.isYes ? ("YES" as const) : ("NO" as const),
@@ -5312,7 +5330,7 @@ export function createTelegramBot(
   async function handleHelpCommand(ctx: Context): Promise<void> {
     const help =
       "⚡ <b>Wagenn help</b>\n" +
-      "/wager &lt;code&gt; &lt;yes|no&gt; &lt;amount&gt; — place a wager (min $3)\n" +
+      "/wager &lt;code&gt; &lt;yes|no&gt; &lt;amount&gt; — place a wager (min $10)\n" +
       "/join &lt;code&gt; — post a market card in this chat\n" +
       "/wallet — create/import/manage your wallet\n" +
       "/portfolio — view positions &amp; balances\n" +
@@ -5736,7 +5754,7 @@ export function createTelegramBot(
   const commandsWithEphemeral: BotCommand[] = [
     {
       command: "wager",
-      description: "Place a wager (min $3)",
+      description: "Place a wager (min $10)",
       is_ephemeral: true,
     },
     { command: "join", description: "Post a market card by code" },

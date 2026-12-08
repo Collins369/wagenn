@@ -112,28 +112,29 @@ describe("public card carries uniform o: ticket triggers (both platforms)", () =
 // ---------------------------------------------------------------------------
 
 describe("preset ladder", () => {
-  test("production ladder + $3 floor; dev floor preserved", () => {
+  test("production ladder + $10 floor; dev floor preserved", () => {
     expect(PRODUCTION_USDC_PRESETS_E6).toEqual([
-      3_000_000n,
-      5_000_000n,
       10_000_000n,
+      25_000_000n,
+      50_000_000n,
+      100_000_000n,
     ]);
-    expect(MIN_PRODUCTION_WAGER_USDC_E6).toBe(3_000_000n);
+    expect(MIN_PRODUCTION_WAGER_USDC_E6).toBe(10_000_000n);
     expect(minWagerFloorUsdcE6(true)).toBe(SAFETY_LIMITS.MIN_WAGER_USDC_E6);
-    expect(minWagerFloorUsdcE6(false)).toBe(3_000_000n);
+    expect(minWagerFloorUsdcE6(false)).toBe(10_000_000n);
     expect(
       getQuickBetPresets(1_000_000_000n, false).map((p) => p.amountUsdcE6),
-    ).toEqual([3_000_000n, 5_000_000n, 10_000_000n]);
+    ).toEqual([10_000_000n, 25_000_000n, 50_000_000n, 100_000_000n]);
   });
 
-  test("25% pool cap hides oversized presets; $3 floor survives a thin pool", () => {
-    // $200 pool => 25% = $50: the full $3/$5/$10 ladder survives.
+  test("25% pool cap hides oversized presets; $10 floor survives a thin pool", () => {
+    // $200 pool => 25% = $50: $100 hidden.
     expect(
       getQuickBetPresets(200_000_000n, false).map((p) => p.amountUsdcE6),
-    ).toEqual([3_000_000n, 5_000_000n, 10_000_000n]);
-    // $4 pool => all production presets exceed 25%; only the $3 floor remains.
+    ).toEqual([10_000_000n, 25_000_000n, 50_000_000n]);
+    // $4 pool => all production presets exceed 25%; only the $10 floor remains.
     expect(getQuickBetPresets(4_000_000n, false)).toEqual([
-      { label: "$3", amountUsdcE6: 3_000_000n },
+      { label: "$10", amountUsdcE6: 10_000_000n },
     ]);
   });
 });
@@ -195,9 +196,10 @@ describe("D6 — shared asset conversion", () => {
       30_000_000n,
     ]);
     expect(computeSolPresets(solUsdE6, false).map((p) => p.usdE6)).toEqual([
-      3_000_000n,
-      5_000_000n,
       10_000_000n,
+      25_000_000n,
+      50_000_000n,
+      100_000_000n,
     ]);
   });
 });

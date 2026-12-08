@@ -109,6 +109,7 @@ import {
 import {
   JupPredictError,
   assertBuyGuards,
+  isBisonfiProviderOrId,
   type JupPredictBotPort,
   type JupPredictEvent,
   type JupPredictPosition,
@@ -394,7 +395,7 @@ export function buildDiscordSlashCommands(
 ): DiscordSlashCommand[] {
   const wager = new SlashCommandBuilder()
     .setName("wager")
-    .setDescription("Place a wager (min $3)")
+    .setDescription("Place a wager (min $10)")
     .addStringOption((option) =>
       option.setName("code").setDescription("Market code").setRequired(true),
     )
@@ -1128,7 +1129,15 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
           deps.prediction.getPositions(user.walletPubkey),
           4_000,
         );
-        const lines: PredictPortfolioLineView[] = positions.map((position) => {
+        const lines: PredictPortfolioLineView[] = positions
+          .filter(
+            (position) =>
+              !isBisonfiProviderOrId({
+                provider: position.provider,
+                marketId: position.marketId,
+              }),
+          )
+          .map((position) => {
           const base = {
             provider: position.provider,
             side: position.isYes ? ("YES" as const) : ("NO" as const),
@@ -1739,6 +1748,15 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
   ): Promise<void> {
     if (!deps.prediction) return;
     const payload = entry.binding.payload;
+    if (
+      isBisonfiProviderOrId({
+        provider: String(payload.provider ?? ""),
+        marketId: String(payload.positionPubkey ?? ""),
+      })
+    ) {
+      await replyEphemeral(interaction, "This position is not supported.");
+      return;
+    }
     if (String(payload.provider ?? "") === "kalshi") {
       await replyEphemeral(
         interaction,
@@ -2243,7 +2261,7 @@ export function createDiscordBot(deps: DiscordBotDeps): DiscordBotHandle {
   ): Promise<void> {
     const help =
       "⚡ **Wagenn help**\n" +
-      "/wager <code> <yes|no> <amount> — place a wager (min $3)\n" +
+      "/wager <code> <yes|no> <amount> — place a wager (min $10)\n" +
       "/join <code> — post a market card here\n" +
       "/wallet — create/import/manage your wallet\n" +
       "/portfolio — view positions & balances\n" +

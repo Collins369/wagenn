@@ -20,8 +20,11 @@ import {
   JupPredictError,
   __resetJupPredictCacheForTests,
   createJupPredictClient,
+  createJupPredictService,
+  isBisonfiProviderOrId,
   parseMicroUsd,
   mapEvent,
+  stripBisonfiEvent,
   signAndSubmitJupTx,
   type BuildBuyOrderParams,
   type JupPredictFetch,
@@ -290,6 +293,216 @@ describe("discovery", () => {
     expect(event.title).not.toBe("POLY-89502");
     expect(event.markets.length).toBe(1);
     expect(calls[0]!.url).toContain("/events/POLY-89502");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// BisonFi provider filter
+// ---------------------------------------------------------------------------
+
+function bisonMarket(marketId = "BISON-200") {
+  return {
+    marketId,
+    provider: "bisonfi",
+    status: "open",
+    title: "BisonFi market",
+    closeTime: "2026-12-31T00:00:00Z",
+    pricing: { buyYesPriceUsd: 500000, buyNoPriceUsd: 500000 },
+  };
+}
+
+/** An event whose market list mixes one POLY market with one BisonFi market. */
+function mixedEvent(eventId = "POLY-1") {
+  const base = eventBody(eventId);
+  return { ...base, markets: [...base.markets, bisonMarket()] };
+}
+
+describe("BisonFi filter", () => {
+  test("isBisonfiProviderOrId matches provider and BISON- ids", () => {
+    expect(isBisonfiProviderOrId({ provider: "bisonfi" })).toBe(true);
+    expect(isBisonfiProviderOrId({ provider: "  BiSonFi " })).toBe(true);
+    expect(isBisonfiProviderOrId({ eventId: "BISON-9" })).toBe(true);
+    expect(isBisonfiProviderOrId({ eventId: " bison-9 " })).toBe(true);
+    expect(isBisonfiProviderOrId({ marketId: "BISON-1" })).toBe(true);
+    expect(isBisonfiProviderOrId({ provider: "polymarket", marketId: "POLY-1" })).toBe(false);
+    expect(isBisonfiProviderOrId({})).toBe(false);
+    expect(isBisonfiProviderOrId({ provider: null, eventId: null })).toBe(false);
+  });
+
+  test("stripBisonfiEvent drops bisonfi markets, omits emptied events", () => {
+    const poly = mapEvent(eventBody("POLY-1"));
+    expect(stripBisonfiEvent(poly)).toBe(poly);
+
+    const mixed = stripBisonfiEvent(mapEvent(mixedEvent("POLY-1")))!;
+    expect(mixed).not.toBeNull();
+    expect(mixed.markets.map((m) => m.marketId)).toEqual(["POLY-1339768"]);
+
+    const allBison = stripBisonfiEvent(
+      mapEvent({ ...eventBody("POLY-2"), markets: [bisonMarket("BISON-3")] }),
+    );
+    expect(allBison).toBeNull();
+
+    expect(
+      stripBisonfiEvent(mapEvent({ ...eventBody("POLY-3"), provider: "bisonfi" })),
+    ).toBeNull();
+    expect(
+      stripBisonfiEvent(mapEvent({ eventId: "BISON-9", title: "bison" })),
+    ).toBeNull();
+
+    // Non-bisonfi event with zero markets is preserved.
+    const empty = stripBisonfiEvent(mapEvent({ eventId: "POLY-4", title: "empty" }))!;
+    expect(empty).not.toBeNull();
+    expect(empty.markets.length).toBe(0);
+  });
+
+  test("getTrendingEvents strips BisonFi markets and events", async () => {
+    const mixed = mixedEvent("POLY-1");
+    const allBisonEvent = {
+      ...eventBody("POLY-2"),
+      markets: [bisonMarket("BISON-3")],
+    };
+    const providerBison = { ...eventBody("POLY-3"), provider: "bisonfi" };
+    const idBison = {
+      eventId: "BISON-9",
+      metadata: { title: "Bison event" },
+      markets: [bisonMarket("BISON-10")],
+    };
+    const polyOnly = eventBody("POLY-4");
+    const { client } = makeClient(() => ({
+      body: { data: [mixed, allBisonEvent, providerBison, idBison, polyOnly] },
+    }));
+    const result = await client.getTrendingEvents({ limit: 10 });
+    expect(result.map((event) => event.eventId)).toEqual(["POLY-1", "POLY-4"]);
+    expect(result[0]!.markets.map((m) => m.marketId)).toEqual(["POLY-1339768"]);
+    expect(result[1]!.markets.length).toBe(1);
+  });
+
+  test("searchEvents strips BisonFi markets and events", async () => {
+    const mixed = mixedEvent("POLY-1");
+    const allBisonEvent = {
+      ...eventBody("POLY-2"),
+      markets: [bisonMarket("BISON-3")],
+    };
+    const providerBison = { ...eventBody("POLY-3"), provider: "bisonfi" };
+    const idBison = { eventId: "BISON-9", metadata: { title: "Bison event" } };
+    const polyOnly = eventBody("POLY-4");
+    const { client } = makeClient(() => ({
+      body: { data: [mixed, allBisonEvent, providerBison, idBison, polyOnly] },
+    }));
+    const result = await client.searchEvents({ query: "btc", limit: 10 });
+    expect(result.map((event) => event.eventId)).toEqual(["POLY-1", "POLY-4"]);
+    expect(result[0]!.markets.map((m) => m.marketId)).toEqual(["POLY-1339768"]);
+    expect(result[1]!.markets.length).toBe(1);
+  });
+
+  test("getMarket rejects BISON- ids before any fetch", async () => {
+    const { client, calls } = makeClient(() => ({ body: marketBody() }));
+    await expect(client.getMarket("BISON-1")).rejects.toMatchObject({
+      code: "UNSUPPORTED_PROVIDER",
+    });
+    expect(calls.length).toBe(0);
+  });
+
+  test("getMarket rejects a bisonfi-provider body and never caches it", async () => {
+    const { client, calls } = makeClient(() => ({
+      body: { ...marketBody(), provider: "bisonfi" },
+    }));
+    await expect(client.getMarket("POLY-1339768")).rejects.toMatchObject({
+      code: "UNSUPPORTED_PROVIDER",
+    });
+    await expect(client.getMarket("POLY-1339768")).rejects.toMatchObject({
+      code: "UNSUPPORTED_PROVIDER",
+    });
+    expect(calls.length).toBe(2);
+  });
+
+  test("getEvent rejects BISON- ids before any fetch", async () => {
+    const { client, calls } = makeClient(() => ({ body: eventBody("POLY-89502") }));
+    await expect(client.getEvent("BISON-9")).rejects.toMatchObject({
+      code: "UNSUPPORTED_PROVIDER",
+    });
+    expect(calls.length).toBe(0);
+  });
+
+  test("getEvent rejects an event whose markets are all BisonFi", async () => {
+    const { client, calls } = makeClient(() => ({
+      body: { ...eventBody("POLY-89502"), markets: [bisonMarket("BISON-3")] },
+    }));
+    await expect(client.getEvent("POLY-89502")).rejects.toMatchObject({
+      code: "UNSUPPORTED_PROVIDER",
+    });
+    expect(calls.length).toBe(1);
+  });
+
+  test("getEvent returns only POLY markets and caches the stripped result", async () => {
+    const { client, calls } = makeClient(() => ({ body: mixedEvent("POLY-89502") }));
+    const first = await client.getEvent("POLY-89502");
+    expect(first.markets.map((m) => m.marketId)).toEqual(["POLY-1339768"]);
+    const second = await client.getEvent("POLY-89502");
+    expect(second.markets.map((m) => m.marketId)).toEqual(["POLY-1339768"]);
+    expect(calls.length).toBe(1);
+  });
+
+  test("buildBuyOrder rejects bisonfi provider or BISON- marketId with 0 /orders", async () => {
+    const providerCase = makeClient(() => ({ body: orderBody() }));
+    await expect(
+      providerCase.client.buildBuyOrder(buyParams({ provider: "bisonfi" })),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED_PROVIDER" });
+    expect(
+      providerCase.calls.filter((call) => call.url.includes("/orders")).length,
+    ).toBe(0);
+
+    const marketCase = makeClient(() => ({ body: orderBody() }));
+    await expect(
+      marketCase.client.buildBuyOrder(
+        buyParams({ market: { marketId: "BISON-1", status: "open" } }),
+      ),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED_PROVIDER" });
+    expect(
+      marketCase.calls.filter((call) => call.url.includes("/orders")).length,
+    ).toBe(0);
+  });
+
+  test("prepareBuyOrder inherits the bisonfi guard with 0 /orders", async () => {
+    __resetJupPredictCacheForTests();
+    const { impl, calls } = makeFetch(() => ({ body: orderBody() }));
+    const service = createJupPredictService({
+      config: makeConfig(),
+      connection: {} as unknown as Connection,
+      db: {} as unknown as Database,
+      fetchImpl: impl,
+    });
+    await expect(
+      service.prepareBuyOrder({
+        ownerPubkey: "OwnerPubkey111111111111111111111111111111",
+        market: { marketId: "POLY-1339768", status: "open" },
+        provider: "bisonfi",
+        isYes: true,
+        depositUsdcE6: 5_000_000n,
+        userMaxTxUsdcE6: 25_000_000n,
+      }),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED_PROVIDER" });
+    expect(calls.filter((call) => call.url.includes("/orders")).length).toBe(0);
+  });
+
+  test("normal POLY buy still posts exactly one /orders", async () => {
+    const { client, calls } = makeClient(() => ({ body: orderBody() }));
+    await client.buildBuyOrder(buyParams());
+    expect(calls.filter((call) => call.url.includes("/orders")).length).toBe(1);
+  });
+
+  test("getPositions filters out bisonfi positions", async () => {
+    const { client } = makeClient(() => ({
+      body: {
+        data: [
+          { pubkey: "P1", marketId: "POLY-1", provider: "polymarket" },
+          { pubkey: "P2", marketId: "POLY-2", provider: "bisonfi" },
+          { pubkey: "P3", marketId: "BISON-3", provider: "polymarket" },
+        ],
+      },
+    }));
+    const positions = await client.getPositions("Owner111");
+    expect(positions.map((p) => p.pubkey)).toEqual(["P1"]);
   });
 });
 
