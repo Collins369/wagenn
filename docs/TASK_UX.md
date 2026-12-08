@@ -1,7 +1,8 @@
-# Task Spec: Wagenn Telegram DM UX Cleanup (Batch 1)
+# Task Spec: Wagenn Telegram Social & Pyth UX Cleanup (Batch 2)
 
 **Target Orchestrator:** Flash-Orchestrator (`deepseek/deepseek-flash`)  
-**Baseline:** Git `HEAD b657e3f` (clean worktree) — `1,060` passing / `0` failed across `45` test files  
+**Reference Catalog:** `docs/reports/ux-catalog-social-pyth.md` (use exact `file:line` mappings from this catalog)  
+**Baseline:** Clean `HEAD` post-Batch 1 (`1,066` passing / `0` failed across `45` test files)  
 **Status:** Ready for Execution  
 
 ---
@@ -11,81 +12,155 @@
 - Follow `AGENTS.md` and the **Rabbit Hole Protocol**.
 - **Orchestrator boundary:** Coordinate, partition file ownership, and enforce exit gates ONLY. Do **not** edit source or test files directly.
 - **Strict subagent delegation (non-overlapping ownership):**
-  1. **`arch-worker`** — Audit every Telegram DM handler, shared message builder, callback route, and `parse_mode` configuration touched by the deliverables below. Confirm zero overlap with the 9 protected files and output a concise file-level edit plan.
+  1. **`arch-worker`** — Using `docs/reports/ux-catalog-social-pyth.md`, locate every handler, shared formatter, inline keyboard builder, callback handler, and `parse_mode` setting for the 11 cataloged states below (`A11`, `A16`, `C1`, `C2`, `C3`, `C11`, `D4`, `F10`, `G11`, `G15`, `G21`). Confirm zero overlap with the 9 protected files, verify Discord / Batch 1 DM Portfolio formatting remains untouched, and design the exact wiring for `F10` so **zero button functionality is lost**. Output a concise file-level edit plan.
   2. **`build-worker`** — Sole owner of source edits in Telegram bot/UI files (`src/bots/...`) strictly following the approved edit plan.
-  3. **`test-worker`** — Independent verification: update affected Telegram UI test assertions, add regression coverage for every deliverable, run the full `bun test` suite, verify protected-file gates, and grep for stale legacy copy.
-- Maintain honest subagent/skill invocation telemetry.
-- Persist execution artifacts: update `docs/TASK.md` and write a concise completion report to `docs/reports/ux-batch-1-tg-dm.md`.
+  3. **`test-worker`** — Independent verification: update affected Telegram UI tests, add exact-copy and button-functionality regression coverage for all 11 states, run typecheck + full `bun test` suite, verify protected-file gates, and run a stale-string audit.
+- Maintain honest subagent/skill telemetry.
+- Persist execution artifacts: update `docs/TASK.md`, append a durable task record to `docs/wagenn_build_memory.md`, and write a completion report to `docs/reports/ux-batch-2-social-pyth.md`.
 
 ---
 
 ## 2. Hard Guardrails & Scope Boundaries
 
 - **Protected-files double-gate (CRITICAL):** Do **NOT** modify any of the 9 files protected by SHA-256 + clean `git diff HEAD` checks in `tests/jupPredict.bots.test.ts`. `UNCOMMITTED_AUTHORIZED` **must remain empty**.
-- **Safety boundaries:** `$0` mainnet spend, zero DB/Drizzle schema changes, zero changes to relayer, pm-AMM, or Jupiter `/predict` execution logic.
-- **Out of scope for Batch 1:**
-  - Do **NOT** touch Discord handlers or Discord embeds/cards.
-  - Do **NOT** touch group market cards.
-  - Do **NOT** modify `/predict` gas preflight logic or the `0.005` vs `0.01 SOL` message drift in this pass.
-- **No auto-deploy:** Do **NOT** run `git commit` or `git push` to `main` (which triggers Railway auto-deployment). Stop after full verification and report the diff for user sign-off.
+- **ZERO BUTTON FUNCTIONALITY LOSS (CRITICAL):**
+  - Never delete, strip, or break any button's underlying action (`copy_text`, `callback_data`, or callback handler) when relabeling or tidying buttons.
+  - Every existing interactive control (`C1`/`C2` stake presets, asset toggle, `Custom`, `Cancel`; `C3` `Copy command` `copy_text`, `← Back`, `Cancel`; `G15` `Cancel`; `F10` Cash Out + both USDC and SOL Claim execution capabilities) MUST remain 100% reachable and functional.
+  - Orchestrator diff review must explicitly verify that no button or callback handler was accidentally dropped during relabeling.
+- **Safety boundaries:** `$0` mainnet spend, zero DB/Drizzle schema changes, zero changes to relayer, pm-AMM, Pyth oracle resolution logic, or Jupiter `/predict` execution paths.
+- **Telegram-only scope:** Do **NOT** alter Discord handlers, Discord embeds/cards, `src/bots/discord.ts`, or shared Discord portfolio strings. If `G15` / `G21` currently call a shared formatter used by Discord, route Telegram through a Telegram-only formatter (mirroring the Batch 1 pattern) so Discord output remains byte-identical.
+- **Preserve Batch 1 DM UX:** Do **NOT** regress any Batch 1 Telegram DM flows (including the DM `Portfolio` view with `Positions` + `Prediction:` count).
+- **No auto-deploy:** Do **NOT** run `git commit` or `git push` to `main`. Stop after full verification and report the diff for user sign-off.
 
 ---
 
 ## 3. Shared-Builder & Formatting Rules
 
-1. **Single source of truth:** Every entry point and cross-link must call the exact same updated message builders so legacy copy cannot leak through any route:
-   - Slash commands: `/start`, `/wallet`, `/portfolio`, `/cap`, `/export`, `/delete`
-   - Persistent reply keyboard buttons: `Wallet`, `Portfolio`, `Cap`, `Export Key`, `Delete`
-   - Inline cross-link callbacks: e.g., `Export First` on the Delete confirmation card must invoke the updated Export Key flow (Deliverable 4.6).
+1. **Single source of truth:** Every Telegram entry point and callback route invoking any of the 11 states below must render the updated copy/buttons consistently.
 2. **Telegram `parse_mode` safety:**
-   - Render all Telegram quote blocks using native Telegram quote formatting matching the active `parse_mode` (e.g., `<blockquote>...</blockquote>` for `HTML`).
-   - Escape literal angle brackets such as `<USD>` (`&lt;USD&gt;` in `HTML`) so Telegram does not strip or reject the message.
+   - Ensure every message containing `<blockquote>...</blockquote>` is sent with `parse_mode: "HTML"`.
+   - HTML-escape all dynamic interpolations (`question`, `code`, `admin`, `reason`, `amount`, etc.) and literal angle brackets (e.g. `<amount>` → `&lt;amount&gt;`).
 
 ---
 
-## 4. Deliverables (Exact Telegram DM Copy & Controls)
+## 4. Deliverables (Exact Catalog State Updates)
 
-### 4.1 New-User `/start` (No Wallet Yet)
-Replace the existing `No wallet yet. Create a new wallet or import an existing key.` prompt and plain beta text with:
+### 4.1 `A11` — `SUCCESS: SOCIAL market created`
+Replace `✅ SOCIAL market created: {code} — "{question}" · resolves {resolvesAt} · admin {admin}.` with:
 
 ```text
-Welcome to wagenn, home for social prediction markets.
+✅ SOCIAL market created
+<blockquote>{code} — "{question}"</blockquote>
 
-To continue, create a wallet, or import an existing wallet.
-
-<blockquote>Wagenn is in beta. Micro stakes ($10 - $100) are recommended</blockquote>
+Resolves {resolvesAt}
+Admin {admin}
 ```
 
-- Keep the existing Generate / Import keyboard buttons unchanged.
+- Remove the colon after `created`, the `·` separators, and the trailing period.
+- Send with `parse_mode: "HTML"` and properly escape dynamic fields.
 
 ---
 
-### 4.2 Wallet Ready Card (Post-Generate & Post-Import)
-Replace the post-creation confirmation message and **remove the duplicate beta disclaimer**:
+### 4.2 `A16` — `/start setup_<code>` Deep-Link Helper
+Replace `Market {code}: place a wager with /wager {code} yes <amount>, or /join {code} to post the card.` with:
 
 ```text
-✅ Your wallet is ready.
-Export your keys anytime to manage your assets in your Solflare or crypto wallet
+Market {code}
+Place a wager with /wager {code} yes <amount>,
+or /join {code} to post the card.
 ```
+
+- Drop the colon after `{code}`, capitalize `Place`, and break onto a new line after the comma.
+- Escape `<amount>` properly if rendered under `parse_mode: "HTML"`.
 
 ---
 
-### 4.3 Wallet Address Card (Post-Create & `Wallet` Button / `/wallet`)
-Replace `🏦 Wallet Card` and the truncated address (`DZYwZ6...x75d`) with the **full untruncated** Solana public key:
+### 4.3 `C1` & `C2` — Stake Ticket Ephemeral (`USDC` & `SOL`)
+Replace the compact single-line `Side: ... · Asset: ...` and `Balance: ... · ...` layout on both USDC (`C1`) and SOL (`C2`) stake tickets (including in-place asset toggles) with:
 
 ```text
-Wallet address
-<code>{FULL_WALLET_ADDRESS}</code>
+🎟 Stake ticket
+<blockquote>{question}</blockquote>
 
-<blockquote>Link your discord with /link for a cross-platform experience</blockquote>
+Side: {side}
+Asset: {asset}
+Balance: {usdcBalance} USDC  ||  {solBalance} SOL
+
+Pick an amount:
 ```
 
-- **Inline `copy_text` button:** Change label from `📋 Copy Address` to **`Copy Address`** (strip the clipboard emoji so only Telegram's native copy icon SVG renders).
+- Note the double-space pipe separator: `{usdcBalance} USDC  ||  {solBalance} SOL`.
+- Send with `parse_mode: "HTML"` and HTML-escape `{question}`.
+- Keep ALL existing inline buttons and their callbacks (`$10` / `$25` / SOL presets, `⇄ Switch to SOL` / `⇄ Switch to USDC`, `✏️ Custom`, `❌ Cancel`) completely intact.
 
 ---
 
-### 4.4 `Portfolio` Button & `/portfolio`
-Replace the single-line `💼 Assets: $0.00 USDC · 0 SOL (~$0.00 total)` layout with:
+### 4.4 `C3` — Custom Wager Screen
+- Keep the message body and `← Back` / `❌ Cancel` buttons and callbacks unchanged.
+- Update the inline `copy_text` button label from `📋 Copy command` to **`Copy command`** (remove the clipboard emoji so only Telegram's native copy SVG renders).
+- **Preserve functionality:** Keep the exact `copy_text` payload (`/wager ...`) attached to the button.
+
+---
+
+### 4.5 `C11` — Confirm Tap → Execution Receipt (DM)
+Replace the truncated signature (`Wager submitted: 5MASi45u...`) with the **full untruncated transaction signature**:
+
+```text
+Wager submitted: {FULL_TX_SIGNATURE}
+```
+
+---
+
+### 4.6 `D4` — Insufficient USDC / SOL
+Replace `Insufficient USDC: you have $5, need $10.` (and mirror the exact same structure for the SOL variant if generated by the same helper) with:
+
+```text
+Insufficient USDC
+You have {haveAmount}, for this action you need {needAmount}.
+```
+
+Example rendered output:
+```text
+Insufficient USDC
+You have $5, for this action you need $10.
+```
+
+*(For SOL insufficiency, follow the exact same 2-line format: `Insufficient SOL
+You have {haveAmount}, for this action you need {needAmount}.`)*
+
+---
+
+### 4.7 `F10` — Unresolved-Position / Portfolio Action Buttons (Preserve 100% Functionality)
+Currently the portfolio action row renders 3 cramped, truncated buttons (`💸 Cash Out ...`, `🏆 Claim USDC ...`, `🏆 Claim SOL ...`).
+
+Update the portfolio card row so there are **only two clean buttons** — **`Cash Out`** and **`Claim`** (no duplicate Claim buttons on the portfolio row):
+- Row buttons on the portfolio card: `[ Cash Out ]` `[ Claim ]`
+- **STRICT FUNCTIONALITY PRESERVATION RULE:**
+  1. **`Cash Out`** MUST stay wired to the exact existing cash-out callback for that position/market (do NOT remove or weaken its handler).
+  2. **`Claim`** MUST preserve **both USDC and SOL claim functionality** — do NOT delete SOL claim support or disable either claim callback:
+     - When the user taps **`Claim`**, open a clean follow-up asset-picker step (e.g., `Choose claim asset` with `[ USDC ]` and `[ SOL ]` buttons wired directly to the existing USDC and SOL claim callbacks, plus `[ ← Cancel ]` / `[ ← Back ]`).
+     - Keep both existing USDC and SOL claim callback handlers registered and 100% intact.
+     - Ensure any new intermediate callback data stays strictly `<= 64` bytes and follows existing callback auth/ownership validation.
+  3. Verify no protected test file asserts on the removed second Claim button on the initial row; if any conflict with a protected file is discovered, stop and escalate before editing.
+
+---
+
+### 4.8 `G11` — `/join cohost deposit not executed → mirror`
+Replace `Co-Host liquidity deposit was not executed ({reason}). Joined as a mirror instead; use /join {code} for a mirror card.` with:
+
+```text
+<blockquote>Co-Host liquidity deposit was not executed ({reason}).</blockquote>
+
+Joined as a mirror instead.
+Use /join {code} for a mirror card.
+```
+
+- Send with `parse_mode: "HTML"` and HTML-escape `{reason}` and `{code}`.
+
+---
+
+### 4.9 `G15` — Group Ephemeral `📊 Portfolio` (With Positions)
+Replace the legacy `💼 Assets: $12.34 USDC · 0.5 SOL (~$87.34 total)` + `Open (2):` / `Closed (1):` layout with:
 
 ```text
 Assets
@@ -94,84 +169,74 @@ USDC: {usdcBalance}USDC
 
 Positions
 Open: {openCount}
+• {openRow1}
+• {openRow2}
 Closed: {closedCount}
-Prediction: {predictionCount}
+• {closedRow1}
 ```
 
-- Remove `$` currency prefixes and `(~$... total)` parentheticals from the `Assets` section.
-- Use clean numeric formatting matching the existing balance helpers (e.g., `8.5SOL`, `125USDC`, `0SOL`, `0USDC`).
-- If the existing formatter renders itemized position lines when counts are `> 0`, preserve those detail rows cleanly under their corresponding section without altering the compact layout when counts are `0`.
+Example rendered output:
+```text
+Assets
+SOL: 0.5SOL
+USDC: 12.34USDC
+
+Positions
+Open: 2
+• mock_ux_ab12 YES 25 · LIVE
+• mock_ux_cd34 NO 10 · LOCKED
+Closed: 1
+• mock_ux_ef56 YES 5 · RESOLVED
+```
+
+- Keep the existing `❌ Cancel` inline button and its dismiss callback intact.
+- Keep Discord / shared non-Telegram portfolio output byte-identical.
 
 ---
 
-### 4.5 `Cap` Button & `/cap` (No Argument)
-Replace `Send /cap <usd> (for example /cap 25).` with:
+### 4.10 `G21` — Group / Telegram Portfolio Empty State (0 Open, 0 Closed)
+Replace the legacy `💼 Assets: $12.34 USDC · 0.5 SOL
+Open (0): None
+Closed (0): None` empty state with:
 
 ```text
-Set your position limit with /cap
+Assets
+SOL: {solBalance}SOL
+USDC: {usdcBalance}USDC
 
-Send /cap <USD> to effect it
-Example: /cap 25
+Open: 0
+Closed: 0
 ```
 
-- Escape `<USD>` cleanly for the active `parse_mode` (`&lt;USD&gt;` under `HTML`).
-
----
-
-### 4.6 `Export Key` Button, `/export`, & Cross-Links (`Export First`)
-
-**a) Warning card** — replace `⚠️ Export Warning...` with:
-
-```text
-⚠️ Caution
-Anyone with your keys can control your assets.
-
-<blockquote>The key is shown once and auto-deleted after 30 seconds. Export your keys in private.</blockquote>
-```
-
-**b) Follow-up spoiler key message:**
-- Keep the spoiler private key and message body (`Auto-deletes in 30 seconds. Never share this key.`) **completely unchanged**.
-- Update only the two inline buttons underneath:
-  1. Copy button (`copy_text`): change `📋 Copy Private` → **`Copy Key`** (remove clipboard emoji; native Telegram copy icon SVG only).
-  2. Delete/close button: change `🗑️ Delete Now` → **`Dismiss`** (remove trashbin emoji; keep existing delete-message callback).
-
----
-
-### 4.7 `Delete` Button & `/delete`
-Replace `🗑️ Delete Wallet` and **remove the `Live balance:` line**:
-
-```text
-Are you sure you want to delete?
-Export your keys first before deleting.
-
-<blockquote>If you delete your wallet without exporting your keys, your assets become inaccessible</blockquote>
-```
-
-- Keep the existing inline action buttons (`Export First`, `Confirm Delete`, `Cancel`).
-- Verify `Export First` triggers the updated Export Key flow from **4.6**.
+- **Important distinction:** Preserve Batch 1's DM `Portfolio` layout (which includes `Positions` and `Prediction: {count}`) untouched; apply `G21` specifically to the group ephemeral / empty-state Telegram portfolio path cataloged as `G21` in `docs/reports/ux-catalog-social-pyth.md`.
+- Keep Discord / shared non-Telegram portfolio output byte-identical.
 
 ---
 
 ## 5. Verification & Exit Gate
 
-1. **Stale-string audit:** Search Telegram bot source files to confirm none of the replaced strings remain:
-   - `No wallet yet`
-   - `🏦 Wallet Card`
-   - `📋 Copy Address`
-   - `📋 Copy Private`
-   - `🗑️ Delete Now`
-   - `⚠️ Export Warning`
-   - `Live balance:`
-2. **Test suite updates (`test-worker`):**
-   - Update existing Telegram UI tests asserting on legacy strings.
-   - Add or verify assertions covering:
-     - Full untruncated wallet address on the Wallet Address card
-     - Emoji-free `Copy Address`, `Copy Key`, and `Dismiss` button labels
-     - Telegram `<blockquote>` formatting on `/start`, Wallet Address, Export Caution, and Delete confirmation cards
-     - Properly escaped `<USD>` in the `/cap` prompt
-     - Cross-link parity (`Export First` → updated Export Caution + `Copy Key` / `Dismiss` flow)
-3. **Full test pass:** Run `bun test` and confirm **0 failures** (`>= 1,060` passing), including `tests/jupPredict.bots.test.ts` SHA-256 + clean `git diff HEAD` protected-file checks.
-4. **Persisted artifacts:**
+1. **Stale-string audit:** Grep Telegram bot source files to confirm none of the retired strings remain:
+   - `✅ SOCIAL market created:`
+   - `📋 Copy command`
+   - `Insufficient USDC: you have`
+   - Legacy `💼 Assets:` on Telegram group ephemeral portfolio (`G15`/`G21`)
+2. **Button functionality audit (`test-worker` + orchestrator diff review):**
+   - Verify `C3` still attaches the exact `copy_text` `/wager ...` command payload on `Copy command` (and keeps `← Back` + `❌ Cancel`).
+   - Verify `C1`/`C2` retain all preset, asset-toggle, `Custom`, and `Cancel` buttons + callbacks.
+   - Verify `F10` shows only `[ Cash Out ]` and `[ Claim ]` on the portfolio card, AND verify end-to-end callback tests confirming:
+     - Tapping `Cash Out` triggers the existing cash-out flow.
+     - Tapping `Claim` opens the USDC / SOL payout picker, and selecting either option executes the existing USDC or SOL claim callback without losing either rail.
+   - Verify `G15` retains the `❌ Cancel` button + callback.
+3. **Test suite updates (`test-worker`):**
+   - Update affected Telegram UI test assertions.
+   - Add exact-copy and button-functionality regression tests covering all 11 states (`A11`, `A16`, `C1`, `C2`, `C3`, `C11`, `D4`, `F10`, `G11`, `G15`, `G21`).
+4. **Full suite & gates:**
+   - Typecheck exits `0`.
+   - `bun test` passes with **0 failures** (`>= 1,066` passing).
+   - `tests/jupPredict.bots.test.ts` protected-file SHA-256 + clean `git diff HEAD` checks pass with `UNCOMMITTED_AUTHORIZED` empty.
+   - Zero diff on `src/bots/discord.ts` and Discord test files.
+5. **Persisted artifacts:**
    - Update `docs/TASK.md`
-   - Write completion report to `docs/reports/ux-batch-1-tg-dm.md`
-5. **Final report to user:** Return exact modified file list, `git diff --stat`, final test counts, protected-file gate status, and wait for explicit commit/push approval.
+   - Append record to `docs/wagenn_build_memory.md`
+   - Write report to `docs/reports/ux-batch-2-social-pyth.md`
+6. **Final report to user:** Return modified file list, `git diff --stat`, button-functionality verification summary, test counts, protected-file gate status, and wait for explicit commit/push authorization.

@@ -1143,7 +1143,8 @@ describe("Phase 10 — /create grammar routing", () => {
     expect(message).toContain("WGN-AAAA");
     expect(message).toContain('"Will Wagenn ship Phase 10?"');
     expect(message).toContain("2026-12-07 15:00 UTC");
-    expect(message).toContain("admin @alice");
+    // UX Batch 2 §4.1 (A11): "Admin @{handle}" (capital A) replaces "admin @{handle}".
+    expect(message).toContain("Admin @alice");
   });
 
   test("natural PRICE_PYTH raw is forwarded unchanged", async () => {
@@ -2729,7 +2730,11 @@ describe("P2.5-B3 — shared portfolio text", () => {
       callback_query_id: "cb-1",
       replace_callback_query_message: false,
     });
-    expect(String(ephemeral!.payload.text)).toContain("💼 Assets:");
+    // UX Batch 2 §4.10 (G21): the group ephemeral empty state uses the new
+    // Assets / Open: 0 / Closed: 0 layout (no legacy "💼 Assets:" marker).
+    expect(String(ephemeral!.payload.text)).toBe(
+      "Assets\nSOL: 0.03SOL\nUSDC: 2.5USDC\n\nOpen: 0\nClosed: 0",
+    );
   });
 
   test("Group portfolio zero-leak fallback never posts balances publicly", async () => {
@@ -2756,7 +2761,7 @@ describe("P2.5-B3 — shared portfolio text", () => {
         entry.method === "sendMessage" &&
         entry.payload.chat_id === -1_000 &&
         entry.payload.ephemeral_message_parameters == null &&
-        /Assets:|Open \(|Closed \(/.test(String(entry.payload.text ?? "")),
+        /Assets|Open:|Closed:/.test(String(entry.payload.text ?? "")),
     );
     expect(publicLeak).toEqual([]);
     const alerts = harness.calls.filter(
@@ -2971,7 +2976,7 @@ function lastPortfolioEphemeral(harness: TelegramHarness): ApiCall | undefined {
       (entry) =>
         entry.method === "sendMessage" &&
         entry.payload.ephemeral_message_parameters != null &&
-        String(entry.payload.text ?? "").includes("💼 Assets:"),
+        String(entry.payload.text ?? "").includes("Assets\nSOL:"),
     )
     .at(-1);
 }
@@ -3802,5 +3807,803 @@ describe("Batch 1 — Telegram DM UX cleanup", () => {
           c.method === "deleteMessage" && c.payload.message_id === 1_000,
       ),
     ).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// UX Batch 2 — exact-copy + functionality regressions (all 11 states)
+// A11 / A16 / C1 / C2 / C3 / C11 / D4 / F10 / G11 / G15 / G21
+// ---------------------------------------------------------------------------
+
+const A11_EXPECTED =
+  '✅ SOCIAL market created\n<blockquote>WGN-AAAA — "Will Wagenn ship Phase 10?"</blockquote>\n\nResolves 2026-12-07 15:00 UTC\nAdmin @alice';
+
+const TICKET_QUESTION = "Will SOL close above $200?";
+const USDC_TICKET_EXPECTED =
+  "🎟 Stake ticket\n" +
+  `<blockquote>${TICKET_QUESTION}</blockquote>\n\n` +
+  "Side: YES\n" +
+  "Asset: USDC\n" +
+  "Balance: 2.5 USDC  ||  0.03 SOL\n\n" +
+  "Pick an amount:";
+const SOL_TICKET_EXPECTED =
+  "🎟 Stake ticket\n" +
+  `<blockquote>${TICKET_QUESTION}</blockquote>\n\n` +
+  "Side: YES\n" +
+  "Asset: SOL\n" +
+  "Balance: 2.5 USDC  ||  0.03 SOL\n\n" +
+  "Pick an amount:";
+
+describe("UX Batch 2 — A11 SOCIAL create copy + HTML", () => {
+  function socialHarness(
+    resultOverrides: Record<string, unknown> = {},
+    extra: Record<string, unknown> = {},
+  ) {
+    const expiryTs = BigInt(Date.UTC(2026, 11, 7, 15, 0, 0) / 1000);
+    return makeHarness({
+      db: {},
+      operatorUserIds: [700],
+      authorityOps: {
+        createMarket: async () => ({
+          ok: true,
+          existing: false,
+          marketType: "SOCIAL",
+          shortCode: "WGN-AAAA",
+          question: "Will Wagenn ship Phase 10?",
+          expiryTs,
+          resolverHandle: "alice",
+          signature: "sig",
+          ...resultOverrides,
+        }),
+      },
+      ...extra,
+    });
+  }
+
+  test("§4.1 DM/plain path emits the exact 5-line block with parse_mode HTML", async () => {
+    const harness = socialHarness();
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      privateMessageUpdate('/create "Will Wagenn ship Phase 10?" 15m', 700),
+    );
+
+    const message = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").startsWith(
+          "✅ SOCIAL market created",
+        ),
+    );
+    expect(message).toBeDefined();
+    expect(String(message!.payload.text)).toBe(A11_EXPECTED);
+    expect(message!.payload.parse_mode).toBe("HTML");
+  });
+
+  test("§4.1 group card-confirmation path also renders the new block as HTML", async () => {
+    const harness = makeHarness({
+      db: makeTelegramDb().db,
+      operatorUserIds: [700],
+      loadMarketByCode: async () => marketLookup(),
+      authorityOps: {
+        createMarket: async () => ({
+          ok: true,
+          existing: false,
+          marketType: "SOCIAL",
+          shortCode: "WGN-AAAA",
+          question: "Will Wagenn ship Phase 10?",
+          expiryTs: BigInt(Date.UTC(2026, 11, 7, 15, 0, 0) / 1000),
+          resolverHandle: "alice",
+          signature: "sig",
+          marketPda: MARKET_PDA,
+        }),
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate(
+        '/create "Will Wagenn ship Phase 10?" 15m',
+        -1_000,
+        700,
+      ),
+    );
+
+    // The card-confirmation is delivered as a group ephemeral (HTML).
+    const confirmation = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null &&
+        String(entry.payload.text ?? "").includes("SOCIAL market created"),
+    );
+    expect(confirmation).toBeDefined();
+    expect(String(confirmation!.payload.text)).toBe(A11_EXPECTED);
+    expect(confirmation!.payload.parse_mode).toBe("HTML");
+  });
+
+  test("§4.1 dynamic question + handle are HTML-escaped in the raw text", async () => {
+    const harness = socialHarness({
+      shortCode: "WGN-ESC",
+      question: "Will <b>& ship?",
+      resolverHandle: "al&ce",
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      privateMessageUpdate('/create "Will <b>& ship?" 15m', 700),
+    );
+
+    const message = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").startsWith(
+          "✅ SOCIAL market created",
+        ),
+    );
+    expect(message).toBeDefined();
+    expect(String(message!.payload.text)).toBe(
+      '✅ SOCIAL market created\n<blockquote>WGN-ESC — "Will &lt;b&gt;&amp; ship?"</blockquote>\n\nResolves 2026-12-07 15:00 UTC\nAdmin @al&amp;ce',
+    );
+    // No raw angle bracket from the escaped question leaks into the payload.
+    expect(String(message!.payload.text)).not.toContain("<b>");
+    expect(message!.payload.parse_mode).toBe("HTML");
+  });
+
+  test("§4.1 A10 existing + A12 PRICE_PYTH create text are unchanged (plain)", async () => {
+    const existingHarness = socialHarness({
+      marketType: "PRICE_PYTH",
+      existing: true,
+      shortCode: "WGN-EXST",
+    });
+    await existingHarness.bot.init();
+    await existingHarness.bot.handleUpdate(
+      privateMessageUpdate('/create "Dedup?" 15m', 700),
+    );
+    const existingMsg = existingHarness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("already exists"),
+    );
+    expect(existingMsg).toBeDefined();
+    expect(String(existingMsg!.payload.text)).toBe(
+      "Market WGN-EXST already exists; this chat joined it.",
+    );
+    expect(existingMsg!.payload.parse_mode).toBeUndefined();
+
+    const pythHarness = socialHarness({
+      marketType: "PRICE_PYTH",
+      existing: false,
+      shortCode: "WGN-PYTH",
+    });
+    await pythHarness.bot.init();
+    await pythHarness.bot.handleUpdate(
+      privateMessageUpdate("/create XRP above 0.50 in 15m", 700),
+    );
+    const pythMsg = pythHarness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").startsWith("✅ Market WGN-PYTH created."),
+    );
+    expect(pythMsg).toBeDefined();
+    expect(String(pythMsg!.payload.text)).toBe("✅ Market WGN-PYTH created.");
+    expect(pythMsg!.payload.parse_mode).toBeUndefined();
+  });
+});
+
+describe("UX Batch 2 — A16 /start setup_<code> deep-link copy", () => {
+  test("§4.2 exact 3-line helper, plain (no parse_mode)", async () => {
+    const harness = makeHarness({
+      db: makeWalletDb(null).db,
+      loadMarketByCode: async () => marketLookup(),
+    });
+    await harness.bot.init();
+    // Include a real `bot_command` entity so grammY's command filter sets
+    // `ctx.match` to "setup_WGN-AB12" (the text fallback drops the argument).
+    await harness.bot.handleUpdate({
+      update_id: 9,
+      message: {
+        message_id: 30,
+        date: 1_900_000_000,
+        chat: { id: 700, type: "private" },
+        from: { id: 700, is_bot: false, first_name: "User" },
+        text: "/start setup_WGN-AB12",
+        entities: [{ type: "bot_command", offset: 0, length: 6 }],
+      },
+    });
+
+    const message = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Place a wager with"),
+    );
+    expect(message).toBeDefined();
+    expect(String(message!.payload.text)).toBe(
+      "Market WGN-AB12\nPlace a wager with /wager WGN-AB12 yes <amount>,\nor /join WGN-AB12 to post the card.",
+    );
+    expect(message!.payload.parse_mode).toBeUndefined();
+  });
+});
+
+describe("UX Batch 2 — C1/C2 stake ticket copy + buttons", () => {
+  function ticketHarness() {
+    const { db } = makeWalletDb(walletUserRow());
+    return makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+    });
+  }
+
+  test("§4.3 C1 USDC ticket: exact text, HTML send, all preset/toggle/custom/cancel callbacks preserved", async () => {
+    const harness = ticketHarness();
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    const sent = lastEphemeralSend(harness);
+    expect(sent).toBeDefined();
+    expect(String(sent!.payload.text)).toBe(USDC_TICKET_EXPECTED);
+    expect(sent!.payload.parse_mode).toBe("HTML");
+
+    const kb = pickerRows(sent!);
+    expect(kb.length).toBe(3);
+    expect(kb[0]!.map((b) => b.text)).toEqual(["$1", "$2"]);
+    for (const b of kb[0]!) {
+      expect(b.callback_data!.startsWith("b:")).toBe(true);
+      expect(decodeCallbackData(b.callback_data!)?.type).toBe("bet");
+    }
+    expect(kb[1]!.map((b) => b.text)).toEqual(["⇄ Switch to SOL"]);
+    expect(kb[1]![0]!.callback_data).toBe("x:tktasset:WGN-AB12:y");
+    expect(kb[2]!.map((b) => b.text)).toEqual(["✏️ Custom", "❌ Cancel"]);
+    expect(kb[2]![0]!.callback_data).toBe("x:tkt:WGN-AB12:y");
+    expect(kb[2]![1]!.callback_data).toBe("x:tktcancel:WGN-AB12:y");
+  });
+
+  test("§4.3 C2 SOL variant after x:tktasset: exact text via in-place HTML edit + presets", async () => {
+    const harness = ticketHarness();
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tktasset:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    const edit = harness.calls.find(
+      (c) => c.method === "editEphemeralMessageText",
+    );
+    expect(edit).toBeDefined();
+    const payload = edit!.payload as {
+      text: string;
+      parse_mode?: string;
+      reply_markup: {
+        inline_keyboard: Array<Array<{ text: string; callback_data?: string }>>;
+      };
+    };
+    expect(payload.text).toBe(SOL_TICKET_EXPECTED);
+    expect(payload.parse_mode).toBe("HTML");
+    expect(payload.reply_markup.inline_keyboard[0]!.map((b) => b.text)).toEqual([
+      "0.01 SOL",
+      "0.02 SOL",
+    ]);
+    expect(payload.reply_markup.inline_keyboard[1]![0]!.callback_data).toBe(
+      "x:tktasset:WGN-AB12:y",
+    );
+  });
+
+  test("§4.3 C5 ← Back re-renders the new ticket layout (no legacy markup)", async () => {
+    const harness = ticketHarness();
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tkt:WGN-AB12:y", -1_000, 700, true),
+    );
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tktback:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    const edit = harness.calls.find(
+      (c) => c.method === "editEphemeralMessageText",
+    );
+    expect(edit).toBeDefined();
+    expect(String(edit!.payload.text)).toBe(USDC_TICKET_EXPECTED);
+    expect(edit!.payload.parse_mode).toBe("HTML");
+    expect(String(edit!.payload.text)).not.toContain("🎟 <b>Stake ticket</b>");
+    expect(String(edit!.payload.text)).not.toContain("Side: <b>");
+  });
+});
+
+describe("UX Batch 2 — C3 custom wager copy command", () => {
+  test("§4.4 label 'Copy command', exact copy_text payload, Back/Cancel preserved, no 📋", async () => {
+    const { db } = makeWalletDb(walletUserRow());
+    const harness = makeHarness({
+      db,
+      loadMarketByCode: async () => marketLookup(),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("o:WGN-AB12:y", -1_000, 700, true),
+    );
+    harness.calls.length = 0;
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:tkt:WGN-AB12:y", -1_000, 700, true),
+    );
+
+    const custom = harness.calls.find(
+      (c) => c.method === "editEphemeralMessageText",
+    );
+    expect(custom).toBeDefined();
+    const kb = (
+      custom!.payload.reply_markup as {
+        inline_keyboard: Array<
+          Array<{
+            text: string;
+            copy_text?: { text: string };
+            callback_data?: string;
+          }>
+        >;
+      }
+    ).inline_keyboard;
+    expect(kb[0]![0]!.text).toBe("Copy command");
+    expect(kb[0]![0]!.text).not.toContain("📋");
+    expect(kb[0]![0]!.copy_text?.text).toBe("/wager WGN-AB12 yes 1");
+    expect(kb[1]!.map((b) => b.text)).toEqual(["← Back", "❌ Cancel"]);
+    expect(kb[1]![0]!.callback_data).toBe("x:tktback:WGN-AB12:y");
+    expect(kb[1]![1]!.callback_data).toBe("x:tktcancel:WGN-AB12:y");
+  });
+});
+
+describe("UX Batch 2 — C11 full-signature DM receipt", () => {
+  const FULL_SIG = "5".repeat(64); // 64-char base58-plausible signature
+
+  test("§4.5 executes and DMs the full untruncated signature (no ellipsis)", async () => {
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      liveTradingEnabled: true,
+      loadMarketByCode: async () => marketLookup(),
+      executeWager: async () => ({ ok: true, signature: FULL_SIG }),
+    });
+    await harness.bot.init();
+    const nonce = seedConfirmNonce(harness, -1_000);
+    await harness.bot.handleUpdate(
+      callbackUpdate(`q:${nonce}`, -1_000, 700, true),
+    );
+
+    const receipt = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.chat_id === 700 &&
+        String(entry.payload.text ?? "").startsWith("Wager submitted:"),
+    );
+    expect(receipt).toBeDefined();
+    expect(String(receipt!.payload.text)).toBe(`Wager submitted: ${FULL_SIG}`);
+    expect(String(receipt!.payload.text)).not.toContain("…");
+    expect(String(receipt!.payload.text)).not.toContain("...");
+  });
+
+  test("§4.5 falls back to the executor message when no signature is returned", async () => {
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      liveTradingEnabled: true,
+      loadMarketByCode: async () => marketLookup(),
+      executeWager: async () => ({ ok: true, message: "Wager settled." }),
+    });
+    await harness.bot.init();
+    const nonce = seedConfirmNonce(harness, -1_000);
+    await harness.bot.handleUpdate(
+      callbackUpdate(`q:${nonce}`, -1_000, 700, true),
+    );
+
+    const receipt = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.chat_id === 700 &&
+        String(entry.payload.text ?? "").includes("Wager settled."),
+    );
+    expect(receipt).toBeDefined();
+    expect(String(receipt!.payload.text)).toBe("Wager settled.");
+  });
+});
+
+describe("UX Batch 2 — D4 insufficient USDC guard", () => {
+  test("§4.6 exact 2-line copy; the retired one-line form is gone", async () => {
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      liveTradingEnabled: true,
+      loadMarketByCode: async () => marketLookup(),
+      loadWalletBalances: async () => ({ usdcE6: 5_000_000n, lamports: 0n }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate(
+        `x:chp:WGN-AB12:${(10_000_000n).toString(36)}`,
+        700,
+        700,
+        false,
+      ),
+    );
+
+    const reply = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Insufficient USDC"),
+    );
+    expect(reply).toBeDefined();
+    expect(String(reply!.payload.text)).toBe(
+      "Insufficient USDC\nYou have $5, for this action you need $10.",
+    );
+    expect(String(reply!.payload.text)).not.toContain(
+      "Insufficient USDC: you have",
+    );
+  });
+});
+
+describe("UX Batch 2 — F10 portfolio Cash Out / Claim picker", () => {
+  function unresolvedPortfolioHarness() {
+    const tradeRows = [
+      { marketPda: "PDA_U1", action: "BUY_YES", shares: 1_000_000n },
+    ];
+    const marketRows = [
+      {
+        marketPda: "PDA_U1",
+        shortCode: "WGN-UNR1",
+        status: "LIVE",
+        winningSide: null,
+      },
+    ];
+    return makeHarness({
+      db: makeTelegramDb([[walletUserRow()], tradeRows, marketRows]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+    });
+  }
+
+  function portfolioRows(call: ApiCall) {
+    return (
+      call.payload.reply_markup as {
+        inline_keyboard: Array<
+          Array<{ text: string; callback_data?: string }>
+        >;
+      }
+    ).inline_keyboard;
+  }
+
+  test("§4.7 (a) unresolved row shows exactly [Cash Out][Claim] with p:<CODE>:CASHOUT/CLAIM", async () => {
+    const harness = unresolvedPortfolioHarness();
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio", 700));
+
+    const message = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Positions"),
+    );
+    expect(message).toBeDefined();
+    const rows = portfolioRows(message!);
+    expect(rows).toEqual([
+      [
+        { text: "Cash Out", callback_data: "p:WGN-UNR1:CASHOUT" },
+        { text: "Claim", callback_data: "p:WGN-UNR1:CLAIM" },
+      ],
+    ]);
+  });
+
+  test("§4.7 (b) two unresolved markets → two rows, no duplicate claim labels", async () => {
+    const tradeRows = [
+      { marketPda: "PDA_U1", action: "BUY_YES", shares: 1_000_000n },
+      { marketPda: "PDA_U2", action: "BUY_NO", shares: 2_000_000n },
+    ];
+    const marketRows = [
+      { marketPda: "PDA_U1", shortCode: "WGN-UNR1", status: "LIVE", winningSide: null },
+      { marketPda: "PDA_U2", shortCode: "WGN-UNR2", status: "OPEN", winningSide: null },
+    ];
+    const harness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], tradeRows, marketRows]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(privateMessageUpdate("/portfolio", 700));
+
+    const message = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Positions"),
+    );
+    expect(message).toBeDefined();
+    const rows = portfolioRows(message!);
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.map((b) => b.text)).toEqual(["Cash Out", "Claim"]);
+    }
+    const labels = rows.flat().map((b) => b.text);
+    expect(labels.filter((t) => t === "Claim")).toHaveLength(2);
+    expect(labels.some((t) => /Claim USDC|Claim SOL/.test(t))).toBe(false);
+  });
+
+  test("§4.7 (c) p:<CODE>:CLAIM opens a separate 'Choose claim asset' DM picker", async () => {
+    const harness = makeHarness({ db: makeWalletDb(walletUserRow()).db });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("p:WGN-UNR1:CLAIM", 700, 700, false),
+    );
+
+    const picker = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Choose claim asset"),
+    );
+    expect(picker).toBeDefined();
+    expect(String(picker!.payload.text)).toBe(
+      "Choose claim asset for WGN-UNR1",
+    );
+    expect(picker!.payload.parse_mode).toBe("HTML");
+    const kb = (
+      picker!.payload.reply_markup as {
+        inline_keyboard: Array<
+          Array<{ text: string; callback_data?: string }>
+        >;
+      }
+    ).inline_keyboard;
+    expect(kb[0]!.map((b) => b.text)).toEqual(["USDC", "SOL"]);
+    expect(kb[0]![0]!.callback_data).toBe("c:WGN-UNR1:USDC");
+    expect(kb[0]![1]!.callback_data).toBe("c:WGN-UNR1:SOL");
+    expect(kb[1]!.map((b) => b.text)).toEqual(["← Cancel"]);
+    expect(kb[1]![0]!.callback_data).toBe("x:claimcancel:WGN-UNR1");
+    // The portfolio card itself is never edited (spawn-new-message only).
+    expect(
+      harness.calls.some((c) => c.method === "editMessageText"),
+    ).toBe(false);
+  });
+
+  for (const asset of ["USDC", "SOL"] as const) {
+    test(`§4.7 (d) c:<CODE>:${asset} invokes claimWinnings(${asset} rail) + sends receipt`, async () => {
+      const requests: Array<Record<string, unknown>> = [];
+      const harness = makeHarness({
+        db: makeWalletDb(walletUserRow()).db,
+        claimWinnings: async (request: Record<string, unknown>) => {
+          requests.push(request);
+          return { status: "NOT_RESOLVED" };
+        },
+      });
+      await harness.bot.init();
+      await harness.bot.handleUpdate(
+        callbackUpdate(`c:WGN-UNR1:${asset}`, 700, 700, false),
+      );
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.userId).toBe("user-1");
+      expect(requests[0]!.shortCode).toBe("WGN-UNR1");
+      expect(requests[0]!.source).toBe("manual");
+
+      const receipt = harness.calls.find(
+        (entry) =>
+          entry.method === "sendMessage" &&
+          entry.payload.chat_id === 700 &&
+          String(entry.payload.text ?? "").includes("WGN-UNR1 is not resolved"),
+      );
+      expect(receipt).toBeDefined();
+    });
+  }
+
+  test("§4.7 (e) ← Cancel deletes the picker and never invokes a claim", async () => {
+    let claimCalls = 0;
+    const harness = makeHarness({
+      db: makeWalletDb(walletUserRow()).db,
+      claimWinnings: async () => {
+        claimCalls += 1;
+        return { status: "NOT_RESOLVED" };
+      },
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("x:claimcancel:WGN-UNR1", 700, 700, false, 21),
+    );
+
+    const deletes = harness.calls.filter(
+      (entry) => entry.method === "deleteMessage",
+    );
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0]!.payload).toMatchObject({
+      chat_id: 700,
+      message_id: 21,
+    });
+    expect(claimCalls).toBe(0);
+  });
+
+  test("§4.7 (f) Cash Out keeps the 'coming soon' toast", async () => {
+    const harness = makeHarness({ db: makeWalletDb(walletUserRow()).db });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("p:WGN-UNR1:CASHOUT", 700, 700, false),
+    );
+
+    const alert = harness.calls.find(
+      (entry) =>
+        entry.method === "answerCallbackQuery" &&
+        entry.payload.show_alert === true,
+    );
+    expect(alert).toBeDefined();
+    expect(String(alert!.payload.text)).toBe(
+      "Automated exits & claims are coming soon.",
+    );
+  });
+
+  test("§4.7 (g) static: the claim picker never uses editMessageText", async () => {
+    const source = await readRel("src/bots/telegram.ts");
+    expect(source.includes("api.editMessageText")).toBe(false);
+    expect(/\.editMessageText\(/.test(source)).toBe(false);
+  });
+
+  test("§4.7 (h) all new callback data stay <= 64 bytes", () => {
+    const encoded = [
+      encodeCallbackData({
+        type: "position",
+        shortCode: "WGN-UNR1",
+        action: "CASHOUT",
+      }),
+      encodeCallbackData({
+        type: "position",
+        shortCode: "WGN-UNR1",
+        action: "CLAIM",
+      }),
+      encodeCallbackData({ type: "claim", shortCode: "WGN-UNR1", asset: "USDC" }),
+      encodeCallbackData({ type: "claim", shortCode: "WGN-UNR1", asset: "SOL" }),
+      "x:claimcancel:WGN-UNR1",
+    ];
+    for (const value of encoded) {
+      expect(Buffer.byteLength(value, "utf8")).toBeLessThanOrEqual(64);
+    }
+    expect(encoded).toEqual([
+      "p:WGN-UNR1:CASHOUT",
+      "p:WGN-UNR1:CLAIM",
+      "c:WGN-UNR1:USDC",
+      "c:WGN-UNR1:SOL",
+      "x:claimcancel:WGN-UNR1",
+    ]);
+  });
+});
+
+describe("UX Batch 2 — G11 /join cohost deposit-not-executed copy", () => {
+  function joinHarness(reason: string) {
+    return makeHarness({
+      db: makeTelegramDb([[walletUserRow()], []]).db,
+      loadMarketByCode: async () => marketLookup(),
+      depositLiquidity: async () => ({ executed: false, reason }),
+    });
+  }
+
+  test("§4.8 exact HTML block for reason 'rpc down'", async () => {
+    const harness = joinHarness("rpc down");
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12 cohost 1", -1_000, 700),
+    );
+
+    const reply = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes(
+          "Co-Host liquidity deposit was not executed",
+        ),
+    );
+    expect(reply).toBeDefined();
+    expect(String(reply!.payload.text)).toBe(
+      "<blockquote>Co-Host liquidity deposit was not executed (rpc down).</blockquote>\n\nJoined as a mirror instead.\nUse /join WGN-AB12 for a mirror card.",
+    );
+    expect(reply!.payload.parse_mode).toBe("HTML");
+  });
+
+  test("§4.8 reason is HTML-escaped", async () => {
+    const harness = joinHarness("rpc <down> & retry");
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      groupMessageUpdate("/join WGN-AB12 cohost 1", -1_000, 700),
+    );
+
+    const reply = harness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes(
+          "Co-Host liquidity deposit was not executed",
+        ),
+    );
+    expect(reply).toBeDefined();
+    expect(String(reply!.payload.text)).toBe(
+      "<blockquote>Co-Host liquidity deposit was not executed (rpc &lt;down&gt; &amp; retry).</blockquote>\n\nJoined as a mirror instead.\nUse /join WGN-AB12 for a mirror card.",
+    );
+    expect(String(reply!.payload.text)).not.toContain("<down>");
+  });
+});
+
+describe("UX Batch 2 — G15/G21 group ephemeral portfolio", () => {
+  test("§4.9 G15 populated layout (2 open + 1 closed) + ❌ Cancel x:ed:<nonce>", async () => {
+    const tradeRows = [
+      { marketPda: "PDA_O1", action: "BUY_YES", shares: 1_000_000n },
+      { marketPda: "PDA_O2", action: "BUY_NO", shares: 3_000_000n },
+      { marketPda: "PDA_C1", action: "BUY_YES", shares: 2_000_000n },
+    ];
+    const marketRows = [
+      { marketPda: "PDA_O1", shortCode: "WGN-OPEN1", status: "LIVE", winningSide: null },
+      { marketPda: "PDA_O2", shortCode: "WGN-OPEN2", status: "OPEN", winningSide: null },
+      { marketPda: "PDA_C1", shortCode: "WGN-CLOS1", status: "RESOLVED", winningSide: "YES" },
+    ];
+    const harness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], tradeRows, marketRows]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+    });
+    await harness.bot.init();
+    await harness.bot.handleUpdate(
+      callbackUpdate("p:WGN-AB12", -1_000, 700, true),
+    );
+
+    const ephemeral = lastPortfolioEphemeral(harness)!;
+    expect(ephemeral).toBeDefined();
+    expect(String(ephemeral.payload.text)).toBe(
+      "Assets\nSOL: 0.03SOL\nUSDC: 2.5USDC\n\nPositions\nOpen: 2\n• WGN-OPEN1 YES 1 · LIVE\n• WGN-OPEN2 NO 3 · OPEN\nClosed: 1\n• WGN-CLOS1 YES 2 · RESOLVED",
+    );
+    const nonce = portfolioCancelNonce(ephemeral);
+    expect(nonce.length).toBeGreaterThan(0);
+    expect(String(ephemeral.payload.text)).not.toContain("💼 Assets:");
+  });
+
+  test("§4.10 G21 empty group layout has no legacy markers; DM empty layout unchanged", async () => {
+    const groupHarness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], [], []]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+    });
+    await groupHarness.bot.init();
+    await groupHarness.bot.handleUpdate(
+      callbackUpdate("p:WGN-AB12", -1_000, 700, true),
+    );
+
+    const emptyEphemeral = groupHarness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        entry.payload.ephemeral_message_parameters != null,
+    );
+    expect(emptyEphemeral).toBeDefined();
+    const emptyText = String(emptyEphemeral!.payload.text);
+    expect(emptyText).toBe(
+      "Assets\nSOL: 0.03SOL\nUSDC: 2.5USDC\n\nOpen: 0\nClosed: 0",
+    );
+    expect(emptyText).not.toContain("💼 Assets:");
+    expect(emptyText).not.toContain("Open (0)");
+    expect(emptyText).not.toContain("Positions");
+
+    // Batch 1 DM empty layout is preserved (Positions + Prediction).
+    const dmHarness = makeHarness({
+      db: makeTelegramDb([[walletUserRow()], [], []]).db,
+      loadWalletBalances: async () => ({
+        usdcE6: 2_500_000n,
+        lamports: 30_000_000n,
+      }),
+    });
+    await dmHarness.bot.init();
+    await dmHarness.bot.handleUpdate(privateMessageUpdate("/portfolio", 700));
+    const dmMessage = dmHarness.calls.find(
+      (entry) =>
+        entry.method === "sendMessage" &&
+        String(entry.payload.text ?? "").includes("Positions"),
+    );
+    expect(dmMessage).toBeDefined();
+    expect(String(dmMessage!.payload.text)).toBe(
+      "Assets\nSOL: 0.03SOL\nUSDC: 2.5USDC\n\nPositions\nOpen: 0\nClosed: 0\nPrediction: 0",
+    );
   });
 });

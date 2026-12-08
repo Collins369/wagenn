@@ -281,7 +281,7 @@ function createTelegramWagerExecutor(params: {
   const platformPrefix = params.platform === "TELEGRAM" ? "tg" : "dc";
   return async (
     request: TelegramWagerRequest,
-  ): Promise<{ ok: boolean; message?: string }> => {
+  ): Promise<{ ok: boolean; message?: string; signature?: string | null }> => {
     if (!params.config.liveTradingEnabled) {
       return { ok: false, message: "Live trading is disabled." };
     }
@@ -418,6 +418,7 @@ function createTelegramWagerExecutor(params: {
         message: result.pmAmmTxSig
           ? `Wager submitted: ${result.pmAmmTxSig.slice(0, 8)}…`
           : "Wager simulated.",
+        signature: result.pmAmmTxSig ?? null,
       };
     } catch (error) {
       const rawMsg = error instanceof Error ? error.message : String(error);

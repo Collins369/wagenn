@@ -651,3 +651,26 @@ Phase 0 cannot be marked `PASS` until **every check below** passes with real, ob
 - **Verification:** `bun run typecheck` exit 0; full `bun test` **1,066 pass / 0 fail / 6,014 expect / 45 files**; protected gate **54 pass / 0 fail**; all 7 stale Telegram strings absent; `git diff --check` clean; no skipped tests; no shared/Discord diff.
 - **Residual:** live Telegram Bot API rendering/tap-through **NOT VERIFIED** (no live authorization); DM portfolio shows the summary `Prediction: N` plus the preserved `📈 Prediction (N):` itemized block when N>0 (protected-gate constraint). Discord/group legacy layouts remain out of scope.
 - **Operational status:** no `git commit`/`push`/deploy performed. Awaiting explicit user sign-off; pushing `main` triggers Railway auto-deploy.
+
+---
+
+## 13. UX Batch 2 — Telegram Social & Pyth UX Cleanup (`PASS` — Post-Phase 20, `$0` Spend)
+
+**Spec:** `docs/TASK_UX.md` · **Report:** `docs/reports/ux-batch-2-social-pyth.md` · **Gate report:** `docs/reports/phase_21_report.md` · **Date:** 2026-12-08
+
+- **Baseline:** `HEAD d10f300`; clean `src/`/`tests/`; `bun run typecheck` exit 0; full suite **1,066 pass / 0 fail / 6,016 expect / 45 files**; 9 protected hashes matched; `UNCOMMITTED_AUTHORIZED` empty.
+- **Delivered (Telegram-only, 11 catalog states):**
+  - `A11` SOCIAL created → HTML block `✅ SOCIAL market created` + `<blockquote>{code} — "{question}"</blockquote>` + `Resolves {date} UTC` + `Admin @{handle}` on both plain/DM and group-card paths; escaped dynamic fields; A10/A12 unchanged.
+  - `A16` `/start setup_<code>` → exact 3-line helper (plain).
+  - `C1`/`C2` stake ticket → `🎟 Stake ticket` + `<blockquote>{question}</blockquote>` + `Side`/`Asset`/`Balance: X USDC  ||  Y SOL` + `Pick an amount:`; all presets/toggle/Custom/Cancel callbacks preserved; C4 toggle + C5 Back inherit the layout.
+  - `C3` → `Copy command` label (emoji removed); exact `copy_text` `/wager ...` and Back/Cancel preserved.
+  - `C11` → Telegram DM receipt `Wager submitted: {full untruncated signature}` via a Discord-safe additive `signature` return field; shared `message` unchanged.
+  - `D4` → `Insufficient USDC` / `You have $5, for this action you need $10.` (Telegram Co-Host guard only).
+  - `F10` → unresolved portfolio row `[ Cash Out ]` `[ Claim ]`; Cash Out keeps `p:<CODE>:CASHOUT` + toast; Claim opens a separate DM picker with `USDC`/`SOL` wired to exact `c:<CODE>:USDC` / `c:<CODE>:SOL`, plus `x:claimcancel:<CODE>`; both claim rails preserved; multi-position safe.
+  - `G11` → HTML blockquote deposit-not-executed copy with escaped `reason`/`code`.
+  - `G15`/`G21` → Telegram-only group ephemeral `Assets` / `SOL` / `USDC` / `Positions` / counts / bullets, and `Open: 0` / `Closed: 0` empty state; `❌ Cancel` `x:ed:` intact; Discord/shared formatter byte-identical; Batch 1 DM layout preserved.
+- **Exact files changed:** `src/bots/telegram.ts` (+168/−38), `src/index.ts` (+2/−1, C11 signature field only), `tests/phase2.telegram.test.ts` (+807/−4, 25 new regressions). Docs: `docs/TASK.md` §13, `docs/wagenn_build_memory.md`, `docs/reports/ux-batch-2-social-pyth.md`, `docs/reports/phase_21_report.md`.
+- **Preserved boundaries:** zero diff on the 9 protected files; `UNCOMMITTED_AUTHORIZED` empty; zero changes to Discord handlers/cards/embeds, `cardRenderer`/`predictUi` shared builders, DB/Drizzle schema, relayer, pm-AMM, Pyth resolution, or Jupiter `/predict` execution. `$0` mainnet spend.
+- **Verification:** `bun run typecheck` exit 0; full `bun test` **1,091 pass / 0 fail / 6,135 expect / 45 files**; UX Batch 2 focused **25 pass / 0 fail**; protected gate **2 pass / 0 fail** (9 hashes match); Discord/card suites **103 pass / 0 fail**; all retired Telegram strings 0; `git diff --check -- src tests` exit 0; no skipped tests; no shared/Discord diff.
+- **Residual:** live Telegram Bot API rendering/tap-through **NOT VERIFIED** (no live authorization). Repo-wide `git diff --check` remains non-zero only for pre-existing user-owned `docs/TASK_UX.md` trailing whitespace (source/test diff clean). Cash Out's pre-existing double-answer ordering is unchanged (no regression).
+- **Operational status:** no `git commit`/`push`/deploy performed. Awaiting explicit user sign-off; pushing `main` triggers Railway auto-deploy.

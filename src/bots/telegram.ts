@@ -79,7 +79,6 @@ import {
 import {
   decodeCallbackData,
   encodeCallbackData,
-  formatPortfolioText,
   formatUsdc,
   renderCard,
   resolveCreatorName,
@@ -193,7 +192,7 @@ export interface TelegramBotDeps {
   readonly loadMarketByCode?: (shortCode: string) => Promise<MarketLookup | null>;
   readonly executeWager?: (
     request: TelegramWagerRequest,
-  ) => Promise<{ ok: boolean; message?: string }>;
+  ) => Promise<{ ok: boolean; message?: string; signature?: string | null }>;
   /** Shared SOCIAL `/resolve` implementation (index-wired or default). */
   readonly resolveSocialMarket?: (
     request: TelegramResolveRequest,
@@ -2454,7 +2453,7 @@ export function createTelegramBot(
     const balance = await readCohostBalance(user);
     if (balance !== null && balance < params.amountUsdcE6) {
       await params.respond(
-        `Insufficient USDC: you have ${formatUsdc(balance)}, need ${formatUsdc(params.amountUsdcE6)}.`,
+        `Insufficient USDC\nYou have ${formatUsdc(balance)}, for this action you need ${formatUsdc(params.amountUsdcE6)}.`,
       );
       return;
     }
@@ -2660,7 +2659,7 @@ export function createTelegramBot(
       await showAlert(ctx, "Wager exceeds your per-transaction cap.");
       return;
     }
-    let result: { ok: boolean; message?: string };
+    let result: { ok: boolean; message?: string; signature?: string | null };
     try {
       // 6) Execute and log a structured, non-PII outcome.
       result = await executeWager({
@@ -2687,7 +2686,10 @@ export function createTelegramBot(
 
     // 7) Final receipt via private DM; DM failures never block cleanup.
     const receipt =
-      result.message ?? (result.ok ? "Wager submitted." : "Wager not submitted.");
+      result.ok && result.signature
+        ? `Wager submitted: ${result.signature}`
+        : result.message ??
+          (result.ok ? "Wager submitted." : "Wager not submitted.");
     try {
       await sendDm(ctx, receipt);
     } catch {
@@ -2750,7 +2752,7 @@ export function createTelegramBot(
     // `sendEphemeral` enforces the zero-leak fallback (show_alert / private DM).
     const sent = await sendEphemeral(
       ctx,
-      formatPortfolioText(data.input),
+      formatTelegramGroupPortfolioText(data.input),
       buttons,
     );
     if (
@@ -3789,6 +3791,11 @@ export function createTelegramBot(
         );
         return;
       }
+      const claimCancel = /^x:claimcancel:([^:]+)$/.exec(raw);
+      if (claimCancel) {
+        await handleClaimCancelCallback(ctx, claimCancel[1] ?? "");
+        return;
+      }
       await handleWalletLifecycleCallback(ctx, raw);
       return;
     }
@@ -3843,7 +3850,11 @@ export function createTelegramBot(
         await handleGroupPortfolioCallback(ctx, decoded.shortCode);
         return;
       case "position":
-        await showAlert(ctx, "Automated exits & claims are coming soon.");
+        if (decoded.action === "CASHOUT") {
+          await showAlert(ctx, "Automated exits & claims are coming soon.");
+          return;
+        }
+        await handleClaimPickerCallback(ctx, decoded.shortCode);
         return;
       case "claim":
         if (decoded.asset === "LP") {
@@ -3893,6 +3904,74 @@ export function createTelegramBot(
       );
     } catch {
       // DM delivery is best-effort; never crash the bot on a send failure.
+    }
+  }
+
+  /**
+   * F10: DM-only claim-asset picker (`p:<CODE>:CLAIM`). Sends a NEW separate
+   * message with USDC/SOL + Cancel; never edits the shared portfolio keyboard.
+   * The callback was already answered quietly by the `position` router.
+   */
+  async function handleClaimPickerCallback(
+    ctx: Context,
+    shortCode: string,
+  ): Promise<void> {
+    if (ctx.chat?.type !== "private" || !ctx.from) {
+      await showAlert(
+        ctx,
+        "Open /portfolio in a private chat to claim winnings.",
+      );
+      return;
+    }
+    const text = `Choose claim asset for ${escapeTelegramHtml(shortCode)}`;
+    await ctx.reply(text, {
+      parse_mode: "HTML",
+      reply_markup: toInlineKeyboard([
+        [
+          {
+            text: "USDC",
+            callbackData: encodeCallbackData({
+              type: "claim",
+              shortCode,
+              asset: "USDC",
+            }),
+          },
+          {
+            text: "SOL",
+            callbackData: encodeCallbackData({
+              type: "claim",
+              shortCode,
+              asset: "SOL",
+            }),
+          },
+        ],
+        [
+          {
+            text: "← Cancel",
+            callbackData: `x:claimcancel:${shortCode}`,
+          },
+        ],
+      ]),
+    });
+  }
+
+  /**
+   * F10: dismiss the claim-asset picker (`x:claimcancel:<CODE>`). DM-only,
+   * deletes the picker message best-effort. The router already answered the
+   * callback quietly, so this handler must not answer again.
+   */
+  async function handleClaimCancelCallback(
+    ctx: Context,
+    _shortCode: string,
+  ): Promise<void> {
+    if (ctx.chat?.type !== "private" || !ctx.from) return;
+    const messageId = ctx.callbackQuery?.message?.message_id;
+    const chatId = ctx.chat.id;
+    if (messageId == null) return;
+    try {
+      await ctx.api.deleteMessage(chatId, messageId);
+    } catch {
+      // Best-effort; the picker message may already be gone.
     }
   }
 
@@ -4099,11 +4178,11 @@ export function createTelegramBot(
                 },
               ]);
             } else {
-              // Unresolved market → preserve the existing CASHOUT / Claim USDC /
-              // Claim SOL affordances unchanged.
+              // Unresolved market → two clean actions. Claim opens the asset
+              // picker; CASHOUT stays a toast-only affordance for now.
               buttons.push([
                 {
-                  text: `💸 Cash Out ${market.shortCode}`,
+                  text: "Cash Out",
                   callbackData: encodeCallbackData({
                     type: "position",
                     shortCode: market.shortCode,
@@ -4111,19 +4190,11 @@ export function createTelegramBot(
                   }),
                 },
                 {
-                  text: `🏆 Claim USDC ${market.shortCode}`,
+                  text: "Claim",
                   callbackData: encodeCallbackData({
-                    type: "claim",
+                    type: "position",
                     shortCode: market.shortCode,
-                    asset: "USDC",
-                  }),
-                },
-                {
-                  text: `🏆 Claim SOL ${market.shortCode}`,
-                  callbackData: encodeCallbackData({
-                    type: "claim",
-                    shortCode: market.shortCode,
-                    asset: "SOL",
+                    action: "CLAIM",
                   }),
                 },
               ]);
@@ -4203,6 +4274,37 @@ export function createTelegramBot(
       line.shares != null ? ` ${formatMinorUnits("USDC", line.shares)}` : "";
     const status = line.status ? ` · ${line.status}` : "";
     return `• ${escapeTelegramHtml(line.shortCode)}${side}${shares}${status}`;
+  }
+
+  /**
+   * G15/G21: Telegram-only group-portfolio layout. No USD conversions, no
+   * prediction block, money as no-space units — distinct from the Batch 1 DM
+   * formatter (`formatTelegramPortfolioText`) and the shared
+   * `formatPortfolioText`.
+   */
+  function formatTelegramGroupPortfolioText(
+    input: PortfolioTextInput,
+  ): string {
+    const lines: string[] = ["Assets"];
+    if (!input.balances) {
+      lines.push("SOL: unavailable", "USDC: unavailable");
+    } else {
+      lines.push(
+        `SOL: ${formatMinorUnits("SOL", input.balances.lamports)}SOL`,
+        `USDC: ${formatMinorUnits("USDC", input.balances.usdcE6)}USDC`,
+      );
+    }
+    const open = input.openPositions ?? [];
+    const closed = input.closedPositions ?? [];
+    if (open.length === 0 && closed.length === 0) {
+      lines.push("", "Open: 0", "Closed: 0");
+      return lines.join("\n");
+    }
+    lines.push("", "Positions", `Open: ${open.length}`);
+    for (const p of open) lines.push(formatTelegramPositionRow(p));
+    lines.push(`Closed: ${closed.length}`);
+    for (const p of closed) lines.push(formatTelegramPositionRow(p));
+    return lines.join("\n");
   }
 
   function formatTelegramPortfolioText(
@@ -4334,7 +4436,7 @@ export function createTelegramBot(
       const market = await loadMarket(code);
       await ctx.reply(
         market
-          ? `Market ${code}: place a wager with /wager ${code} yes <amount>, or /join ${code} to post the card.`
+          ? `Market ${code}\nPlace a wager with /wager ${code} yes <amount>,\nor /join ${code} to post the card.`
           : `Unknown market code: ${code}.`,
       );
     }
@@ -4439,7 +4541,13 @@ export function createTelegramBot(
           candidate.resolverHandle.length > 0
             ? candidate.resolverHandle
             : "operator";
-        return `✅ SOCIAL market created: ${code} — "${question}" · resolves ${expiry} UTC · admin @${handle}.${hint}`;
+        const safeHint = hint ? escapeTelegramHtml(hint) : "";
+        return (
+          "✅ SOCIAL market created\n" +
+          `<blockquote>${escapeTelegramHtml(code)} — "${escapeTelegramHtml(question)}"</blockquote>\n\n` +
+          `Resolves ${expiry} UTC\n` +
+          `Admin @${escapeTelegramHtml(handle)}${safeHint}`
+        );
       }
       if (candidate.ok === true && typeof candidate.shortCode === "string") {
         return `✅ Market ${candidate.shortCode} created.${hint}`;
@@ -4503,7 +4611,13 @@ export function createTelegramBot(
           candidate.resolverHandle.length > 0
             ? candidate.resolverHandle
             : "operator";
-        return `✅ SOCIAL market ${code} is live: "${question}" · resolves ${expiry} UTC · admin @${handle}.${hint}`;
+        const safeHint = hint ? escapeTelegramHtml(hint) : "";
+        return (
+          "✅ SOCIAL market created\n" +
+          `<blockquote>${escapeTelegramHtml(code)} — "${escapeTelegramHtml(question)}"</blockquote>\n\n` +
+          `Resolves ${expiry} UTC\n` +
+          `Admin @${escapeTelegramHtml(handle)}${safeHint}`
+        );
       }
       return `✅ Market ${code} is live. Use the card above to trade.${hint}`;
     }
@@ -4570,13 +4684,18 @@ export function createTelegramBot(
     }
   }
 
+  /** A11 SOCIAL replies carry `<blockquote>` and must be delivered as HTML. */
+  function createReplyOptions(text: string): { parse_mode?: "HTML" } {
+    return text.includes("<blockquote>") ? { parse_mode: "HTML" } : {};
+  }
+
   /** Confirmation delivery: ephemeral in a group when possible, else DM, else text. */
   async function sendCreateConfirmation(
     ctx: Context,
     text: string,
   ): Promise<void> {
     if (ctx.chat?.type === "private") {
-      await ctx.reply(text);
+      await ctx.reply(text, createReplyOptions(text));
       return;
     }
     const ephemeral = await sendPredictEphemeral(ctx, { text, buttons: [] });
@@ -4586,7 +4705,7 @@ export function createTelegramBot(
     const chatId = ctx.chat?.id;
     if (chatId == null) return;
     try {
-      await ctx.api.sendMessage(chatId, text);
+      await ctx.api.sendMessage(chatId, text, createReplyOptions(text));
     } catch {
       // Best-effort; the card itself already posted.
     }
@@ -4605,7 +4724,8 @@ export function createTelegramBot(
     if (!ctx.chat) return;
     const data = extractCreateSuccess(result);
     if (!data) {
-      await ctx.reply(createSuccessMessage(result));
+      const successText = createSuccessMessage(result);
+      await ctx.reply(successText, createReplyOptions(successText));
       return;
     }
     // Fresh price + WS subscription so the new card is correct immediately.
@@ -4622,7 +4742,8 @@ export function createTelegramBot(
 
     // Target defect is groups; keep private `/create` as a text confirmation.
     if (ctx.chat.type === "private") {
-      await ctx.reply(createSuccessMessage(result));
+      const successText = createSuccessMessage(result);
+      await ctx.reply(successText, createReplyOptions(successText));
       return;
     }
 
@@ -4638,7 +4759,8 @@ export function createTelegramBot(
 
     const market = await loadMarket(data.shortCode);
     if (!market) {
-      await ctx.reply(createSuccessMessage(result));
+      const successText = createSuccessMessage(result);
+      await ctx.reply(successText, createReplyOptions(successText));
       return;
     }
     const model = await buildCardModelForChat(market, ctx.chat.id);
@@ -4653,7 +4775,8 @@ export function createTelegramBot(
       sent = null;
     }
     if (!sent) {
-      await ctx.reply(createSuccessMessage(result));
+      const successText = createSuccessMessage(result);
+      await ctx.reply(successText, createReplyOptions(successText));
       return;
     }
     await persistCardMessage({
@@ -4826,7 +4949,7 @@ export function createTelegramBot(
     if (user?.walletPubkey && deps.loadWalletBalances) {
       try {
         const b = await deps.loadWalletBalances(user.walletPubkey);
-        balanceLine = `\nBalance: ${formatMinorUnits("USDC", b.usdcE6)} USDC · ${formatMinorUnits("SOL", b.lamports)} SOL`;
+        balanceLine = `Balance: ${formatMinorUnits("USDC", b.usdcE6)} USDC  ||  ${formatMinorUnits("SOL", b.lamports)} SOL`;
       } catch {
         balanceLine = "";
       }
@@ -4890,9 +5013,16 @@ export function createTelegramBot(
       },
     ]);
 
-    const text =
-      `🎟 <b>Stake ticket</b>\n${escapeTelegramHtml(market.question)}\n` +
-      `Side: <b>${side}</b> · Asset: ${asset}${balanceLine}\nPick an amount:`;
+    const text = [
+      "🎟 Stake ticket",
+      `<blockquote>${escapeTelegramHtml(market.question)}</blockquote>`,
+      "",
+      `Side: ${side}`,
+      `Asset: ${asset}`,
+      ...(balanceLine ? [balanceLine] : []),
+      "",
+      "Pick an amount:",
+    ].join("\n");
     return { text, rows, asset };
   }
 
@@ -4939,7 +5069,7 @@ export function createTelegramBot(
     const rows: CardButton[][] = [
       [
         {
-          text: "📋 Copy command",
+          text: "Copy command",
           style: "primary",
           copyText: { text: template },
         },
@@ -5487,8 +5617,8 @@ export function createTelegramBot(
           // Fail closed: do not grant Co-Host/admin-fee unlock without a deposit.
           joinTier = "MIRROR";
           statusNote =
-            `Co-Host liquidity deposit was not executed${deposit.reason ? ` (${deposit.reason})` : ""}. ` +
-            `Joined as a mirror instead; use /join ${market.shortCode} for a mirror card.`;
+            `<blockquote>Co-Host liquidity deposit was not executed${deposit.reason ? ` (${escapeTelegramHtml(deposit.reason)})` : ""}.</blockquote>\n\n` +
+            `Joined as a mirror instead.\nUse /join ${escapeTelegramHtml(market.shortCode)} for a mirror card.`;
         }
       }
     }
@@ -5536,7 +5666,7 @@ export function createTelegramBot(
     // P2.5-B2: no separate mirror chatter below the card. Keep error/honest
     // Co-Host receipts only.
     if (statusNote.length > 0) {
-      await ctx.reply(statusNote);
+      await ctx.reply(statusNote, { parse_mode: "HTML" });
     } else if (effectiveTier === "CO_HOST") {
       await ctx.reply(`Joined ${market.shortCode} as a Co-Host.`);
     }

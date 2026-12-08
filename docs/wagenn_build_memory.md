@@ -1097,3 +1097,96 @@ Canonical engineering memory for `/home/xion/wagenn`. Cumulative chronological r
 ### 6. Final Status & Smallest Next Action
 - **Status: `PASS` (bounded to offline/static/unit/fake-seam evidence).** All executable gates green; no unresolved Critical/High/Medium in-scope defect; live Telegram explicitly NOT VERIFIED.
 - **Smallest next action:** user reviews the six-file diff and explicitly authorizes commit/push (pushing `main` triggers Railway auto-deploy); optionally run an authorized private-DM smoke after deploy. No commit/push/deploy/bot/tx performed.
+
+---
+
+## [2026-12-08] Phase 20 / TASK_UX — Social & Pyth Telegram UX Audit & Preview Kit (`PASS` bounded — offline/static/unit/dry-run; live Telegram NOT VERIFIED)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Execute `docs/TASK_UX.md` (Batch-2 prep): read-only audit of every Telegram Social pm-AMM / Pyth oracle user-facing state, producing (1) `docs/reports/ux-catalog-social-pyth.md` and (2) untracked `scripts/preview-social-pyth-cards.ts` (dry-run validator + human-only live sender). `$0` spend; zero edits to `src/`, `tests/`, or the 9 protected files; no commit/push; agents never live-send.
+- **Baseline:** `HEAD d10f3004e153f106cdfb5b1de12d86162bae36a615e08128d755cf025364eb5d`; only pre-existing user change `docs/TASK_UX.md`; `bun run typecheck` exit 0; full suite **1,066 pass / 0 fail / 6,014 expect / 45 files**; 9 protected hashes matched; `UNCOMMITTED_AUTHORIZED` empty.
+
+### 2. Decisions & Implementation
+- **Coverage:** **102 states** — A=16, B=13, C=14, D=11, E=14, F=12, G=22; final **87 previewable / 15 metadata-only**. Group cards import the real `renderCard`/`buildCardButtons`; inline closure handlers are exact `[inline-mirror]`; receipts import `claimResultMessage`/`withdrawLpResultMessage`; group portfolio imports `formatPortfolioText`.
+- **Safety:** all preview `callback_data` is inert `mock_ux_*` (≤64 bytes); dry-run performs zero network calls; live path validates first, uses 450 ms spacing, sends a separate category header and `[StateId — Name]` label, and never injects labels into card bodies; B9/unreachable/metadata are never live-sent.
+- **Honest divergences documented in catalog:** no interactive creation wizard; no stake ladder on cards (ticket ≤2 presets); no resolver identity line; REFUNDED renderer-only with no producer; no void/refund/dispute flow; Cash Out is a "coming soon" toast; no dedicated slippage/min-liquidity/RPC copy.
+- **Post-verification repairs (all CLOSED):** A6 now enumerates 23 exact creation-validation literals (false "lists every literal" claim removed); A7=5, C11=3, D1=3 exact sub-state literals added; F1/F10/G16 converted from button-only metadata to previewable full-message composites (DM portfolio summary + exact appended row); C9 now shows the real C7 confirm keyboard.
+
+### 3. Files Changed
+- **New/untracked deliverables:** `docs/reports/ux-catalog-social-pyth.md` (2,446 lines), `scripts/preview-social-pyth-cards.ts` (2,247 lines). No `git add`; script stays untracked for clean deletion.
+- **Orchestrator records:** `docs/reports/phase_20_report.md` (new), this memory entry.
+- **Zero modifications** to `src/**`, `tests/**`, `package.json`, `bun.lock`, `tsconfig.json`, `drizzle/**`, `.env`, or the 9 protected files.
+
+### 4. Exact Validation & Actual Outcomes (Bun 1.4.5)
+- `bun run typecheck` → **exit 0**.
+- `bun test` → **1,066 pass / 0 fail / 6,016 expect / 45 files**, exit 0. Baseline 6,014 expects; the **+2** is the new untracked script scanned by `tests/phase1.core.test.ts:1310` (`scripts/**` walk, 2 asserts/file) — no regression.
+- `bun test tests/jupPredict.bots.test.ts` → **54 pass / 0 fail / 244 expect**; protected sub-tests **2 pass / 0 fail / 4 expect**.
+- `bun run scripts/preview-social-pyth-cards.ts --dry-run` → **exit 0**; `catalog states: 102, previewable: 87, metadata-only: 15`; `COVERAGE: PASS (registry == catalog index, 102 ids)`; `validation failures: 0, coverage failures: 0`; `RESULT: PASS`.
+- `--dry-run --only=B,E,F` → 39 states PASS; `--only=F1,F10,G16` → 3 states with text+rows PASS; `--only=Z9` → exit 2 (negative check).
+- Independent test-worker: 87 previewable; **27 button states / 91 buttons / 90 callbacks / 1 copy_text**; callbacks 14–26 bytes all `mock_ux`; HTML balanced; **0 failures**; all 87 previewable catalog copy blocks byte-identical to registry; B1/B6/B7/G15/F1/F10/G16 independently reproduced from production renderers.
+- Hygiene: `git diff --name-only HEAD -- src tests package.json bun.lock tsconfig.json drizzle .env` → empty; all 9 protected SHA-256 pins match.
+
+### 5. Findings & Dispositions
+- **F-UX-SP1 inventory HOT inconsistency:** CLOSED (B1 non-hot; B5 shows `🔥`).
+- **F-UX-SP2 `formatUsdc` drops `.00`:** CLOSED (Co-Host copy corrected; seed copy remains two-decimal).
+- **F-UX-SP3 ticket balance `0.5 SOL`:** CLOSED (source-accurate).
+- **F-UX-SP4 A6 missing literals + false completeness claim:** CLOSED (23 exact literals, source refs).
+- **F-UX-SP5 A7/C11/D1 summarized literals:** CLOSED (5/3/3 exact).
+- **F-UX-SP6 F1/F10/G16 live-preview dead-end:** CLOSED (full-message composites; sendable).
+- **F-UX-SP7 C9 grid:** CLOSED (real C7 keyboard).
+- **F-UX-SP8 live Telegram rendering/tap-through:** BLOCKED/UNVERIFIED (no live authorization; user-owned step).
+- **F-UX-SP9 ephemeral surfaces previewed as normal messages:** DEFERRED (accepted limitation; documented).
+- **F-UX-SP10 F1/F10/G16 share one mock portfolio summary:** DEFERRED (informational; source-faithful composites).
+- **F-UX-SP11 skill drift on two one-line wording passes:** DISCLOSED (no `rabbit_hole_protocol` skill call for those passes; no artifact behavior impact). All substantive passes have honest skill-tool telemetry in `docs/reports/phase_20_report.md`.
+
+### 6. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static/unit/dry-run evidence).** All executable gates green; no unresolved Critical/High/Medium in-scope artifact defect; live Telegram rendering explicitly NOT VERIFIED.
+- **Smallest next action:** user reviews `docs/reports/ux-catalog-social-pyth.md`, then runs the authorized live preview manually:
+  `PREVIEW_CHAT_ID=<chat_id> bun run scripts/preview-social-pyth-cards.ts` (token `TELEGRAM_BOT_TOKEN` or `TG_BOT_TOKEN`; dry-run remains `--dry-run`). Delete the untracked script after the visual audit if desired. No commit/push/deploy/live bot send performed.
+
+---
+
+## [2026-12-08] Phase 21 / TASK_UX Batch 2 — Telegram Social & Pyth UX Cleanup (`PASS` bounded — offline/static/unit/fake-seam; live Telegram NOT VERIFIED)
+
+### 1. Objective, Scope & Baseline
+- **Objective:** Execute `docs/TASK_UX.md` Batch 2 §4.1–§4.10 for the 11 cataloged Telegram states (`A11`, `A16`, `C1`, `C2`, `C3`, `C11`, `D4`, `F10`, `G11`, `G15`, `G21`) using `docs/reports/ux-catalog-social-pyth.md`; Telegram-only; preserve every button/callback; zero live spend; no commit/push.
+- **Baseline:** `HEAD d10f3004e153f106cdfb5b1de12d86162bae36a615e08128d755cf025364eb5d`; clean `src/`/`tests/`; `bun run typecheck` exit 0; full suite **1,066 pass / 0 fail / 6,016 expect / 45 files**; 9 protected hashes matched; `UNCOMMITTED_AUTHORIZED` empty. Pre-existing worktree changes (`docs/TASK_UX.md`, earlier memory entry, untracked Phase 20 artifacts) untouched.
+
+### 2. Decisions & Implementation
+- **A11:** Both `createSuccessMessage` (plain/DM) and `createCardConfirmation` (group card) SOCIAL branches render `✅ SOCIAL market created` / `<blockquote>{code} — "{question}"</blockquote>` / blank / `Resolves {YYYY-MM-DD HH:MM} UTC` / `Admin @{handle}` with `parse_mode: "HTML"`; `question/code/handle/hint` escaped; A10/A12 byte-identical.
+- **A16:** exact 3-line `/start setup_<code>` helper, plain (literal `<amount>` retained).
+- **C1/C2:** `buildTicketView` now renders `🎟 Stake ticket` + `<blockquote>{question}</blockquote>` + `Side`/`Asset`/`Balance: X USDC  ||  Y SOL` + blank + `Pick an amount:`; C4 toggle and C5 Back inherit it; all `b:`/`x:tktasset:`/`x:tkt:`/`x:tktcancel:` callbacks unchanged.
+- **C3:** button label `Copy command` only; `/wager ...` `copy_text`, `← Back`, `❌ Cancel` unchanged.
+- **C11:** Discord-safe design — `createTelegramWagerExecutor` now also returns `signature?: string | null` while keeping the shared truncated `message` unchanged; Telegram DM receipt uses `Wager submitted: {full sig}`, Discord keeps `result.message`.
+- **D4:** only the Telegram Co-Host USDC guard changed to `Insufficient USDC` / `You have $5, for this action you need $10.`; executor/Discord strings untouched.
+- **F10:** unresolved portfolio row is exactly `[ Cash Out ]` `[ Claim ]`; Cash Out keeps `p:<CODE>:CASHOUT` + existing toast; Claim (`p:<CODE>:CLAIM`) opens a separate DM picker (`Choose claim asset for <CODE>`) with `USDC`→`c:<CODE>:USDC`, `SOL`→`c:<CODE>:SOL`, `← Cancel`→`x:claimcancel:<CODE>`; picker cancel deletes; multi-position safe; `handleClaimCallback` byte-identical and both claim rails intact; no `editMessageText`.
+- **G11:** HTML blockquote deposit-not-executed copy + `Joined as a mirror instead.` / `Use /join {code} for a mirror card.` with escaped `reason`/`code`.
+- **G15/G21:** new Telegram-only inline group formatter (`formatTelegramGroupPortfolioText`) renders `Assets`/`SOL`/`USDC`/`Positions`/counts/bullets or `Open: 0`/`Closed: 0`; `x:ed:` cancel intact; `cardRenderer.formatPortfolioText`/Discord untouched; Batch 1 DM `Positions` + `Prediction:` preserved.
+- **Source files:** `src/bots/telegram.ts` **+168/−38**; `src/index.ts` **+2/−1** (signature field only). **Tests:** `tests/phase2.telegram.test.ts` **+807/−4** (25 new regressions, 4 legacy exact-copy updates, none weakened).
+
+### 3. Exact Validation & Actual Outcomes (Bun 1.4.5)
+- `bun run typecheck` → **exit 0**.
+- `bun test` (orchestrator final rerun) → **1,091 pass / 0 fail / 6,135 expect / 45 files**, exit 0 (baseline +25 tests / +119 expects).
+- `bun test tests/phase2.telegram.test.ts` → **121 pass / 0 fail / 589 expect**; `-t "UX Batch 2"` → **25 pass / 0 fail / 119 expect**.
+- `bun test tests/jupPredict.bots.test.ts` → **54 pass / 0 fail**; `-t "prohibited files"` → **2 pass / 0 fail / 4 expect**; 9 SHA-256 pins match; `UNCOMMITTED_AUTHORIZED` empty.
+- `git diff --name-only HEAD` on 9 protected files → empty; on `src/bots/discord.ts`, `src/bots/cardRenderer.ts`, `src/bots/predictUi.ts`, `tests/phase3.discord.test.ts`, `tests/phase2.card.test.ts` → empty.
+- `bun test tests/phase3.discord.test.ts tests/phase2.card.test.ts` → **103 pass / 0 fail** (Discord `💼 Assets:` unchanged).
+- Stale audit in `src/bots/telegram.ts`: `✅ SOCIAL market created:` 0; `📋 Copy command` 0; `Insufficient USDC: you have` 0; `💼 Assets:` 0; `place a wager with /wager` 0; `🎟 <b>Stake ticket</b>` 0; `Side: <b>` 0; `Claim USDC` 0; `Claim SOL` 0; `slice(0, 8)` 0.
+- `git diff --check -- src tests` → exit 0; no `.skip`/`.todo` introduced.
+- **Repo-wide `git diff --check` caveat:** exits 2 only for pre-existing user-owned `docs/TASK_UX.md:4-5` trailing whitespace (Markdown hard breaks); not introduced or modified by this batch.
+
+### 4. Findings & Dispositions
+- **F-UX2-1 A11 `UTC` dropped in first build pass:** CLOSED — orchestrator diff review caught it; both branches restored to `Resolves … UTC`.
+- **F-UX2-2 A11 legacy `admin @alice` assertion:** CLOSED — updated to `Admin @alice` per spec.
+- **F-UX2-3 legacy group `💼 Assets:` assertions:** CLOSED — replaced with exact new layouts; empty-state test strengthened to full-string.
+- **F-UX2-4 F10 in-place keyboard rewrite risk:** CLOSED — separate picker message; two-unresolved-market regression.
+- **F-UX2-5 C11 shared executor/Discord receipt risk:** CLOSED — additive `signature` field; shared `message` unchanged; Discord suites green.
+- **F-UX2-6 repo-wide `git diff --check` docs whitespace:** DEFERRED (user-owned pre-existing spec change); source/test diff check clean; spec not rewritten.
+- **F-UX2-7 Cash Out pre-existing double-answer ordering:** CLOSED as no-regression (exact HEAD behavior preserved).
+- **F-UX2-8 live Telegram rendering/tap-through:** BLOCKED/UNVERIFIED (no live authorization; fake grammY API only).
+- **Skill telemetry:** arch-worker (`rabbit_hole_protocol`, `repository_investigator`, `implementation_blueprinter`), build-worker (`rabbit_hole_protocol`, `vertical_slice_builder`, `secure_implementation_engineer`), test-worker (`rabbit_hole_protocol`, `unit_test_engineer`, `adversarial_test_engineer`, `quality_gate_engineer`) all reported successful direct `skill`-tool loads; orchestrator loaded `rabbit_hole_protocol`, `build_memory_keeper`, `outcome_verification_engineer`, `reconciliation_engineer`. No SKILL_DRIFT.
+
+### 5. Final Status & Smallest Next Action
+- **Status: `PASS` (bounded to offline/static/unit/component/fake-seam evidence).** All 11 states implemented and regression-covered; protected files, Discord/shared surfaces, schema, relayer, pm-AMM, Pyth resolution, and Jupiter `/predict` untouched; `$0` spend.
+- **Reports:** `docs/reports/phase_21_report.md` (canonical gate), `docs/reports/ux-batch-2-social-pyth.md` (task completion), `docs/TASK.md` §13.
+- **Smallest next action:** user reviews the diff and reports, then explicitly authorizes commit/push (pushing `main` triggers Railway auto-deploy); optionally run an authorized private-DM live tap-through. No commit/push/deploy/live action performed.
