@@ -200,6 +200,20 @@ Before enabling `LIVE_TRADING_ENABLED=true` (and optionally `AUTHORITY_OPS_ENABL
 2. **Fee-Router / Authority wallet (`FEE_ROUTER_PRIVATE_KEY`):** Fund with **`0.10+ SOL`** (each created pm-AMM market consumes roughly `0.034 SOL` in account rent, plus resolution tx fees) and **`$10+` USDC** if creating seeded pools (`$2` to `$10` per market).
 3. **Test user wallet (`/wallet`):** Fund with USDC (and `0.01 SOL` if testing `/predict`). Keep `DEV_SAFETY_CAPS=true` if you want to test pm-AMM loops cheaply with `$1` to `$2` wagers before switching `DEV_SAFETY_CAPS=false` for the `$10` production floor.
 
+### Mainnet Wallet Addresses & Pre-Test Funding
+
+* **Relayer Wallet (`RELAYER_PUBLIC_KEY`):** `J7VGjxQD4UDmST94o73jAWVt8VSUFC9nAutStaEiuVPZ`
+* **Fee-Router / Authority Wallet (`FEE_ROUTER_PUBKEY`):** `9F15drRNcZM15TrS2qbdE76pR7kUNTepRAKUirBdqcL8`
+
+Before running a live mainnet test, confirm that both infrastructure wallets hold at least their minimum operating balances alongside your personal test wallet:
+
+* **Relayer Wallet:** At least `0.30 SOL` (stays above the `0.25 SOL` low-balance threshold and covers sponsored pm-AMM transaction fees and ATA rent fronting).
+* **Fee-Router / Authority Wallet:** At least `0.10 SOL` (covers roughly `0.034 SOL` in account rent per created market plus resolution gas) and `$10+ USDC` (covers `$2` to `$10` USDC initial pool seeds).
+* **Your Test Wallet (`/wallet`):**
+  * For `/predict` (Polymarket): At least `$5 USDC` and `0.01 SOL` (`0.005 SOL` preflight floor enforced for gas).
+  * For social pm-AMM (`/wager`): At least `$10.50 USDC` (covers the `$10` production minimum plus first-time outcome ATA rent reimbursement) or `$10+` worth of SOL. If running in dev canary mode (`DEV_SAFETY_CAPS=true`), `$2.50 USDC` or `0.03 SOL` is sufficient.
+  * 
+
 ---
 
 ## Key Mechanics & Security Invariants
